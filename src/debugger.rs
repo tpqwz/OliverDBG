@@ -35,6 +35,7 @@ pub enum StopReason {
     Interrupt,
     Exit { code: i32 },
     Exec,
+    NewThread { tid: i32 },
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +66,8 @@ pub struct InsnView {
     pub branch: Option<u64>,
     pub is_bp: bool,
     pub is_ip: bool,
+    pub hits: u32,
+    pub proven: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +99,7 @@ pub struct BpInfo {
     pub enabled: bool,
     pub condition: String,
     pub temporary: bool,
+    pub hits: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +141,7 @@ struct Bp {
     log_only: bool,
     log_text: Option<String>,
     temporary: bool,
+    hits: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,11 +210,19 @@ struct Inner {
     patches: Vec<Patch>,
     trace: VecDeque<String>,
     trace_left: u32,
+    trace_regs: Option<RegSet>,
     log: VecDeque<String>,
     plugins: Vec<LoadedPlugin>,
     xrefs: HashMap<u64, Vec<u64>>,
+    dec_epoch: u64,
+    dec_cache: HashMap<String, (u64, String)>,
+    last_dec: String,
+    last_graph: String,
     strings: Vec<(u64, String)>,
     funcs: HashSet<u64>,
+    proven: HashMap<u64, u8>,
+    exec_hits: HashMap<u64, u32>,
+    prev_exec: Option<u64>,
     guards: Vec<Guard>,
     pending_bps: Vec<SavedBp>,
     dead: bool,
@@ -334,6 +347,65 @@ impl Debugger {
     pub fn trace_lines(&self) -> Vec<String> {
         self.inner.borrow().trace.iter().cloned().collect()
     }
+    pub fn hittrace(&self) -> String {
+        self.inner.borrow().hittrace_text()
+    }
+    pub fn last_decompile(&self) -> String {
+        self.inner.borrow().last_dec.clone()
+    }
+    pub fn last_graph(&self) -> String {
+        self.inner.borrow().last_graph.clone()
+    }
+    pub fn graph(&self, addr: u64) -> Result<String> {
+        let text = self.inner.borrow().graph_text(addr)?;
+        self.inner.borrow_mut().last_graph = text.clone();
+        Ok(text)
+    }
+    /// Decompile the function containing `query` (a symbol or a hex address)
+    /// with Ghidra. A new cross-reference throws the cached C away.
+    pub fn decompile(&self, query: &str) -> Result<String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(err("dec needs a symbol or address"));
+        }
+        let (path, key, epoch) = {
+            let inner = self.inner.borrow();
+            let (path, key) = inner.decompile_target(query)?;
+            if let Some((cached_epoch, text)) = inner.dec_cache.get(&key) {
+                if *cached_epoch == inner.dec_epoch {
+                    return Ok(text.clone());
+                }
+            }
+            (path, key, inner.dec_epoch)
+        };
+        let ghidra_query = {
+            let inner = self.inner.borrow();
+            inner.ghidra_query(query)?
+        };
+        let dec = crate::decomp::decompile_file(Path::new(&path), &ghidra_query)?;
+        let runtime = {
+            let inner = self.inner.borrow();
+            inner.symbol_addr(&ghidra_query).or_else(|| parse_user_hex(query))
+        };
+        let shift = match (runtime, dec.entry) {
+            (Some(run), Some(file)) => run.wrapping_sub(file),
+            _ => 0,
+        };
+        let mut text = format!("{} {}\n", dec.name, dec.entry.map(|a| format!("{:#x}", a.wrapping_add(shift))).unwrap_or_default());
+        for (addr, line) in &dec.lines {
+            match addr {
+                Some(file) => text.push_str(&format!("{:#x} {line}\n", file.wrapping_add(shift))),
+                None => {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        }
+        let mut inner = self.inner.borrow_mut();
+        inner.dec_cache.insert(key, (epoch, text.clone()));
+        inner.last_dec = text.clone();
+        Ok(text)
+    }
     pub fn plugins(&self) -> Vec<String> {
         self.inner
             .borrow()
@@ -352,6 +424,12 @@ impl Debugger {
                 caps.push((name.clone(), format!("plugin:{}", p.name)));
             }
         }
+        let ghidra = if crate::decomp::ghidra_root().is_some() {
+            "external"
+        } else {
+            "missing"
+        };
+        caps.push(("decompiler.ghidra".into(), ghidra.into()));
         caps
     }
     pub fn strings(&self) -> Vec<(u64, String)> {
@@ -378,6 +456,13 @@ impl Debugger {
         g.tgt()?.set_current(tid)?;
         g.capture()?;
         Ok(())
+    }
+    pub fn set_break_on_thread(&self, enabled: bool) -> Result<()> {
+        self.inner.borrow_mut().tgt()?.set_break_on_thread(enabled);
+        Ok(())
+    }
+    pub fn break_on_thread(&self) -> bool {
+        self.inner.borrow().target.as_ref().is_some_and(|t| t.break_on_thread())
     }
     pub fn registers(&self) -> Result<Vec<RegRow>> {
         self.inner.borrow().reg_rows()
@@ -503,6 +588,9 @@ impl Debugger {
     }
     pub fn search_bytes(&self, needle: &[u8], limit: usize) -> Result<Vec<u64>> {
         self.inner.borrow().search_mem(needle, limit.min(64))
+    }
+    pub fn find_asm(&self, query: &str) -> Result<String> {
+        self.inner.borrow().find_asm(query)
     }
     pub fn apply_freezes(&self) -> Result<()> {
         self.inner.borrow_mut().apply_freezes()
@@ -726,11 +814,19 @@ impl Inner {
             patches: Vec::new(),
             trace: VecDeque::new(),
             trace_left: 0,
+            trace_regs: None,
             log: VecDeque::new(),
             plugins: Vec::new(),
             xrefs: HashMap::new(),
+            dec_epoch: 0,
+            dec_cache: HashMap::new(),
+            last_dec: String::new(),
+            last_graph: String::new(),
             strings: Vec::new(),
             funcs: HashSet::new(),
+            proven: HashMap::new(),
+            exec_hits: HashMap::new(),
+            prev_exec: None,
             guards: Vec::new(),
             pending_bps: Vec::new(),
             dead: false,
@@ -871,6 +967,7 @@ impl Inner {
             Resume::StepOut => self.start_out()?,
             Resume::Trace(n) => {
                 self.trace_left = n.max(1);
+                self.trace_regs = self.regs.clone().or_else(|| self.target.as_ref().and_then(|t| t.regs().ok()));
                 self.start_step()?;
             }
         }
@@ -1097,6 +1194,14 @@ impl Inner {
                 return Ok(Some(info));
             }
             RawKind::Signal(sig) => return self.on_signal(raw.tid, sig),
+            RawKind::NewThread => {
+                self.capture()?;
+                let rip = self.rip().unwrap_or(0);
+                let info = self.make_stop(StopReason::NewThread { tid: raw.tid }, rip);
+                self.last = Some(info.clone());
+                self.log_line(format!("new thread {} at {rip:#x}", raw.tid));
+                return Ok(Some(info));
+            }
         }
     }
 
@@ -1176,6 +1281,13 @@ impl Inner {
                 return self.show(StopReason::Step, rip);
             }
         }
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.enabled && b.addr == addr && !b.temporary)
+        {
+            bp.hits = bp.hits.saturating_add(1);
+        }
         let condition = self
             .bps
             .iter()
@@ -1210,6 +1322,8 @@ impl Inner {
         let info = self.make_stop(reason.clone(), rip);
         self.last = Some(info.clone());
         self.log_line(format!("{rip:#x} {}", reason_text(&reason)));
+        let link = matches!(reason, StopReason::Step);
+        self.note_rip(rip, link);
         Ok(Some(info))
     }
 
@@ -1244,14 +1358,24 @@ impl Inner {
 
     fn record_trace_row(&mut self) {
         let Ok(rip) = self.rip() else { return };
+        self.note_rip(rip, true);
         let text = self
             .decode_one(rip)
             .map(|d| d.text)
             .unwrap_or_else(|_| "?".into());
+        let mut delta = String::new();
+        if let Some(target) = self.target.as_ref() {
+            if let Ok(now) = target.regs() {
+                if let Some(prev) = self.trace_regs.as_ref() {
+                    delta = reg_delta(prev, &now);
+                }
+                self.trace_regs = Some(now);
+            }
+        }
         if self.trace.len() >= MAX_TRACE {
             self.trace.pop_front();
         }
-        self.trace.push_back(format!("{rip:#x}  {text}"));
+        self.trace.push_back(format!("{rip:#x}  {text}{delta}"));
     }
 
     fn add_soft(&mut self, addr: u64, condition: Option<String>, log_only: bool, log_text: Option<String>, temporary: bool) -> Result<()> {
@@ -1271,6 +1395,7 @@ impl Inner {
             log_only,
             log_text,
             temporary,
+            hits: 0,
         });
         self.arm_soft(addr)?;
         Ok(())
@@ -1405,6 +1530,67 @@ impl Inner {
         Ok(format!("will deliver {}", sig_name(sig)))
     }
 
+    fn find_asm(&self, query: &str) -> Result<String> {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return Err(err("findasm needs a mnemonic"));
+        }
+        let mut hits = Vec::new();
+        let mut seen = 0usize;
+        for region in &self.maps {
+            if !region.executable || !region.readable {
+                continue;
+            }
+            if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
+                continue;
+            }
+            let len = ((region.end - region.start) as usize).min(1024 * 1024);
+            let mut buf = vec![0u8; len];
+            if self.read_raw(region.start, &mut buf).is_err() {
+                continue;
+            }
+            for insn in disasm::disassemble(&buf, region.start, 100_000, 64) {
+                seen += 1;
+                if seen > 200_000 {
+                    break;
+                }
+                let mut hay = insn.text.to_ascii_lowercase();
+                let mut extra = String::new();
+                if insn.flow == Flow::Call {
+                    if let Some(target) = insn.target {
+                        let name = self.plt_symbol(target).unwrap_or_else(|| self.name_of(target));
+                        if !name.is_empty() {
+                            hay.push(' ');
+                            hay.push_str(&name.to_ascii_lowercase());
+                            if !insn.text.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
+                                extra = name;
+                            }
+                        }
+                    }
+                }
+                if asm_match(&hay, &query) {
+                    let line = if extra.is_empty() {
+                        format!("{:#x}  {}", insn.addr, insn.text)
+                    } else {
+                        format!("{:#x}  {}  {extra}", insn.addr, insn.text)
+                    };
+                    hits.push(line);
+                    if hits.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+            if hits.len() >= 40 || seen > 200_000 {
+                break;
+            }
+        }
+        if hits.is_empty() {
+            Ok(format!("no instruction matches {query}"))
+        } else {
+            Ok(hits.join("\n"))
+        }
+    }
+
     fn search_mem(&self, needle: &[u8], limit: usize) -> Result<Vec<u64>> {
         if needle.is_empty() {
             return Err(err("empty search"));
@@ -1503,6 +1689,7 @@ impl Inner {
             log_only: false,
             log_text: None,
             temporary: false,
+            hits: 0,
         });
         self.sync_hw()
     }
@@ -1538,6 +1725,7 @@ impl Inner {
             log_only: false,
             log_text: None,
             temporary: false,
+            hits: 0,
         });
         let _ = len;
         Ok(())
@@ -1653,10 +1841,149 @@ impl Inner {
             .ok_or_else(|| err("could not decode"))
     }
 
+    /// Record an instruction the program actually reached. `link` is set only
+    /// when `rip` is the instruction immediately after `prev_exec` (a step or a
+    /// trace row). A later breakpoint is not that edge.
+    fn note_rip(&mut self, rip: u64, link: bool) {
+        let Ok(decoded) = self.decode_one(rip) else {
+            return;
+        };
+        let len = decoded.len.min(15) as u8;
+        if len == 0 {
+            return;
+        }
+        let same = self.prev_exec == Some(rip);
+        self.proven.insert(rip, len);
+        if !same {
+            let count = self.exec_hits.entry(rip).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        if link && !same {
+            if let Some(prev) = self.prev_exec {
+                if let Some(plen) = self.proven.get(&prev).copied() {
+                    let sequential = prev.wrapping_add(plen as u64);
+                    if rip != sequential {
+                        self.add_xref(rip, prev);
+                        if self.decode_one(prev).ok().is_some_and(|insn| insn.flow == disasm::Flow::Call) {
+                            self.funcs.insert(rip);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(target) = decoded.target {
+            self.add_xref(target, rip);
+            if decoded.flow == disasm::Flow::Call {
+                self.funcs.insert(target);
+            }
+        }
+        self.prev_exec = Some(rip);
+    }
+
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> bool {
+        self.read_raw(addr, buf).is_ok()
+    }
+
+    fn switch_lands(&self, table: &disasm::Switch) -> bool {
+        table.cases.iter().all(|addr| self.executable(*addr))
+            && table.default_target.is_none_or(|addr| self.executable(addr))
+    }
+
+    fn executable(&self, addr: u64) -> bool {
+        self.maps.iter().any(|region| region.executable && region.contains(addr))
+    }
+
+    fn case_label(&mut self, addr: u64) {
+        if self.labels.contains_key(&addr) {
+            return;
+        }
+        if symbols::symbolize(&self.modules, addr).is_some_and(|name| !name.contains('+')) {
+            return;
+        }
+        let name = format!("case_{addr:x}");
+        self.set_label(addr, &name);
+    }
+
+    fn add_xref(&mut self, target: u64, from: u64) {
+        let list = self.xrefs.entry(target).or_default();
+        if !list.contains(&from) {
+            list.push(from);
+            self.dec_epoch = self.dec_epoch.saturating_add(1);
+        }
+    }
+
+    fn align_exec(&self, addr: u64) -> u64 {
+        self.proven
+            .iter()
+            .find(|(start, len)| **start < addr && addr < start.wrapping_add(**len as u64))
+            .map(|(start, _)| *start)
+            .unwrap_or(addr)
+    }
+
+    fn decompile_target(&self, query: &str) -> Result<(String, String)> {
+        if let Some(addr) = parse_user_hex(query) {
+            let module = self
+                .modules
+                .iter()
+                .find(|m| m.contains(addr))
+                .ok_or_else(|| err("address is not in a module"))?;
+            let key = format!("{}\n{query}", module.name);
+            return Ok((module.name.clone(), key));
+        }
+        for module in &self.modules {
+            if module.symbols.iter().any(|sym| sym.name == query) {
+                let key = format!("{}\n{query}", module.name);
+                return Ok((module.name.clone(), key));
+            }
+        }
+        Err(err(format!("no symbol {query}")))
+    }
+
+    fn ghidra_query(&self, query: &str) -> Result<String> {
+        let Some(addr) = parse_user_hex(query) else {
+            return Ok(query.to_string());
+        };
+        let module = self
+            .modules
+            .iter()
+            .find(|m| m.contains(addr))
+            .ok_or_else(|| err("address is not in a module"))?;
+        let symbol = module
+            .symbols
+            .iter()
+            .filter(|sym| sym.addr <= addr)
+            .max_by_key(|sym| sym.addr);
+        match symbol {
+            Some(sym) if addr.saturating_sub(sym.addr) < 0x2000 => Ok(sym.name.clone()),
+            _ => Err(err("dec needs a symbol near this address")),
+        }
+    }
+
+    fn symbol_addr(&self, query: &str) -> Option<u64> {
+        if let Some(addr) = parse_user_hex(query) {
+            return Some(addr);
+        }
+        self.modules.iter().find_map(|m| m.symbols.iter().find(|s| s.name == query).map(|s| s.addr))
+    }
+
+    fn hittrace_text(&self) -> String {
+        if self.exec_hits.is_empty() {
+            return "no hit trace yet. step or run to record executed instructions".into();
+        }
+        let mut rows: Vec<(u64, u32)> = self.exec_hits.iter().map(|(addr, n)| (*addr, *n)).collect();
+        rows.sort_by_key(|(addr, _)| *addr);
+        rows.iter()
+            .take(80)
+            .map(|(addr, n)| format!("{addr:#x}  hits {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn disasm(&self, addr: u64, count: usize) -> Result<Vec<InsnView>> {
         let count = count.min(MAX_DISASM);
-        let bytes = self.read_vec(addr, count.saturating_mul(15).min(64 * 1024))?;
-        let decoded = disasm::disassemble(&bytes, addr, count, 64);
+        let origin = self.align_exec(addr);
+        let bytes = self.read_vec(origin, count.saturating_mul(15).min(64 * 1024))?;
+        let decoded = disasm::layout(&bytes, origin, origin, count, 64, &self.proven);
         let rip = self.regs.as_ref().map(|r| r.rip);
         Ok(decoded
             .into_iter()
@@ -1666,14 +1993,25 @@ impl Inner {
                     .get(&d.addr)
                     .cloned()
                     .or_else(|| symbols::symbolize(&self.modules, d.addr).filter(|s| !s.contains('+')));
-                let mut comment = self.comments.get(&d.addr).cloned().unwrap_or_default();
+                let user_comment = self.comments.get(&d.addr).cloned().unwrap_or_default();
+                let mut comment = user_comment.clone();
                 if let Some(target) = d.target {
-                    let sym = self.name_of(target);
-                    if !sym.is_empty() {
+                    let sym = if d.flow == Flow::Call {
+                        self.plt_symbol(target).unwrap_or_else(|| self.name_of(target))
+                    } else {
+                        self.name_of(target)
+                    };
+                    let note = if d.flow == Flow::Call {
+                        crate::apilib::prototype(&sym).map(|p| p.to_string())
+                    } else {
+                        None
+                    };
+                    let note = note.unwrap_or(sym);
+                    if !note.is_empty() {
                         if !comment.is_empty() {
                             comment.push_str("  ");
                         }
-                        comment.push_str(&sym);
+                        comment.push_str(&note);
                     }
                 }
                 InsnView {
@@ -1685,9 +2023,17 @@ impl Inner {
                     branch: d.target,
                     is_bp: self.bps.iter().any(|b| b.enabled && b.addr == d.addr),
                     is_ip: rip == Some(d.addr),
+                    hits: self.exec_hits.get(&d.addr).copied().unwrap_or(0),
+                    proven: self.proven.contains_key(&d.addr),
                 }
             })
             .collect())
+    }
+
+    fn plt_symbol(&self, addr: u64) -> Option<String> {
+        let bytes = self.read_vec(addr, 16).ok()?;
+        let got = disasm::plt_got(&bytes, addr)?;
+        self.modules.iter().find_map(|module| module.imports.get(&got).cloned())
     }
 
     fn name_of(&self, addr: u64) -> String {
@@ -1749,6 +2095,17 @@ impl Inner {
             changed: prev.is_some_and(|p| p.eflags != regs.eflags),
             text: regs.flag_text(),
         });
+        for index in 0..16 {
+            let name = XMM_NAMES[index];
+            let value = regs.get(name).unwrap_or(0);
+            let changed = prev.is_some_and(|old| old.xmm[index] != regs.xmm[index]);
+            rows.push(RegRow {
+                name,
+                value,
+                changed,
+                text: regs.xmm_text(index),
+            });
+        }
         Ok(rows)
     }
 
@@ -1854,6 +2211,147 @@ impl Inner {
         Ok(BlockView { start: addr, lines, successors: succ })
     }
 
+    fn function_start(&self, addr: u64) -> u64 {
+        let mut best = None;
+        let consider = |best: &mut Option<u64>, cand: u64| {
+            if cand <= addr && addr.saturating_sub(cand) < 0x2000 && best.is_none_or(|have| cand > have) {
+                *best = Some(cand);
+            }
+        };
+        for entry in &self.funcs {
+            consider(&mut best, *entry);
+        }
+        for module in &self.modules {
+            if !module.contains(addr) {
+                continue;
+            }
+            for sym in &module.symbols {
+                consider(&mut best, sym.addr);
+            }
+        }
+        best.unwrap_or(addr)
+    }
+
+    fn function_end(&self, start: u64) -> u64 {
+        let mut end = start.saturating_add(0x1000);
+        let consider = |end: &mut u64, cand: u64| {
+            if cand > start && cand < *end {
+                *end = cand;
+            }
+        };
+        for entry in &self.funcs {
+            consider(&mut end, *entry);
+        }
+        for module in &self.modules {
+            for sym in &module.symbols {
+                consider(&mut end, sym.addr);
+            }
+        }
+        end
+    }
+
+    fn edges_from(&self, addr: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (target, froms) in &self.xrefs {
+            if froms.contains(&addr) && !out.contains(target) {
+                out.push(*target);
+            }
+        }
+        out
+    }
+
+    fn show_addr(&self, addr: u64) -> String {
+        let name = self.name_of(addr);
+        if name.is_empty() {
+            format!("{addr:#x}")
+        } else {
+            format!("{name} {addr:#x}")
+        }
+    }
+
+    fn graph_text(&self, addr: u64) -> Result<String> {
+        let start = self.function_start(addr);
+        let end = self.function_end(start);
+        let mut queue = vec![start];
+        let mut seen = HashSet::new();
+        let mut blocks = Vec::new();
+        while let Some(leader) = queue.pop() {
+            if !seen.insert(leader) || leader < start || leader >= end || blocks.len() >= 48 {
+                continue;
+            }
+            let mut lines = Vec::new();
+            let mut succ = Vec::new();
+            let mut calls = Vec::new();
+            let mut cursor = leader;
+            for _ in 0..48 {
+                let Ok(insn) = self.decode_one(cursor) else { break };
+                lines.push(format!("{cursor:#x}  {}", insn.text));
+                for extra in self.edges_from(cursor) {
+                    if !succ.contains(&extra) {
+                        succ.push(extra);
+                    }
+                }
+                match insn.flow {
+                    Flow::Cond => {
+                        if !succ.contains(&insn.next) {
+                            succ.push(insn.next);
+                        }
+                        if let Some(target) = insn.target {
+                            if !succ.contains(&target) {
+                                succ.push(target);
+                            }
+                        }
+                        break;
+                    }
+                    Flow::Branch | Flow::Return => {
+                        if let Some(target) = insn.target {
+                            if !succ.contains(&target) {
+                                succ.push(target);
+                            }
+                        }
+                        break;
+                    }
+                    Flow::Call => {
+                        if let Some(target) = insn.target {
+                            calls.push(target);
+                        }
+                        cursor = insn.next;
+                    }
+                    _ => cursor = insn.next,
+                }
+                if cursor >= end {
+                    break;
+                }
+            }
+            for next in &succ {
+                if *next >= start && *next < end {
+                    queue.push(*next);
+                }
+            }
+            blocks.push((leader, lines, succ, calls));
+        }
+        blocks.sort_by_key(|(leader, _, _, _)| *leader);
+        let mut out = format!("procedure {}\n", self.show_addr(start));
+        if blocks.is_empty() {
+            out.push_str("no blocks\n");
+            return Ok(out);
+        }
+        for (leader, lines, succ, calls) in blocks {
+            out.push_str(&format!("block {leader:#x}\n"));
+            for line in lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            for call in calls {
+                out.push_str(&format!("  call {}\n", self.show_addr(call)));
+            }
+            for next in succ {
+                out.push_str(&format!("  -> {}\n", self.show_addr(next)));
+            }
+        }
+        Ok(out)
+    }
+
     fn thread_info(&self) -> Vec<ThreadInfo> {
         let Some(target) = self.target.as_ref() else { return Vec::new() };
         let current = target.current();
@@ -1878,6 +2376,7 @@ impl Inner {
                 enabled: b.enabled,
                 condition: b.condition.clone().unwrap_or_default(),
                 temporary: b.temporary,
+                hits: b.hits,
             })
             .collect()
     }
@@ -2015,11 +2514,13 @@ impl Inner {
     }
 
     fn analyze(&mut self) -> Result<String> {
+        let saved_xrefs = self.xrefs.clone();
         self.xrefs.clear();
         self.funcs.clear();
         self.strings.clear();
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut insns = 0usize;
+        let mut switch_cases = 0usize;
         for region in &regions {
             let len = ((region.end - region.start) as usize).min(2 * 1024 * 1024);
             let mut buf = vec![0u8; len];
@@ -2030,7 +2531,7 @@ impl Inner {
             for insn in decoded {
                 insns += 1;
                 if let Some(target) = insn.target {
-                    self.xrefs.entry(target).or_default().push(insn.addr);
+                    self.add_xref(target, insn.addr);
                     if insn.flow == Flow::Call {
                         self.funcs.insert(target);
                     }
@@ -2038,6 +2539,25 @@ impl Inner {
                 if insns >= 200_000 {
                     break;
                 }
+            }
+            let found = disasm::switches(&buf, region.start, &|addr, out| self.read_bytes(addr, out));
+            for table in found {
+                if !self.switch_lands(&table) {
+                    continue;
+                }
+                switch_cases += table.cases.len();
+                for target in &table.cases {
+                    self.add_xref(*target, table.at);
+                    self.case_label(*target);
+                }
+                if let Some(default_target) = table.default_target {
+                    self.add_xref(default_target, table.at);
+                }
+            }
+        }
+        for (target, froms) in saved_xrefs {
+            for from in froms {
+                self.add_xref(target, from);
             }
         }
         for addr in self.funcs.clone() {
@@ -2080,7 +2600,7 @@ impl Inner {
             }
         }
         Ok(format!(
-            "{} functions, {} xrefs, {} strings, {insns} instructions",
+            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
@@ -2190,6 +2710,65 @@ impl Inner {
     }
 }
 
+fn asm_match(hay: &str, query: &str) -> bool {
+    let (mnem, rest) = query
+        .split_once(char::is_whitespace)
+        .map(|(word, rest)| (word, rest.trim()))
+        .unwrap_or((query, ""));
+    let Some(word) = hay.split_whitespace().next() else {
+        return false;
+    };
+    if word != mnem {
+        return false;
+    }
+    rest.is_empty() || hay.contains(rest)
+}
+
+fn reg_delta(prev: &RegSet, now: &RegSet) -> String {
+    let pairs = [
+        ("rax", prev.rax, now.rax),
+        ("rbx", prev.rbx, now.rbx),
+        ("rcx", prev.rcx, now.rcx),
+        ("rdx", prev.rdx, now.rdx),
+        ("rsi", prev.rsi, now.rsi),
+        ("rdi", prev.rdi, now.rdi),
+        ("rbp", prev.rbp, now.rbp),
+        ("rsp", prev.rsp, now.rsp),
+        ("r8", prev.r8, now.r8),
+        ("r9", prev.r9, now.r9),
+        ("r10", prev.r10, now.r10),
+        ("r11", prev.r11, now.r11),
+        ("r12", prev.r12, now.r12),
+        ("r13", prev.r13, now.r13),
+        ("r14", prev.r14, now.r14),
+        ("r15", prev.r15, now.r15),
+        ("eflags", prev.eflags, now.eflags),
+    ];
+    let mut parts = Vec::new();
+    for (name, old, new) in pairs {
+        if old != new {
+            parts.push(format!("{name}={new:#x}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("  {}", parts.join(" "))
+    }
+}
+
+fn parse_user_hex(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
 fn reason_text(reason: &StopReason) -> String {
     match reason {
         StopReason::Entry => "entry".into(),
@@ -2199,6 +2778,7 @@ fn reason_text(reason: &StopReason) -> String {
         StopReason::Interrupt => "interrupt".into(),
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
+        StopReason::NewThread { tid } => format!("new thread {tid}"),
     }
 }
 
@@ -2223,6 +2803,11 @@ fn sig_name(sig: i32) -> &'static str {
     }
 }
 
+const XMM_NAMES: [&str; 16] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+    "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
+
 const CORE_CAPS: &[(&str, &str)] = &[
     ("step.in", "core"),
     ("step.over", "core"),
@@ -2243,7 +2828,15 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("search.strings", "core"),
     ("xrefs", "core"),
     ("analysis.functions", "core"),
+    ("analysis.switches", "core"),
+    ("analysis.graph", "core"),
+    ("analysis.api", "core"),
     ("trace", "core"),
+    ("trace.regs", "core"),
+    ("threads.break", "core"),
+    ("search.commands", "core"),
+    ("hittrace", "core"),
+    ("registers.xmm", "core"),
     ("watches", "core"),
     ("patches", "core"),
     ("scan", "core"),

@@ -35,6 +35,8 @@ impl Target {
     pub fn fault_addr(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
     pub fn remote_mprotect(&mut self, _addr: u64, _len: u64, _prot: i32) -> Result<()> { Err(err("no process")) }
     pub fn take_notes(&mut self) -> Vec<String> { Vec::new() }
+    pub fn set_break_on_thread(&mut self, _enabled: bool) {}
+    pub fn break_on_thread(&self) -> bool { false }
     pub fn detach(self) -> Result<()> { Ok(()) }
 }
 

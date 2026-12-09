@@ -1,7 +1,9 @@
+pub mod apilib;
 pub mod asmtext;
 pub mod backend;
 pub mod command;
 pub mod debugger;
+pub mod decomp;
 pub mod disasm;
 pub mod error;
 pub mod expr;

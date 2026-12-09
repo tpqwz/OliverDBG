@@ -19,6 +19,7 @@ enum Line {
         enabled: bool,
         kind: String,
         condition: String,
+        hits: u32,
     },
     Thr {
         tid: i32,
@@ -41,6 +42,7 @@ const AMBER: u32 = 0x00D6_A854;
 const RED: u32 = 0x00DC_6056;
 const GREEN: u32 = 0x0096_D68C;
 const BLUE: u32 = 0x008C_B4D6;
+const HIT: u32 = 0x006E_A8D6;
 const DIM: u32 = 0x00BE_BEB4;
 
 #[repr(C)]
@@ -344,6 +346,10 @@ struct Insn {
     label: String,
     is_bp: bool,
     is_ip: bool,
+    #[serde(default)]
+    hits: u32,
+    #[serde(default)]
+    proven: bool,
 }
 
 #[derive(Deserialize)]
@@ -360,6 +366,8 @@ struct Bp {
     kind: String,
     enabled: bool,
     condition: String,
+    #[serde(default)]
+    hits: u32,
 }
 
 #[derive(Deserialize)]
@@ -432,13 +440,17 @@ extern "C" fn toolbar(api: *const ViewApi) {
 }
 
 extern "C" fn toolbar_row(api: *const ViewApi) {
-    label(api, "path", 0);
-    text_edit(api, "path", "program", 320.0);
+    if button(api, "Open") {
+        command(api, "dialog open");
+    }
+    text_edit(api, "path", "program", 280.0);
     if button(api, "Launch") {
         let path = text_of(api, "path");
         command(api, &format!("launch {}", quote_arg(&path)));
     }
-    label(api, "pid", 0);
+    if button(api, "Processes") {
+        command(api, "dialog procs");
+    }
     text_edit(api, "pid", "pid", 72.0);
     if button(api, "Attach") {
         command(api, &format!("attach {}", text_of(api, "pid").trim()));
@@ -506,6 +518,8 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "patches" => scroll(api, "patches", false, 0.0, patch_body),
         "trace" => scroll(api, "trace", true, 0.0, trace_body),
+        "graph" => scroll(api, "graph", false, 0.0, graph_body),
+        "decompile" => scroll(api, "dec", false, 0.0, dec_body),
         "call stack" => scroll(api, "k", false, 0.0, k_body),
         "capabilities" => scroll(api, "caps", false, 0.0, caps_body),
         other => label(api, other, DIM),
@@ -535,11 +549,18 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         if !row.label.is_empty() && !module_name {
             label(api, &format!("{}:", row.label), BLUE);
         }
-        let line = format!("{:016x}  {:<22} {}", row.addr, row.bytes, row.text);
+        let mark = if row.hits > 0 {
+            format!("{:>4} ", row.hits)
+        } else {
+            "     ".into()
+        };
+        let line = format!("{mark}{:016x}  {:<22} {}", row.addr, row.bytes, row.text);
         let rgb = if row.is_ip {
             GREEN
         } else if row.is_bp {
             RED
+        } else if row.proven {
+            HIT
         } else {
             AMBER
         };
@@ -587,7 +608,14 @@ extern "C" fn regs_lines(api: *const ViewApi) {
         return;
     };
     for row in rows {
-        let line = format!("{:<8} {}", row.name, row.text);
+        let body = if row.name.starts_with("xmm") {
+            row.text.clone()
+        } else if row.text.is_empty() {
+            format!("{:x}", row.value)
+        } else {
+            format!("{:x}  {}", row.value, row.text)
+        };
+        let line = format!("{:<8} {body}", row.name);
         let rgb = if row.changed { RED } else { 0 };
         let hit = selectable(api, &line, false, rgb);
         if hit & 1 != 0 {
@@ -700,6 +728,7 @@ extern "C" fn bp_body(api: *const ViewApi) {
                 enabled: bp.enabled,
                 kind: bp.kind,
                 condition: bp.condition,
+                hits: bp.hits,
             }
         });
         horizontal(api, bp_line);
@@ -712,12 +741,13 @@ extern "C" fn bp_line(api: *const ViewApi) {
         enabled,
         kind,
         condition,
+        hits,
     } = LINE.with(|c| take_line(&c))
     else {
         return;
     };
     let mark = if enabled { "on " } else { "off" };
-    let line = format!("{mark} {addr:#x}  {kind}  {condition}");
+    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}");
     if selectable(
         api,
         &line,
@@ -932,6 +962,54 @@ extern "C" fn trace_body(api: *const ViewApi) {
     }
 }
 
+extern "C" fn graph_body(api: *const ViewApi) {
+    let value = query_value(api, "graph");
+    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.is_empty() {
+        label(api, "no graph. command: graph <symbol>", DIM);
+        return;
+    }
+    for line in text.lines() {
+        let shown = line.trim_end();
+        if shown.is_empty() {
+            continue;
+        }
+        let rgb = if shown.starts_with("block ") || shown.starts_with("procedure ") {
+            BLUE
+        } else if shown.trim_start().starts_with("->") || shown.trim_start().starts_with("call ") {
+            GREEN
+        } else {
+            0
+        };
+        if selectable(api, shown, false, rgb) & 1 != 0 {
+            if let Some(addr) = shown.split_whitespace().find_map(parse_hex) {
+                follow_addr(api, addr);
+            }
+        }
+    }
+}
+
+extern "C" fn dec_body(api: *const ViewApi) {
+    let value = query_value(api, "decompile");
+    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.is_empty() {
+        label(api, "no decompilation. command: dec <symbol>", DIM);
+        return;
+    }
+    for line in text.lines() {
+        let shown = line.trim_end();
+        if shown.is_empty() {
+            continue;
+        }
+        let addr = shown.split_whitespace().next().and_then(parse_hex);
+        if selectable(api, shown, false, 0) & 1 != 0 {
+            if let Some(addr) = addr {
+                follow_addr(api, addr);
+            }
+        }
+    }
+}
+
 extern "C" fn k_body(api: *const ViewApi) {
     let Ok(rows) = list::<Frame>(api, "callstack") else {
         return;
@@ -1125,6 +1203,7 @@ mod tests {
             "watches",
             "patches",
             "trace",
+            "graph",
             "call stack",
             "capabilities",
             "nope",

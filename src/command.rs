@@ -90,6 +90,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "modules" | "lm" => Ok(fmt_modules(dbg)),
         "maps" => Ok(fmt_maps(dbg)),
         "threads" => Ok(fmt_threads(dbg)),
+        "threadbreak" => cmd_threadbreak(dbg, &args[1..]),
         "thread" => {
             let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
             dbg.select_thread(tid)?;
@@ -127,12 +128,24 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             let n = need(&args, 1)?.parse::<u32>().map_err(|_| err("trace count is not an integer"))?;
             resume(dbg, Resume::Trace(n))
         }
+        "hittrace" => Ok(dbg.hittrace()),
+        "graph" => {
+            let rest = after_words(line, 1);
+            let addr = if rest.trim().is_empty() {
+                dbg.stop().map(|s| s.rip).ok_or_else(|| err("graph needs an address"))?
+            } else {
+                dbg.eval(rest.trim())?
+            };
+            dbg.graph(addr)
+        }
+        "dec" | "decompile" => dbg.decompile(&after_words(line, 1)),
         "find" => cmd_find(dbg, line),
+        "findasm" => dbg.find_asm(&after_words(line, 1)),
         "xref" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             let xs = dbg.xrefs(addr);
             if xs.is_empty() {
-                Ok(format!("no xrefs to {addr:#x}. run analyze first"))
+                Ok(format!("no xrefs to {addr:#x}"))
             } else {
                 Ok(xs.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join("\n"))
             }
@@ -412,6 +425,7 @@ fn fmt_stop(stop: &StopInfo) -> String {
         StopReason::Interrupt => "interrupt".into(),
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
+        StopReason::NewThread { tid } => format!("new thread {tid}"),
     };
     format!("pid {} tid {} rip {:#x} {why}", stop.pid, stop.tid, stop.rip)
 }
@@ -475,6 +489,21 @@ fn fmt_maps(dbg: &Debugger) -> String {
         out.push_str(&format!("{:016x}-{:016x} {} {}\n", r.start, r.end, r.perms, r.path));
     }
     out
+}
+
+fn cmd_threadbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args.first().map(String::as_str) {
+        None => Ok(if dbg.break_on_thread() { "threadbreak on" } else { "threadbreak off" }.into()),
+        Some("on") => {
+            dbg.set_break_on_thread(true)?;
+            Ok("threadbreak on".into())
+        }
+        Some("off") => {
+            dbg.set_break_on_thread(false)?;
+            Ok("threadbreak off".into())
+        }
+        Some(_) => Err(err("threadbreak on|off")),
+    }
 }
 
 fn fmt_threads(dbg: &Debugger) -> String {
@@ -643,9 +672,14 @@ db <expr> [len]            hex dump
 eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 lm | maps | threads | thread <tid>
+threadbreak [on|off]       stop when a thread is created
 sym <name> | label <expr> <name> | comment <expr> <text>
 watch <expr> | watches | unwatch <expr>
-trace <count>
+trace <count>              single-step and record a hit trace
+hittrace                   executed instructions and hit counts
+graph [expr]               procedure graph from here or the current instruction
+dec <symbol|addr>          decompile that function with Ghidra
+findasm <mnemonic> [text]  every instruction with that mnemonic
 find <text>
 xref <expr> | analyze
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x

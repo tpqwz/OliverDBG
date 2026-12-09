@@ -30,6 +30,18 @@ impl Region {
     }
 }
 
+fn xmm_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("xmm")?;
+    let index: usize = rest.parse().ok()?;
+    if index < 16 { Some(index) } else { None }
+}
+
+fn low_xmm(bytes: &[u8; 16]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(buf)
+}
+
 fn libc_prot_read() -> i32 {
     1
 }
@@ -68,6 +80,8 @@ pub struct RegSet {
     pub gs: u64,
     pub fs_base: u64,
     pub gs_base: u64,
+    /// XMM0–XMM15, each 16 bytes, little-endian as stored by the CPU.
+    pub xmm: [[u8; 16]; 16],
 }
 
 impl RegSet {
@@ -100,6 +114,10 @@ impl RegSet {
             "gs" => self.gs,
             "fs_base" => self.fs_base,
             "gs_base" => self.gs_base,
+            "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" | "xmm8"
+            | "xmm9" | "xmm10" | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15" => {
+                return xmm_index(&n).map(|i| low_xmm(&self.xmm[i]));
+            }
             "eax" => self.rax & 0xffff_ffff,
             "ebx" => self.rbx & 0xffff_ffff,
             "ecx" => self.rcx & 0xffff_ffff,
@@ -158,9 +176,23 @@ impl RegSet {
             "bl" => self.rbx = (self.rbx & !0xff) | (value & 0xff),
             "cl" => self.rcx = (self.rcx & !0xff) | (value & 0xff),
             "dl" => self.rdx = (self.rdx & !0xff) | (value & 0xff),
+            "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" | "xmm8"
+            | "xmm9" | "xmm10" | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15" => {
+                let Some(i) = xmm_index(&n) else { return false };
+                self.xmm[i][..8].copy_from_slice(&value.to_le_bytes());
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Sixteen bytes, most significant byte first, so the number reads left to right.
+    pub fn xmm_text(&self, index: usize) -> String {
+        let mut out = String::with_capacity(32);
+        for byte in self.xmm[index].iter().rev() {
+            out.push_str(&format!("{byte:02X}"));
+        }
+        out
     }
 
     pub fn flag_text(&self) -> String {

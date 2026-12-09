@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "oliverdbg"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "eframe",
  "egui_dock",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "oliverdbg-view"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde",
  "serde_json",

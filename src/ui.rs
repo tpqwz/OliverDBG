@@ -670,6 +670,8 @@ enum Tab {
     Watches,
     Patches,
     Trace,
+    Graph,
+    Decomp,
     CallStack,
     Caps,
 }
@@ -690,6 +692,8 @@ impl Tab {
             Tab::Watches => "watches",
             Tab::Patches => "patches",
             Tab::Trace => "trace",
+            Tab::Graph => "graph",
+            Tab::Decomp => "decompile",
             Tab::CallStack => "call stack",
             Tab::Caps => "capabilities",
         }
@@ -737,6 +741,8 @@ struct App {
     view_note: String,
     quit: bool,
     loader: ViewLoader,
+    file_dialog: Option<FileDialog>,
+    proc_dialog: Option<ProcDialog>,
 }
 
 impl App {
@@ -761,7 +767,9 @@ impl App {
                 Tab::Maps,
                 Tab::Threads,
                 Tab::Patches,
+                Tab::Decomp,
                 Tab::Trace,
+                Tab::Graph,
             ],
         );
         let (loader, view_note) = ViewLoader::open();
@@ -780,6 +788,8 @@ impl App {
             view_note,
             quit: false,
             loader,
+            file_dialog: None,
+            proc_dialog: None,
         };
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
@@ -823,6 +833,16 @@ impl App {
         let line = line.trim();
         if line.is_empty() {
             return String::new();
+        }
+        if line == "dialog open" {
+            self.file_dialog = Some(FileDialog::start(self.start_dir()));
+            self.proc_dialog = None;
+            return "choose a program".into();
+        }
+        if line == "dialog procs" {
+            self.proc_dialog = Some(ProcDialog::load());
+            self.file_dialog = None;
+            return "choose a process".into();
         }
         match self.dbg.command(line) {
             Ok(text) => {
@@ -878,6 +898,8 @@ impl App {
                             "label": row.label,
                             "is_bp": row.is_bp,
                             "is_ip": row.is_ip,
+                            "hits": row.hits,
+                            "proven": row.proven,
                         }))
                         .collect::<Vec<_>>()),
                     Err(e) => err(e.to_string()),
@@ -921,6 +943,7 @@ impl App {
                     "kind": bp.kind,
                     "enabled": bp.enabled,
                     "condition": bp.condition,
+                    "hits": bp.hits,
                 }))
                 .collect::<Vec<_>>()),
             "modules" => serde_json::json!(self
@@ -978,6 +1001,8 @@ impl App {
                     .collect::<Vec<_>>()),
                 Err(e) => err(e.to_string()),
             },
+            "decompile" => serde_json::json!({"text": self.dbg.last_decompile()}),
+            "graph" => serde_json::json!({"text": self.dbg.last_graph()}),
             "caps" => serde_json::json!(self
                 .dbg
                 .capabilities()
@@ -1084,11 +1109,269 @@ fn format_stop(stop: &StopInfo) -> String {
         StopReason::Interrupt => "interrupt".into(),
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
+        StopReason::NewThread { tid } => format!("new thread {tid}"),
     };
     format!(
         "pid {} tid {} rip {:#x} {why}",
         stop.pid, stop.tid, stop.rip
     )
+}
+
+struct FileDialog {
+    dir: PathBuf,
+    filter: String,
+    selected: Option<PathBuf>,
+    error: String,
+}
+
+struct DirRow {
+    name: String,
+    path: PathBuf,
+    dir: bool,
+}
+
+impl FileDialog {
+    fn start(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            filter: String::new(),
+            selected: None,
+            error: String::new(),
+        }
+    }
+
+    fn rows(&self) -> Vec<DirRow> {
+        let mut rows = Vec::new();
+        let filter = self.filter.to_lowercase();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return rows;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && filter.is_empty() {
+                continue;
+            }
+            if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                continue;
+            }
+            let path = ent.path();
+            let dir = ent.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            rows.push(DirRow { name, path, dir });
+        }
+        rows.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
+        rows
+    }
+}
+
+struct ProcRow {
+    pid: i32,
+    comm: String,
+    cmd: String,
+}
+
+struct ProcDialog {
+    rows: Vec<ProcRow>,
+    filter: String,
+    selected: Option<i32>,
+}
+
+impl ProcDialog {
+    fn load() -> Self {
+        Self {
+            rows: list_processes(),
+            filter: String::new(),
+            selected: None,
+        }
+    }
+}
+
+fn list_processes() -> Vec<ProcRow> {
+    let mut rows = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return rows;
+    };
+    for ent in dir.flatten() {
+        let Ok(pid) = ent.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+        let cmd = cmd.trim().to_string();
+        if comm.is_empty() && cmd.is_empty() {
+            continue;
+        }
+        rows.push(ProcRow { pid, comm, cmd });
+    }
+    rows.sort_by(|a, b| b.cmd.is_empty().cmp(&a.cmd.is_empty()).then(a.pid.cmp(&b.pid)));
+    rows
+}
+
+impl App {
+    fn start_dir(&self) -> PathBuf {
+        let typed = self.texts.get("path").cloned().unwrap_or_default();
+        let path = PathBuf::from(typed);
+        if path.is_dir() {
+            return path;
+        }
+        if let Some(parent) = path.parent() {
+            if parent.is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/home"))
+    }
+
+    fn file_window(&mut self, ctx: &egui::Context) {
+        let mut dialog = match self.file_dialog.take() {
+            Some(dialog) => dialog,
+            None => return,
+        };
+        let mut keep = true;
+        let mut cancel = false;
+        let mut chosen: Option<PathBuf> = None;
+        egui::Window::new("Open program")
+            .open(&mut keep)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Up").clicked() {
+                        if let Some(parent) = dialog.dir.parent() {
+                            dialog.dir = parent.to_path_buf();
+                            dialog.selected = None;
+                            dialog.error.clear();
+                        }
+                    }
+                    ui.label(RichText::new(dialog.dir.display().to_string()).monospace());
+                });
+                ui.horizontal(|ui| {
+                    ui.label("filter");
+                    ui.add(TextEdit::singleline(&mut dialog.filter).desired_width(180.0).hint_text("name"));
+                });
+                if !dialog.error.is_empty() {
+                    ui.label(RichText::new(&dialog.error).color(Color32::from_rgb(220, 96, 86)));
+                }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    let rows = dialog.rows();
+                    if rows.is_empty() {
+                        ui.label("empty");
+                    }
+                    for row in rows {
+                        let mark = if row.dir { "dir  " } else { "file " };
+                        let text = format!("{mark}{}", row.name);
+                        let on = dialog.selected.as_ref() == Some(&row.path);
+                        let resp = ui.selectable_label(on, RichText::new(text).monospace());
+                        if resp.double_clicked() {
+                            if row.dir {
+                                dialog.dir = row.path.clone();
+                                dialog.selected = None;
+                            } else {
+                                chosen = Some(row.path.clone());
+                            }
+                        } else if resp.clicked() {
+                            dialog.selected = Some(row.path.clone());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        if let Some(path) = dialog.selected.clone() {
+                            if path.is_dir() {
+                                dialog.dir = path;
+                                dialog.selected = None;
+                            } else {
+                                chosen = Some(path);
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            keep = false;
+        }
+        if let Some(path) = chosen {
+            let shown = path.display().to_string();
+            self.texts.insert("path".into(), shown.clone());
+            self.run_cmd(&format!("launch {}", quote_arg(&shown)));
+            self.file_dialog = None;
+        } else if keep {
+            self.file_dialog = Some(dialog);
+        }
+    }
+
+    fn proc_window(&mut self, ctx: &egui::Context) {
+        let mut dialog = match self.proc_dialog.take() {
+            Some(dialog) => dialog,
+            None => return,
+        };
+        let mut keep = true;
+        let mut cancel = false;
+        let mut attach: Option<i32> = None;
+        let self_pid = std::process::id() as i32;
+        egui::Window::new("Attach to process")
+            .open(&mut keep)
+            .resizable(true)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("filter");
+                    ui.add(TextEdit::singleline(&mut dialog.filter).desired_width(220.0).hint_text("name or pid"));
+                    if ui.button("Refresh").clicked() {
+                        dialog.rows = list_processes();
+                    }
+                });
+                ui.label("Attaching to a process that is not a child of OliverDBG needs kernel.yama.ptrace_scope=0.");
+                let filter = dialog.filter.to_lowercase();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    for row in &dialog.rows {
+                        let hay = format!("{} {} {}", row.pid, row.comm, row.cmd).to_lowercase();
+                        if !filter.is_empty() && !hay.contains(&filter) {
+                            continue;
+                        }
+                        let cmd = if row.cmd.is_empty() { row.comm.clone() } else { row.cmd.clone() };
+                        let cmd: String = cmd.chars().take(140).collect();
+                        let text = format!("{:>7}  {:<16} {cmd}", row.pid, row.comm);
+                        let mine = row.pid == self_pid;
+                        let color = if mine {
+                            Color32::from_rgb(140, 140, 130)
+                        } else {
+                            Color32::from_rgb(210, 210, 204)
+                        };
+                        let resp = ui.selectable_label(dialog.selected == Some(row.pid), RichText::new(text).monospace().color(color));
+                        if resp.double_clicked() && !mine {
+                            attach = Some(row.pid);
+                        } else if resp.clicked() && !mine {
+                            dialog.selected = Some(row.pid);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Attach").clicked() {
+                        attach = dialog.selected;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            keep = false;
+        }
+        if let Some(pid) = attach {
+            self.texts.insert("pid".into(), pid.to_string());
+            self.run_cmd(&format!("attach {pid}"));
+            self.proc_dialog = None;
+        } else if keep {
+            self.proc_dialog = Some(dialog);
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1115,6 +1398,9 @@ impl eframe::App for App {
             DockArea::new(&mut dock).show_inside(ui, self);
             self.dock = dock;
         });
+        let ctx = ui.ctx().clone();
+        self.file_window(&ctx);
+        self.proc_window(&ctx);
     }
 }
 

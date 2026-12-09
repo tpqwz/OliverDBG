@@ -28,4 +28,5 @@ pub enum RawKind {
     Interrupt,
     Exited(i32),
     Signaled(i32),
+    NewThread,
 }

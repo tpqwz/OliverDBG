@@ -12,3 +12,13 @@
 - `wait` only reaps this target's threads. `waitpid(-1)` would steal another debug session in the same process.
 - Other threads are stopped with `tgkill(SIGSTOP)`. `PTRACE_INTERRUPT` does not stop a `TRACEME` child.
 - A software breakpoint is recognized before the single-step bit in DR6. That bit stays set after stepping off the breakpoint.
+- Hit trace: a stop or a traced step records that RIP as an instruction start. The listing breaks a longer decode that would cover a recorded start. An edge is recorded only when the previous record is the immediately previous instruction.
+- XMM0–XMM15 come from `PTRACE_GETFPREGS` (`user_fpregs_struct.xmm_space`). The pane shows the 16 bytes most-significant-first. `xmmN` in an expression is the low 8 bytes.
+- Jump tables: relative form is `cmp`, `ja`, `lea` of a RIP-relative table, `movsxd` scale 4, `add`, `jmp` reg. Absolute form is `cmp`, `ja`, `jmp qword ptr [index*8+disp]`; each slot is an address. A target outside executable memory drops the whole table.
+- `dec` runs Ghidra `analyzeHeadless` on the module file with `ghidra/OliverDec.java`. The Flatpak install's `launch.properties` symlink is dangling, so the launcher is rebuilt under the temp dir with `launch.properties.orig`. A new xref bumps a generation and drops the cached C. Ghidra addresses are shifted by runtime entry minus the address Ghidra printed for the function.
+- `graph` walks one procedure. The start is the nearest function or symbol at or before the address, within 8 KiB. The end is the next one, or 4 KiB later. Blocks end at a jump or a return. A call stays in the block.
+- API comments: the callee name is stripped of `@plt` and `@GLIBC_…`. A name with `+offset` is not annotated. The table is sorted and looked up by binary search.
+- Assembler memory forms are `[base]`, `[base+disp]`, `[rip+disp]`, and `[base+index*scale+disp]`. Scale is 1, 2, 4, or 8. `rsp` cannot be the index. `rip` cannot take an index.
+- Run trace compares general registers to the snapshot from the previous traced step. `rip` is the line address, so it is not repeated in the delta. The snapshot is separate from the register pane, which still compares user-visible stops.
+- `threadbreak` is off by default. A clone, fork, or vfork event then continues both tasks. When it is on, both stay stopped and the new task becomes the current thread.
+- `findasm` walks executable mappings, skips vdso, vvar, and vsyscall, and stops after 40 hits or 200000 instructions. A call's haystack includes the PLT import name, so `findasm call usleep` matches `call usleep@plt`, and the result line shows that name.

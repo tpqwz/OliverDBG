@@ -1,5 +1,6 @@
 use crate::model::Region;
-use object::{Object, ObjectSegment, ObjectSymbol};
+use object::{Object, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -15,6 +16,8 @@ pub struct Module {
     pub base: u64,
     pub end: u64,
     pub symbols: Vec<Sym>,
+    /// Runtime address of a GOT slot to the imported function name.
+    pub imports: HashMap<u64, String>,
 }
 
 impl Module {
@@ -56,8 +59,8 @@ pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
         }
         let base = group.iter().map(|r| r.start).min().unwrap();
         let end = group.iter().map(|r| r.end).max().unwrap();
-        let symbols = if path.starts_with('[') {
-            Vec::new()
+        let (symbols, imports) = if path.starts_with('[') {
+            (Vec::new(), HashMap::new())
         } else {
             load_syms(&path, &group)
         };
@@ -66,22 +69,23 @@ pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
             base,
             end,
             symbols,
+            imports,
         });
     }
     modules
 }
 
-fn load_syms(path: &str, group: &[&Region]) -> Vec<Sym> {
+fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>) {
     let data = match std::fs::read(path) {
         Ok(d) if d.len() <= 64 * 1024 * 1024 => d,
-        _ => return Vec::new(),
+        _ => return (Vec::new(), HashMap::new()),
     };
     let obj = match object::File::parse(&*data) {
         Ok(o) => o,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), HashMap::new()),
     };
     if obj.architecture() != object::Architecture::X86_64 {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
     let bias = bias(&obj, group);
     let mut syms = Vec::new();
@@ -108,7 +112,43 @@ fn load_syms(path: &str, group: &[&Region]) -> Vec<Sym> {
     }
     syms.sort_by_key(|s| s.addr);
     syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-    syms
+    (syms, jump_slots(&obj, bias))
+}
+
+fn jump_slots(obj: &object::File<'_>, bias: u64) -> HashMap<u64, String> {
+    let mut out = HashMap::new();
+    let Some(dynsyms) = obj.dynamic_symbol_table() else {
+        return out;
+    };
+    let Some(rels) = obj.dynamic_relocations() else {
+        return out;
+    };
+    for (offset, rel) in rels {
+        let object::RelocationFlags::Elf { r_type } = rel.flags() else {
+            continue;
+        };
+        if r_type != object::elf::R_X86_64_JUMP_SLOT {
+            continue;
+        }
+        let RelocationTarget::Symbol(index) = rel.target() else {
+            continue;
+        };
+        let Ok(sym) = dynsyms.symbol_by_index(index) else {
+            continue;
+        };
+        let Ok(name) = sym.name() else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let base = name.split('@').next().unwrap_or(name);
+        if base.is_empty() {
+            continue;
+        }
+        out.insert(offset.wrapping_add(bias), base.to_string());
+    }
+    out
 }
 
 fn bias(obj: &object::File<'_>, group: &[&Region]) -> u64 {

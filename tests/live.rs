@@ -246,6 +246,136 @@ fn disasm_text(dbg: &Debugger, name: &str) -> String {
 }
 
 #[test]
+fn findasm_call_usleep_hits_the_plt_call() {
+    let (dbg, _bomb) = launched();
+    let text = dbg.command("findasm call usleep").expect("findasm");
+    assert!(text.to_ascii_lowercase().contains("usleep"), "{text}");
+    assert!(text.contains("call"), "{text}");
+}
+
+#[test]
+fn threadbreak_stops_on_the_worker() {
+    let (dbg, _bomb) = launched();
+    dbg.command("threadbreak on").expect("on");
+    dbg.begin(Resume::Continue).expect("run");
+    let mut saw = false;
+    for _ in 0..6 {
+        let stop = dbg.wait().expect("wait");
+        if matches!(stop.reason, StopReason::NewThread { .. }) {
+            saw = true;
+            assert!(dbg.threads().len() >= 2, "new thread was not listed");
+            break;
+        }
+        dbg.begin(Resume::Continue).expect("continue");
+    }
+    assert!(saw, "no new-thread stop");
+}
+
+#[test]
+fn trace_records_the_register_wide_writes() {
+    let (dbg, _bomb) = launched();
+    let wide = dbg.symbol("wide").expect("wide");
+    let stop = run_until(&dbg, wide);
+    assert_eq!(stop.rip, wide);
+    dbg.begin(Resume::Trace(5)).expect("trace");
+    dbg.wait().expect("trace stop");
+    let lines = dbg.trace_lines();
+    assert!(
+        lines.iter().any(|line| line.contains("rax=0x1122334455667788")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn call_to_usleep_shows_its_argument() {
+    let (dbg, _bomb) = launched();
+    let main = dbg.symbol("main").expect("main");
+    let rows = dbg.disasm(main, 80).expect("disasm");
+    let hit = rows.iter().any(|row| row.comment.contains("usleep(usec)"));
+    assert!(hit, "no usleep prototype in comments");
+    let hit = rows.iter().any(|row| row.comment.contains("pthread_create(thread, attr, start, arg)"));
+    assert!(hit, "no pthread_create prototype in comments");
+}
+
+#[test]
+fn graph_of_parent_names_the_call_to_leaf() {
+    let (dbg, _bomb) = launched();
+    let parent = dbg.symbol("parent").expect("parent");
+    let text = dbg.command(&format!("graph {parent:#x}")).expect("graph");
+    assert!(text.contains("block "), "{text}");
+    assert!(text.contains("leaf"), "{text}");
+}
+
+#[test]
+fn decompile_leaf_shows_the_addition() {
+    let (dbg, _bomb) = launched();
+    match dbg.command("dec leaf") {
+        Ok(text) => {
+            assert!(text.contains("return"), "{text}");
+            assert!(text.contains("box"), "{text}");
+        }
+        Err(e) => assert!(e.to_string().contains("not installed"), "{e}"),
+    }
+}
+
+#[test]
+fn analyze_records_switch_cases() {
+    let (dbg, _bomb) = launched();
+    let sw = dbg.symbol("sw").expect("sw");
+    let report = dbg.command("analyze").expect("analyze");
+    assert!(report.contains("switch cases"), "{report}");
+    let rows = dbg.disasm(sw, 48).expect("disasm");
+    let case = rows
+        .iter()
+        .find(|row| row.text.to_ascii_lowercase().contains("0xa") || row.text.to_ascii_lowercase().contains("0ah"))
+        .expect("case that returns 10");
+    let from = dbg.xrefs(case.addr);
+    assert!(!from.is_empty(), "no xref to {case:?}\n{report}");
+}
+
+#[test]
+fn xmm0_is_visible_at_the_return_from_wide() {
+    let (dbg, _bomb) = launched();
+    let wide = dbg.symbol("wide").expect("wide");
+    let rows = dbg.disasm(wide, 24).expect("disasm wide");
+    let ret = rows
+        .iter()
+        .find(|row| row.text.to_ascii_lowercase().starts_with("ret"))
+        .expect("ret in wide");
+    let stop = run_until(&dbg, ret.addr);
+    assert_eq!(stop.rip, ret.addr);
+    let regs = dbg.registers().expect("regs");
+    let xmm0 = regs.iter().find(|row| row.name == "xmm0").expect("xmm0 row");
+    assert!(
+        xmm0.text.contains("1122334455667788") && xmm0.text.contains("99AABBCCDDEEFF00"),
+        "{}",
+        xmm0.text
+    );
+    assert_eq!(dbg.command("eval xmm0").expect("eval"), "0x1122334455667788");
+}
+
+#[test]
+fn hit_trace_marks_the_breakpoint_and_keeps_its_start() {
+    let (dbg, _bomb) = launched();
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.set_soft_bp(hit).expect("bp");
+    dbg.begin(Resume::Continue).expect("run");
+    let stop = dbg.wait().expect("wait");
+    assert_eq!(stop.rip, hit);
+    let text = dbg.command("hittrace").expect("hittrace");
+    assert!(text.contains(&format!("{hit:#x}")), "{text}");
+    let rows = dbg.disasm(hit, 4).expect("disasm");
+    assert!(rows[0].proven && rows[0].hits >= 1, "{:?}", rows[0].text);
+    let around = dbg.disasm(hit.wrapping_sub(1), 8).expect("around");
+    assert!(
+        around.iter().any(|row| row.addr == hit && row.proven),
+        "hit start disappeared"
+    );
+    let bps = dbg.breakpoints();
+    assert!(bps.iter().any(|bp| bp.addr == hit && bp.hits >= 1));
+}
+
+#[test]
 fn attach_to_the_current_pid_does_not_call_ptrace_again() {
     let (dbg, _bomb) = launched();
     let pid = dbg.pid().expect("pid");

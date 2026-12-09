@@ -25,6 +25,7 @@ pub struct Target {
     gadget: Option<u64>,
     notes: Vec<String>,
     kill_on_drop: bool,
+    break_on_thread: bool,
 }
 
 impl Target {
@@ -114,6 +115,7 @@ impl Target {
             gadget: None,
             notes: Vec::new(),
             kill_on_drop: true,
+            break_on_thread: false,
         })
     }
 
@@ -165,6 +167,14 @@ impl Target {
     pub fn all_stopped(&self) -> bool {
         self.threads.values().all(|running| !running)
     }
+    pub fn set_break_on_thread(&mut self, enabled: bool) {
+        self.break_on_thread = enabled;
+    }
+
+    pub fn break_on_thread(&self) -> bool {
+        self.break_on_thread
+    }
+
     pub fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
@@ -240,7 +250,9 @@ impl Target {
 
     pub fn regs(&self) -> Result<RegSet> {
         let raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
-        Ok(from_libc(&raw))
+        let mut regs = from_libc(&raw);
+        regs.xmm = read_xmm(self.current)?;
+        Ok(regs)
     }
 
     pub fn set_regs(&self, regs: &RegSet) -> Result<()> {
@@ -264,6 +276,7 @@ impl Target {
         raw.rip = regs.rip;
         raw.eflags = regs.eflags;
         ptrace::setregs(Pid::from_raw(self.current), raw).map_err(|e| err(format!("setregs: {e}")))?;
+        write_xmm(self.current, &regs.xmm)?;
         Ok(())
     }
 
@@ -408,7 +421,11 @@ impl Target {
             self.threads.insert(new, false);
             let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
             self.sync_hw_tid(new)?;
-            self.notes.push(format!("thread {new} created"));
+            self.notes.push(format!("thread {new} created by {tid}"));
+            if self.break_on_thread {
+                self.current = new;
+                return Ok(Some(RawStop { tid: new, kind: RawKind::NewThread }));
+            }
             self.cont_tid(tid, None)?;
             self.cont_tid(new, None)?;
             return Ok(None);
@@ -624,7 +641,67 @@ fn from_libc(r: &libc::user_regs_struct) -> RegSet {
         gs: r.gs,
         fs_base: r.fs_base,
         gs_base: r.gs_base,
+        xmm: [[0u8; 16]; 16],
     }
+}
+
+fn read_xmm(tid: i32) -> Result<[[u8; 16]; 16]> {
+    // SAFETY: user_fpregs_struct is a plain C object. Zeroed bytes are a valid
+    // starting value, and ptrace writes the saved XMM state into it.
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETFPREGS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            &mut fp as *mut libc::user_fpregs_struct,
+        )
+    };
+    if rc != 0 {
+        return Err(err(format!("getfpregs: {}", std::io::Error::last_os_error())));
+    }
+    let mut out = [[0u8; 16]; 16];
+    for reg in 0..16 {
+        for word in 0..4 {
+            let value = fp.xmm_space[reg * 4 + word].to_le_bytes();
+            out[reg][word * 4..word * 4 + 4].copy_from_slice(&value);
+        }
+    }
+    Ok(out)
+}
+
+fn write_xmm(tid: i32, xmm: &[[u8; 16]; 16]) -> Result<()> {
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETFPREGS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            &mut fp as *mut libc::user_fpregs_struct,
+        )
+    };
+    if rc != 0 {
+        return Err(err(format!("getfpregs: {}", std::io::Error::last_os_error())));
+    }
+    for reg in 0..16 {
+        for word in 0..4 {
+            let bytes = &xmm[reg][word * 4..word * 4 + 4];
+            fp.xmm_space[reg * 4 + word] = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+    }
+    // SAFETY: fp was read from this stopped thread and only the XMM words changed.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETFPREGS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            &mut fp as *mut libc::user_fpregs_struct,
+        )
+    };
+    if rc != 0 {
+        return Err(err(format!("setfpregs: {}", std::io::Error::last_os_error())));
+    }
+    Ok(())
 }
 
 fn ptrace_hint(e: Errno) -> crate::error::Error {
