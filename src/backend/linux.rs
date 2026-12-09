@@ -1,0 +1,641 @@
+use super::{HwSlot, RawKind, RawStop};
+use crate::error::{err, Result, MAX_READ};
+use crate::model::{parse_map_line, Region, RegSet};
+use nix::errno::Errno;
+use nix::sys::ptrace::{self, Options};
+use nix::sys::signal::Signal;
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::{fork, ForkResult, Pid};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::raw::{c_char, c_void};
+use std::path::Path;
+
+const DR_BASE: u64 = 848;
+const EVENT_STOP: i32 = 128;
+
+pub struct Target {
+    pid: i32,
+    mem: i32,
+    current: i32,
+    /// tid -> currently running
+    threads: HashMap<i32, bool>,
+    opts: Options,
+    hw: Vec<HwSlot>,
+    gadget: Option<u64>,
+    notes: Vec<String>,
+    kill_on_drop: bool,
+}
+
+impl Target {
+    pub fn launch(path: &Path, args: &[String]) -> Result<Self> {
+        let file = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| err("path contains a NUL"))?;
+        let mut owned = Vec::new();
+        owned.push(file);
+        for a in args {
+            owned.push(CString::new(a.as_str()).map_err(|_| err("argument contains a NUL"))?);
+        }
+        let mut argv: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        argv.push(std::ptr::null());
+
+        // SAFETY: the child calls only ptrace traceme, prctl, execvp, and _exit.
+        // Those are the async-signal-safe calls allowed before exec. The argument
+        // vector was built in the parent.
+        let forked = unsafe { fork() }.map_err(|e| err(format!("fork: {e}")))?;
+        let child = match forked {
+            ForkResult::Child => {
+                let _ = ptrace::traceme();
+                unsafe {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                    libc::execvp(owned[0].as_ptr(), argv.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+            ForkResult::Parent { child } => child,
+        };
+        let status = waitpid(child, None).map_err(|e| err(format!("wait after launch: {e}")))?;
+        match status {
+            WaitStatus::Exited(_, code) => {
+                return Err(err(format!(
+                    "process exited during startup (code {code}). The file may not be executable."
+                )));
+            }
+            WaitStatus::Signaled(_, sig, _) => {
+                return Err(err(format!("process died during startup ({sig})")));
+            }
+            WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _) => {}
+            other => return Err(err(format!("unexpected startup stop: {other:?}"))),
+        }
+        let mut target = Self::from_stopped(child.as_raw())?;
+        target.notes.push(format!("launched pid {}", target.pid));
+        Ok(target)
+    }
+
+    pub fn attach(pid: i32) -> Result<Self> {
+        ptrace::attach(Pid::from_raw(pid)).map_err(ptrace_hint)?;
+        let status = waitpid(Pid::from_raw(pid), None).map_err(|e| err(format!("wait after attach: {e}")))?;
+        if !matches!(status, WaitStatus::Stopped(_, _) | WaitStatus::PtraceEvent(_, _, _)) {
+            return Err(err(format!("attach did not stop the process ({status:?})")));
+        }
+        let mut target = Self::from_stopped(pid)?;
+        target.seize_threads()?;
+        target.notes.push(format!("attached pid {pid}"));
+        Ok(target)
+    }
+
+    fn from_stopped(pid: i32) -> Result<Self> {
+        let opts = Options::PTRACE_O_TRACECLONE
+            | Options::PTRACE_O_TRACEFORK
+            | Options::PTRACE_O_TRACEVFORK
+            | Options::PTRACE_O_TRACEEXEC
+            | Options::PTRACE_O_TRACEEXIT
+            | Options::PTRACE_O_EXITKILL;
+        ptrace::setoptions(Pid::from_raw(pid), opts).map_err(|e| err(format!("setoptions: {e}")))?;
+        let mem_path = CString::new(format!("/proc/{pid}/mem")).unwrap();
+        // SAFETY: the path is a NUL-terminated string we just built. O_CLOEXEC
+        // keeps the debuggee memory fd out of any later exec in this process.
+        let mem = unsafe { libc::open(mem_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if mem < 0 {
+            return Err(err(format!(
+                "open /proc/{pid}/mem: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut threads = HashMap::new();
+        threads.insert(pid, false);
+        Ok(Self {
+            pid,
+            mem,
+            current: pid,
+            threads,
+            opts,
+            hw: Vec::new(),
+            gadget: None,
+            notes: Vec::new(),
+            kill_on_drop: true,
+        })
+    }
+
+    fn seize_threads(&mut self) -> Result<()> {
+        let dir = format!("/proc/{}/task", self.pid);
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => return Ok(()),
+        };
+        for ent in rd.flatten() {
+            let Ok(tid) = ent.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if self.threads.contains_key(&tid) {
+                continue;
+            }
+            match ptrace::attach(Pid::from_raw(tid)) {
+                Ok(()) => {
+                    let _ = waitpid(Pid::from_raw(tid), None);
+                    let _ = ptrace::setoptions(Pid::from_raw(tid), self.opts);
+                    self.threads.insert(tid, false);
+                }
+                Err(Errno::EPERM) => {
+                    self.threads.insert(tid, false);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pid(&self) -> i32 { self.pid }
+    pub fn current(&self) -> i32 { self.current }
+    pub fn set_current(&mut self, tid: i32) -> Result<()> {
+        if !self.threads.contains_key(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        self.current = tid;
+        Ok(())
+    }
+    pub fn thread_ids(&self) -> Vec<i32> {
+        let mut v: Vec<i32> = self.threads.keys().copied().collect();
+        v.sort();
+        v
+    }
+    pub fn is_running(&self, tid: i32) -> bool {
+        self.threads.get(&tid).copied().unwrap_or(false)
+    }
+    pub fn all_stopped(&self) -> bool {
+        self.threads.values().all(|running| !running)
+    }
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    pub fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.len() > MAX_READ {
+            return Err(err(format!(
+                "refusing to read {} bytes (cap is {MAX_READ})",
+                buf.len()
+            )));
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: self.mem is the /proc/pid/mem fd opened in from_stopped.
+            // buf[done..] is a live writable slice. pread writes at most the
+            // requested length and we advance by the returned count.
+            let n = unsafe {
+                libc::pread(
+                    self.mem,
+                    buf[done..].as_mut_ptr() as *mut c_void,
+                    buf.len() - done,
+                    (addr + done as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err(format!("read at {addr:#x}: {error}")));
+            }
+            if n == 0 {
+                return Err(err(format!("short read at {addr:#x}")));
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
+    pub fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<()> {
+        if buf.len() > MAX_READ {
+            return Err(err(format!(
+                "refusing to write {} bytes (cap is {MAX_READ})",
+                buf.len()
+            )));
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: self.mem is our /proc/pid/mem fd. buf is readable for its
+            // length. pwrite reads at most the requested length.
+            let n = unsafe {
+                libc::pwrite(
+                    self.mem,
+                    buf[done..].as_ptr() as *const c_void,
+                    buf.len() - done,
+                    (addr + done as u64) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err(format!("write at {addr:#x}: {error}")));
+            }
+            if n == 0 {
+                return Err(err(format!("short write at {addr:#x}")));
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
+    pub fn regs(&self) -> Result<RegSet> {
+        let raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
+        Ok(from_libc(&raw))
+    }
+
+    pub fn set_regs(&self, regs: &RegSet) -> Result<()> {
+        let mut raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
+        raw.rax = regs.rax;
+        raw.rbx = regs.rbx;
+        raw.rcx = regs.rcx;
+        raw.rdx = regs.rdx;
+        raw.rsi = regs.rsi;
+        raw.rdi = regs.rdi;
+        raw.rbp = regs.rbp;
+        raw.rsp = regs.rsp;
+        raw.r8 = regs.r8;
+        raw.r9 = regs.r9;
+        raw.r10 = regs.r10;
+        raw.r11 = regs.r11;
+        raw.r12 = regs.r12;
+        raw.r13 = regs.r13;
+        raw.r14 = regs.r14;
+        raw.r15 = regs.r15;
+        raw.rip = regs.rip;
+        raw.eflags = regs.eflags;
+        ptrace::setregs(Pid::from_raw(self.current), raw).map_err(|e| err(format!("setregs: {e}")))?;
+        Ok(())
+    }
+
+    pub fn maps(&self) -> Result<Vec<Region>> {
+        let text = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
+            .map_err(|e| err(format!("maps: {e}")))?;
+        Ok(text.lines().filter_map(parse_map_line).collect())
+    }
+
+    pub fn cont_all(&mut self, sig: Option<i32>) -> Result<()> {
+        let current = self.current;
+        let tids = self.thread_ids();
+        for tid in tids {
+            if self.is_running(tid) {
+                continue;
+            }
+            let deliver = if tid == current { sig } else { None };
+            self.cont_tid(tid, deliver)?;
+        }
+        Ok(())
+    }
+
+    fn cont_tid(&mut self, tid: i32, sig: Option<i32>) -> Result<()> {
+        let signal = sig.and_then(|s| Signal::try_from(s).ok());
+        ptrace::cont(Pid::from_raw(tid), signal).map_err(|e| err(format!("cont {tid}: {e}")))?;
+        self.threads.insert(tid, true);
+        Ok(())
+    }
+
+    pub fn step_one(&mut self, tid: i32) -> Result<()> {
+        ptrace::step(Pid::from_raw(tid), None).map_err(|e| err(format!("step {tid}: {e}")))?;
+        self.threads.insert(tid, true);
+        Ok(())
+    }
+
+    pub fn interrupt_one(&mut self, tid: i32) -> Result<()> {
+        if !self.is_running(tid) {
+            return Ok(());
+        }
+        // PTRACE_INTERRUPT only stops a tracee that was PTRACE_SEIZE'd.
+        // Launch uses TRACEME, so a directed SIGSTOP is what actually stops
+        // the other threads. The stop is consumed by the debugger and is not
+        // delivered to the target.
+        let rc = unsafe { libc::syscall(libc::SYS_tgkill, self.pid, tid, libc::SIGSTOP) };
+        if rc != 0 {
+            return Err(err(format!(
+                "stop thread {tid}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn wait(&mut self, nonblock: bool) -> Result<Option<RawStop>> {
+        // Wait only for this target's threads. waitpid(-1) would reap another
+        // child of the same process, including a second debug session.
+        loop {
+            let tids: Vec<i32> = self.threads.keys().copied().collect();
+            if tids.is_empty() {
+                return Err(err("traced process is gone"));
+            }
+            let mut progressed = false;
+            for tid in tids {
+                let status = match waitpid(
+                    Pid::from_raw(tid),
+                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+                ) {
+                    Ok(s) => s,
+                    Err(Errno::EINTR) => continue,
+                    Err(Errno::ECHILD) => {
+                        self.threads.remove(&tid);
+                        progressed = true;
+                        continue;
+                    }
+                    Err(e) => return Err(err(format!("wait: {e}"))),
+                };
+                if matches!(status, WaitStatus::StillAlive) {
+                    continue;
+                }
+                progressed = true;
+                if let Some(stop) = self.consume(status)? {
+                    return Ok(Some(stop));
+                }
+            }
+            if self.threads.is_empty() {
+                return Err(err("traced process is gone"));
+            }
+            if nonblock {
+                return Ok(None);
+            }
+            if !progressed {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
+    fn consume(&mut self, status: WaitStatus) -> Result<Option<RawStop>> {
+        match status {
+            WaitStatus::StillAlive => Ok(None),
+            WaitStatus::Exited(pid, code) => {
+                let tid = pid.as_raw();
+                self.threads.remove(&tid);
+                if tid == self.pid || self.threads.is_empty() {
+                    Ok(Some(RawStop { tid, kind: RawKind::Exited(code) }))
+                } else {
+                    self.notes.push(format!("thread {tid} exited ({code})"));
+                    Ok(None)
+                }
+            }
+            WaitStatus::Signaled(pid, sig, _) => {
+                let tid = pid.as_raw();
+                self.threads.remove(&tid);
+                if tid == self.pid || self.threads.is_empty() {
+                    Ok(Some(RawStop { tid, kind: RawKind::Signaled(sig as i32) }))
+                } else {
+                    self.notes.push(format!("thread {tid} killed by signal {}", sig as i32));
+                    Ok(None)
+                }
+            }
+            WaitStatus::Stopped(pid, sig) => {
+                let tid = pid.as_raw();
+                self.threads.insert(tid, false);
+                Ok(Some(RawStop { tid, kind: RawKind::Signal(sig as i32) }))
+            }
+            WaitStatus::PtraceEvent(pid, _, ev) => self.on_event(pid.as_raw(), ev),
+            WaitStatus::PtraceSyscall(pid) => {
+                let tid = pid.as_raw();
+                self.threads.insert(tid, false);
+                Ok(Some(RawStop { tid, kind: RawKind::Signal(libc::SIGTRAP) }))
+            }
+            WaitStatus::Continued(_) => Ok(None),
+        }
+    }
+
+    fn on_event(&mut self, tid: i32, ev: i32) -> Result<Option<RawStop>> {
+        self.threads.insert(tid, false);
+        if ev == libc::PTRACE_EVENT_CLONE
+            || ev == libc::PTRACE_EVENT_FORK
+            || ev == libc::PTRACE_EVENT_VFORK
+        {
+            let new = ptrace::getevent(Pid::from_raw(tid)).map_err(|e| err(e.to_string()))? as i32;
+            self.threads.insert(new, false);
+            let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
+            self.sync_hw_tid(new)?;
+            self.notes.push(format!("thread {new} created"));
+            self.cont_tid(tid, None)?;
+            self.cont_tid(new, None)?;
+            return Ok(None);
+        }
+        if ev == libc::PTRACE_EVENT_EXEC {
+            return Ok(Some(RawStop { tid, kind: RawKind::Exec }));
+        }
+        if ev == libc::PTRACE_EVENT_EXIT {
+            self.notes.push(format!("thread {tid} is exiting"));
+            let _ = self.cont_tid(tid, None);
+            return Ok(None);
+        }
+        if ev == EVENT_STOP {
+            return Ok(Some(RawStop { tid, kind: RawKind::Interrupt }));
+        }
+        Ok(Some(RawStop { tid, kind: RawKind::Signal(libc::SIGTRAP) }))
+    }
+
+    pub fn set_hw(&mut self, slots: &[HwSlot]) -> Result<()> {
+        if slots.len() > 4 {
+            return Err(err("only 4 hardware breakpoints fit in DR0-DR3"));
+        }
+        for s in slots {
+            if !matches!(s.len, 1 | 2 | 4 | 8) {
+                return Err(err("hardware breakpoint length must be 1, 2, 4, or 8"));
+            }
+            if s.len > 1 && s.addr % s.len as u64 != 0 {
+                return Err(err(format!(
+                    "hardware breakpoint at {:#x} is not aligned to {}",
+                    s.addr, s.len
+                )));
+            }
+            if s.cond == 0 && s.len != 1 {
+                return Err(err("an execute hardware breakpoint must be 1 byte"));
+            }
+        }
+        self.hw = slots.to_vec();
+        let tids = self.thread_ids();
+        for tid in tids {
+            self.sync_hw_tid(tid)?;
+        }
+        Ok(())
+    }
+
+    fn sync_hw_tid(&self, tid: i32) -> Result<()> {
+        let mut dr = [0u64; 4];
+        let mut dr7 = 0u64;
+        for (i, slot) in self.hw.iter().enumerate() {
+            dr[i] = slot.addr;
+            dr7 |= 1 << (i * 2);
+            let len_bits: u64 = match slot.len {
+                1 => 0,
+                2 => 1,
+                8 => 2,
+                _ => 3,
+            };
+            dr7 |= (slot.cond as u64) << (16 + i * 4);
+            dr7 |= len_bits << (18 + i * 4);
+        }
+        let pid = Pid::from_raw(tid);
+        for i in 0..4u64 {
+            write_dr(pid, i, dr[i as usize])?;
+        }
+        write_dr(pid, 6, 0)?;
+        write_dr(pid, 7, dr7)?;
+        Ok(())
+    }
+
+    pub fn dr6(&self, tid: i32) -> Result<u64> {
+        let v = ptrace::read_user(Pid::from_raw(tid), dr_addr(6)).map_err(|e| err(format!("dr6: {e}")))?;
+        Ok(v as u64)
+    }
+
+    pub fn clear_dr6(&self, tid: i32) -> Result<()> {
+        write_dr(Pid::from_raw(tid), 6, 0)
+    }
+
+    pub fn fault_addr(&self, tid: i32) -> Result<u64> {
+        let info = ptrace::getsiginfo(Pid::from_raw(tid)).map_err(|e| err(format!("siginfo: {e}")))?;
+        // SAFETY: the thread is stopped. For SIGSEGV the kernel fills the
+        // sigfault member, and si_addr is that faulting address. Callers use
+        // this only after a SIGSEGV stop.
+        let ptr = unsafe { info.si_addr() };
+        Ok(ptr as u64)
+    }
+
+    pub fn remote_mprotect(&mut self, addr: u64, len: u64, prot: i32) -> Result<()> {
+        let gadget = self.syscall_gadget()?;
+        let saved = self.regs()?;
+        let mut next = saved.clone();
+        next.rip = gadget;
+        next.rax = 10;
+        next.rdi = addr;
+        next.rsi = len;
+        next.rdx = prot as u32 as u64;
+        self.set_regs(&next)?;
+        self.clear_dr6(self.current)?;
+        let mut completed = false;
+        let mut result = -1i64;
+        for _ in 0..4 {
+            self.step_one(self.current)?;
+            let _ = self.wait(false)?;
+            let now = self.regs()?;
+            if now.rip != gadget {
+                result = now.rax as i64;
+                completed = true;
+                break;
+            }
+        }
+        self.set_regs(&saved)?;
+        self.clear_dr6(self.current)?;
+        if !completed {
+            return Err(err("remote mprotect did not leave the syscall instruction"));
+        }
+        if result < 0 {
+            return Err(err(format!("mprotect({addr:#x}, {len:#x}) failed ({result})")));
+        }
+        Ok(())
+    }
+
+    fn syscall_gadget(&mut self) -> Result<u64> {
+        if let Some(g) = self.gadget {
+            return Ok(g);
+        }
+        let maps = self.maps()?;
+        for region in maps.iter().filter(|r| r.executable && r.path.contains("[vdso]")) {
+            let len = (region.end - region.start) as usize;
+            let mut buf = vec![0u8; len.min(0x2000)];
+            if self.read_mem(region.start, &mut buf).is_err() {
+                continue;
+            }
+            for i in 0..buf.len().saturating_sub(1) {
+                if buf[i] == 0x0f && buf[i + 1] == 0x05 {
+                    let addr = region.start + i as u64;
+                    self.gadget = Some(addr);
+                    return Ok(addr);
+                }
+            }
+        }
+        Err(err("could not find a syscall instruction in the vdso"))
+    }
+
+    pub fn detach(mut self) -> Result<()> {
+        self.kill_on_drop = false;
+        let tids = self.thread_ids();
+        for tid in &tids {
+            if self.is_running(*tid) {
+                let _ = ptrace::interrupt(Pid::from_raw(*tid));
+            }
+        }
+        for _ in 0..tids.len().saturating_mul(2) {
+            if self.all_stopped() {
+                break;
+            }
+            let _ = self.wait(true);
+        }
+        for tid in self.thread_ids() {
+            let _ = ptrace::detach(Pid::from_raw(tid), None);
+            self.threads.remove(&tid);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if self.mem >= 0 {
+            unsafe { libc::close(self.mem) };
+            self.mem = -1;
+        }
+        if self.kill_on_drop {
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            let _ = waitpid(Pid::from_raw(self.pid), Some(WaitPidFlag::__WALL));
+            self.kill_on_drop = false;
+        }
+    }
+}
+
+fn dr_addr(index: u64) -> *mut c_void {
+    (DR_BASE + index * 8) as *mut c_void
+}
+
+fn write_dr(pid: Pid, index: u64, value: u64) -> Result<()> {
+    ptrace::write_user(pid, dr_addr(index), value as libc::c_long)
+        .map_err(|e| err(format!("debug register {index}: {e}")))
+}
+
+fn from_libc(r: &libc::user_regs_struct) -> RegSet {
+    RegSet {
+        rax: r.rax,
+        rbx: r.rbx,
+        rcx: r.rcx,
+        rdx: r.rdx,
+        rsi: r.rsi,
+        rdi: r.rdi,
+        rbp: r.rbp,
+        rsp: r.rsp,
+        r8: r.r8,
+        r9: r.r9,
+        r10: r.r10,
+        r11: r.r11,
+        r12: r.r12,
+        r13: r.r13,
+        r14: r.r14,
+        r15: r.r15,
+        rip: r.rip,
+        eflags: r.eflags,
+        cs: r.cs,
+        ss: r.ss,
+        ds: r.ds,
+        es: r.es,
+        fs: r.fs,
+        gs: r.gs,
+        fs_base: r.fs_base,
+        gs_base: r.gs_base,
+    }
+}
+
+fn ptrace_hint(e: Errno) -> crate::error::Error {
+    if e == Errno::EPERM {
+        let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .unwrap_or_else(|_| "?".into());
+        err(format!(
+            "ptrace denied (EPERM). kernel.yama.ptrace_scope is {}. Launching a child from OliverDBG is allowed. Attaching to a process that is not this debugger's child needs `sudo sysctl kernel.yama.ptrace_scope=0`.",
+            scope.trim()
+        ))
+    } else {
+        err(e.to_string())
+    }
+}

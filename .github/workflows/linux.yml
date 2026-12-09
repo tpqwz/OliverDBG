@@ -1,0 +1,32 @@
+name: linux
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: test
+        run: cargo test --lib --test live --test hostile
+      - name: release binary
+        run: |
+          cargo build --release --features gui -p oliverdbg
+          cargo build --release -p oliverdbg-view
+      - name: upload the linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: oliverdbg-linux-x86_64
+          path: |
+            target/release/oliverdbg
+            target/release/liboliverdbg_view.so
+          if-no-files-found: error

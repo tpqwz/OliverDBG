@@ -1,0 +1,43 @@
+use crate::error::{err, Result};
+use crate::model::{Region, RegSet};
+use super::{HwSlot, RawStop};
+use std::path::Path;
+
+pub struct Target;
+
+impl Target {
+    pub fn launch(_path: &Path, _args: &[String]) -> Result<Self> {
+        Err(err(
+            "this build's debug backend is Linux x86_64. The UI and command language are shared; the OS backend is the piece that changes.",
+        ))
+    }
+    pub fn attach(_pid: i32) -> Result<Self> {
+        Err(err("this build's debug backend is Linux x86_64"))
+    }
+    pub fn pid(&self) -> i32 { 0 }
+    pub fn current(&self) -> i32 { 0 }
+    pub fn set_current(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn thread_ids(&self) -> Vec<i32> { Vec::new() }
+    pub fn is_running(&self, _tid: i32) -> bool { false }
+    pub fn all_stopped(&self) -> bool { true }
+    pub fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<()> { Err(err("no process")) }
+    pub fn write_mem(&self, _addr: u64, _buf: &[u8]) -> Result<()> { Err(err("no process")) }
+    pub fn regs(&self) -> Result<RegSet> { Err(err("no process")) }
+    pub fn set_regs(&self, _regs: &RegSet) -> Result<()> { Err(err("no process")) }
+    pub fn maps(&self) -> Result<Vec<Region>> { Err(err("no process")) }
+    pub fn cont_all(&mut self, _sig: Option<i32>) -> Result<()> { Err(err("no process")) }
+    pub fn step_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn interrupt_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn wait(&mut self, _nonblock: bool) -> Result<Option<RawStop>> { Err(err("no process")) }
+    pub fn set_hw(&mut self, _slots: &[HwSlot]) -> Result<()> { Err(err("no process")) }
+    pub fn dr6(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
+    pub fn clear_dr6(&self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn fault_addr(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
+    pub fn remote_mprotect(&mut self, _addr: u64, _len: u64, _prot: i32) -> Result<()> { Err(err("no process")) }
+    pub fn take_notes(&mut self) -> Vec<String> { Vec::new() }
+    pub fn detach(self) -> Result<()> { Ok(()) }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {}
+}

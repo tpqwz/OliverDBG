@@ -1,0 +1,1140 @@
+//! Host window. The debug session and the egui shell stay here. The panels
+//! live in `view/` and are loaded from `liboliverdbg_view.so`. A newer source
+//! file rebuilds that library; this process keeps the debuggee.
+//!
+//! `ViewApi` matches `include/gbd_view.h` and `view/src/lib.rs`.
+
+use eframe::egui::{self, Color32, Id, RichText, TextEdit};
+use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use oliverdbg::{Debugger, StopInfo, StopReason};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const ABI: u64 = 1;
+const FIELD: &str = "oliverdbg-field";
+
+#[repr(C)]
+struct ViewApi {
+    abi: u64,
+    user: *mut std::ffi::c_void,
+    label: extern "C" fn(*mut std::ffi::c_void, *const c_char, u32),
+    button: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> i32,
+    selectable: extern "C" fn(*mut std::ffi::c_void, *const c_char, i32, u32) -> i32,
+    text_edit: extern "C" fn(*mut std::ffi::c_void, *const c_char, *const c_char, f32) -> i32,
+    separator: extern "C" fn(*mut std::ffi::c_void),
+    horizontal: extern "C" fn(*mut std::ffi::c_void, Option<extern "C" fn(*const ViewApi)>),
+    scroll: extern "C" fn(
+        *mut std::ffi::c_void,
+        *const c_char,
+        i32,
+        f32,
+        Option<extern "C" fn(*const ViewApi)>,
+    ),
+    query: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> *mut c_char,
+    command: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> *mut c_char,
+    free_str: extern "C" fn(*mut c_char),
+    text_get: extern "C" fn(*mut std::ffi::c_void, *const c_char, *mut c_char, usize) -> i32,
+    text_set: extern "C" fn(*mut std::ffi::c_void, *const c_char, *const c_char),
+    get_num: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> u64,
+    set_num: extern "C" fn(*mut std::ffi::c_void, *const c_char, u64),
+    key_pressed: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> i32,
+}
+
+#[repr(C)]
+struct RawView {
+    abi: u64,
+    toolbar: extern "C" fn(*const ViewApi),
+    tab: extern "C" fn(*const ViewApi, *const c_char),
+    keys: extern "C" fn(*const ViewApi),
+    bottom: extern "C" fn(*const ViewApi),
+}
+
+struct ViewTable {
+    toolbar: extern "C" fn(*const ViewApi),
+    tab: extern "C" fn(*const ViewApi, *const c_char),
+    keys: extern "C" fn(*const ViewApi),
+    bottom: extern "C" fn(*const ViewApi),
+}
+
+// The egui closure and the C callback cannot share a lifetime. The pointer is
+// installed for this thread for the duration of the call and restored on drop,
+// including when the view panics.
+thread_local! {
+    static UI_PTR: Cell<*mut egui::Ui> = const { Cell::new(std::ptr::null_mut()) };
+    static CTX_PTR: Cell<*const egui::Context> = const { Cell::new(std::ptr::null()) };
+}
+
+struct UiGuard(*mut egui::Ui);
+
+impl UiGuard {
+    fn push(next: &mut egui::Ui) -> Self {
+        let prev = UI_PTR.with(|c| c.replace(next as *mut egui::Ui));
+        Self(prev)
+    }
+}
+
+impl Drop for UiGuard {
+    fn drop(&mut self) {
+        UI_PTR.with(|c| c.set(self.0));
+    }
+}
+
+struct CtxGuard(*const egui::Context);
+
+impl CtxGuard {
+    fn set(ctx: &egui::Context) -> Self {
+        let prev = CTX_PTR.with(|c| c.replace(ctx as *const egui::Context));
+        Self(prev)
+    }
+}
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        CTX_PTR.with(|c| c.set(self.0));
+    }
+}
+
+struct ViewLoader {
+    lib: Option<libloading::Library>,
+    table: Option<ViewTable>,
+    loaded_path: Option<PathBuf>,
+    child: Option<Child>,
+    last_check: Instant,
+    generation: u32,
+    log_path: PathBuf,
+}
+
+impl Drop for ViewLoader {
+    fn drop(&mut self) {
+        self.table = None;
+        self.lib = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl ViewLoader {
+    fn open() -> (Self, String) {
+        let mut loader = Self {
+            lib: None,
+            table: None,
+            loaded_path: None,
+            child: None,
+            last_check: Instant::now() - Duration::from_secs(10),
+            generation: 0,
+            log_path: reload_dir().join("build.log"),
+        };
+        let note = if so_path().is_file() {
+            loader.reload()
+        } else {
+            match loader.start_build() {
+                Ok(()) => "building view".into(),
+                Err(e) => e,
+            }
+        };
+        (loader, note)
+    }
+
+    fn busy(&self) -> bool {
+        self.child.is_some()
+    }
+
+    fn tick(&mut self) -> Option<String> {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.child = None;
+                    if status.success() {
+                        return Some(self.reload());
+                    }
+                    return Some(format!("view build failed: {}", log_tail(&self.log_path)));
+                }
+                Ok(None) => return None,
+                Err(e) => {
+                    self.child = None;
+                    return Some(format!("view build: {e}"));
+                }
+            }
+        }
+        if self.last_check.elapsed() < Duration::from_millis(250) {
+            return None;
+        }
+        self.last_check = Instant::now();
+        let src = src_stamp()?;
+        let so = so_path().metadata().and_then(|m| m.modified()).ok();
+        if so.is_some_and(|t| t >= src) {
+            return None;
+        }
+        match self.start_build() {
+            Ok(()) => Some("building view".into()),
+            Err(e) => Some(e),
+        }
+    }
+
+    fn start_build(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(reload_dir()).map_err(|e| e.to_string())?;
+        let log = std::fs::File::create(&self.log_path).map_err(|e| e.to_string())?;
+        let err = log.try_clone().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        cmd.args(cargo_args())
+            .current_dir(project_root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err));
+        self.child = Some(
+            cmd.spawn()
+                .map_err(|e| format!("could not start cargo: {e}"))?,
+        );
+        Ok(())
+    }
+
+    fn reload(&mut self) -> String {
+        let so = so_path();
+        if !so.is_file() {
+            return format!("view library is missing ({})", so.display());
+        }
+        let copy = reload_dir().join(format!(
+            "view-{}-{}.so",
+            std::process::id(),
+            self.generation + 1
+        ));
+        if let Err(e) = std::fs::create_dir_all(reload_dir()) {
+            return format!("view reload: {e}");
+        }
+        if let Err(e) = std::fs::copy(&so, &copy) {
+            return format!("view reload: {e}");
+        }
+        match load_view(&copy) {
+            Ok((lib, table)) => {
+                let old = self.loaded_path.take();
+                self.table = None;
+                self.lib = None;
+                if let Some(path) = old {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.lib = Some(lib);
+                self.table = Some(table);
+                self.loaded_path = Some(copy);
+                self.generation += 1;
+                format!("view {}", self.generation)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&copy);
+                e
+            }
+        }
+    }
+}
+
+fn load_view(path: &Path) -> Result<(libloading::Library, ViewTable), String> {
+    // SAFETY: the file is a cdylib we just built or copied. `oliver_view` returns
+    // a static vtable that lives as long as `lib` is mapped. We copy the
+    // function pointers out and keep `lib`. A mismatched abi is rejected
+    // before those pointers are stored.
+    let lib = unsafe { libloading::Library::new(path) }.map_err(|e| format!("view load: {e}"))?;
+    let open: libloading::Symbol<extern "C" fn() -> *const RawView> =
+        unsafe { lib.get(b"oliver_view") }.map_err(|e| format!("view has no oliver_view: {e}"))?;
+    let ptr = open();
+    if ptr.is_null() {
+        return Err("oliver_view returned null".into());
+    }
+    let raw = unsafe { &*ptr };
+    if raw.abi != ABI {
+        return Err(format!("view abi {} is not {ABI}", raw.abi));
+    }
+    let table = ViewTable {
+        toolbar: raw.toolbar,
+        tab: raw.tab,
+        keys: raw.keys,
+        bottom: raw.bottom,
+    };
+    Ok((lib, table))
+}
+
+fn project_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn target_dir() -> PathBuf {
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => project_root().join("target"),
+    }
+}
+
+fn profile_dir() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn view_so_name() -> String {
+    format!(
+        "{}oliverdbg_view{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+fn so_path() -> PathBuf {
+    let name = view_so_name();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(&name);
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    target_dir().join(profile_dir()).join(name)
+}
+
+fn reload_dir() -> PathBuf {
+    target_dir().join(profile_dir()).join("view-reload")
+}
+
+fn cargo_args() -> Vec<&'static str> {
+    if cfg!(debug_assertions) {
+        vec!["build", "-p", "oliverdbg-view", "--offline"]
+    } else {
+        vec!["build", "-p", "oliverdbg-view", "--offline", "--release"]
+    }
+}
+
+fn src_stamp() -> Option<SystemTime> {
+    let src = newest_mtime(&project_root().join("view/src"));
+    let manifest = std::fs::metadata(project_root().join("view/Cargo.toml"))
+        .and_then(|m| m.modified())
+        .ok();
+    match (src, manifest) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mut best = meta.modified().ok();
+    if meta.is_file() {
+        return best;
+    }
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        if let Some(t) = newest_mtime(&entry.path()) {
+            if best.is_none_or(|b: SystemTime| t > b) {
+                best = Some(t);
+            }
+        }
+    }
+    best
+}
+
+fn log_tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "no build log".into();
+    };
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("build failed")
+        .to_string()
+}
+
+fn field_id(id: &str) -> Id {
+    Id::unique((FIELD, id))
+}
+
+fn cstr<'a>(ptr: *const c_char) -> &'a str {
+    if ptr.is_null() {
+        return "";
+    }
+    // SAFETY: the view passes a C string that stays valid until this callback returns.
+    // The host copies anything it needs to keep.
+    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+}
+
+fn c_json(value: serde_json::Value) -> *mut c_char {
+    let text = value.to_string();
+    match CString::new(text) {
+        Ok(c) => c.into_raw(),
+        Err(_) => CString::new("{}")
+            .expect("braces contain no nul")
+            .into_raw(),
+    }
+}
+
+fn copy_buf(buf: *mut c_char, cap: usize, text: &str) -> i32 {
+    if buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    // SAFETY: `cap` is the caller's buffer length. We write at most `cap` bytes, the last a nul.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        *buf.add(n) = 0;
+    }
+    n as i32
+}
+
+fn shown_and_salt(text: &str) -> (&str, &str) {
+    match text.split_once("##") {
+        Some((show, salt)) => (show, salt),
+        None => (text, text),
+    }
+}
+
+fn rgb(value: u32) -> Color32 {
+    if value == 0 {
+        Color32::from_rgb(210, 210, 204)
+    } else {
+        Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+    }
+}
+
+fn quote_arg(text: &str) -> String {
+    if text.contains([' ', '\t', '"']) {
+        format!("\"{}\"", text.replace('"', ""))
+    } else {
+        text.to_string()
+    }
+}
+
+fn parse_hex(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if hex.is_empty() {
+        None
+    } else {
+        u64::from_str_radix(hex, 16).ok()
+    }
+}
+
+fn key_code(name: &str) -> Option<egui::Key> {
+    Some(match name {
+        "F2" => egui::Key::F2,
+        "F4" => egui::Key::F4,
+        "F7" => egui::Key::F7,
+        "F8" => egui::Key::F8,
+        "F9" => egui::Key::F9,
+        "F12" => egui::Key::F12,
+        _ => return None,
+    })
+}
+
+// SAFETY: `user` is the App pointer passed into this frame's callbacks. The
+// eframe method that created it does not touch `self` again until the view
+// call returns. Callbacks run one at a time on this thread.
+fn app<'a>(user: *mut std::ffi::c_void) -> &'a mut App {
+    unsafe { &mut *(user as *mut App) }
+}
+
+fn cur_ui<'a>() -> Option<&'a mut egui::Ui> {
+    let ptr = UI_PTR.with(|c| c.get());
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: UiGuard set this to a Ui that outlives the guard, on this thread only.
+        Some(unsafe { &mut *ptr })
+    }
+}
+
+fn make_api(user: *mut std::ffi::c_void) -> ViewApi {
+    ViewApi {
+        abi: ABI,
+        user,
+        label: host_label,
+        button: host_button,
+        selectable: host_selectable,
+        text_edit: host_text_edit,
+        separator: host_separator,
+        horizontal: host_horizontal,
+        scroll: host_scroll,
+        query: host_query,
+        command: host_command,
+        free_str: host_free,
+        text_get: host_text_get,
+        text_set: host_text_set,
+        get_num: host_get_num,
+        set_num: host_set_num,
+        key_pressed: host_key,
+    }
+}
+
+extern "C" fn host_label(user: *mut std::ffi::c_void, text: *const c_char, color: u32) {
+    let _ = user;
+    let Some(ui) = cur_ui() else { return };
+    let text = cstr(text);
+    if text.is_empty() {
+        return;
+    }
+    ui.label(RichText::new(text).monospace().color(rgb(color)));
+}
+
+extern "C" fn host_button(user: *mut std::ffi::c_void, text: *const c_char) -> i32 {
+    let _ = user;
+    let Some(ui) = cur_ui() else { return 0 };
+    let (show, salt) = shown_and_salt(cstr(text));
+    let clicked = ui.push_id(salt, |ui| ui.button(show).clicked()).inner;
+    i32::from(clicked)
+}
+
+extern "C" fn host_selectable(
+    user: *mut std::ffi::c_void,
+    text: *const c_char,
+    on: i32,
+    color: u32,
+) -> i32 {
+    let _ = user;
+    let Some(ui) = cur_ui() else { return 0 };
+    let (show, salt) = shown_and_salt(cstr(text));
+    let line = RichText::new(show).monospace().color(rgb(color));
+    let resp = ui
+        .push_id(salt, |ui| ui.selectable_label(on != 0, line))
+        .inner;
+    let mut bits = 0;
+    if resp.clicked() {
+        bits |= 1;
+    }
+    if resp.double_clicked() {
+        bits |= 2;
+    }
+    bits
+}
+
+extern "C" fn host_text_edit(
+    user: *mut std::ffi::c_void,
+    id: *const c_char,
+    hint: *const c_char,
+    width: f32,
+) -> i32 {
+    let id = cstr(id).to_string();
+    if id.is_empty() {
+        return 0;
+    }
+    let Some(ui) = cur_ui() else { return 0 };
+    let app = app(user);
+    let mut buf = app.texts.get(&id).cloned().unwrap_or_default();
+    let width = if width < 0.0 { f32::INFINITY } else { width };
+    let resp = ui.add(
+        TextEdit::singleline(&mut buf)
+            .id(field_id(&id))
+            .desired_width(width)
+            .hint_text(cstr(hint)),
+    );
+    let changed = resp.changed();
+    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    app.texts.insert(id, buf);
+    if enter {
+        1
+    } else if changed {
+        2
+    } else {
+        0
+    }
+}
+
+extern "C" fn host_separator(user: *mut std::ffi::c_void) {
+    let _ = user;
+    if let Some(ui) = cur_ui() {
+        ui.separator();
+    }
+}
+
+extern "C" fn host_horizontal(
+    user: *mut std::ffi::c_void,
+    body: Option<extern "C" fn(*const ViewApi)>,
+) {
+    let Some(body) = body else { return };
+    let Some(ui) = cur_ui() else { return };
+    let api = make_api(user);
+    ui.horizontal(|ui| {
+        let _guard = UiGuard::push(ui);
+        body(&api);
+    });
+}
+
+extern "C" fn host_scroll(
+    user: *mut std::ffi::c_void,
+    id: *const c_char,
+    stick: i32,
+    max_h: f32,
+    body: Option<extern "C" fn(*const ViewApi)>,
+) {
+    let Some(body) = body else { return };
+    let Some(ui) = cur_ui() else { return };
+    let api = make_api(user);
+    let mut area = egui::ScrollArea::vertical().id_salt(cstr(id));
+    if stick != 0 {
+        area = area.stick_to_bottom(true);
+    }
+    if max_h > 0.0 {
+        area = area.max_height(max_h);
+    }
+    area.show(ui, |ui| {
+        let _guard = UiGuard::push(ui);
+        body(&api);
+    });
+}
+
+extern "C" fn host_query(user: *mut std::ffi::c_void, what: *const c_char) -> *mut c_char {
+    let value = app(user).answer(cstr(what));
+    c_json(value)
+}
+
+extern "C" fn host_command(user: *mut std::ffi::c_void, line: *const c_char) -> *mut c_char {
+    let text = app(user).run_cmd(cstr(line));
+    CString::new(text.replace('\0', ""))
+        .unwrap_or_else(|_| CString::new("").expect("empty string has no nul"))
+        .into_raw()
+}
+
+extern "C" fn host_free(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: the pointer was produced by CString::into_raw in host_query or host_command.
+    drop(unsafe { CString::from_raw(ptr) });
+}
+
+extern "C" fn host_text_get(
+    user: *mut std::ffi::c_void,
+    id: *const c_char,
+    buf: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let text = app(user).texts.get(cstr(id)).cloned().unwrap_or_default();
+    copy_buf(buf, cap, &text)
+}
+
+extern "C" fn host_text_set(user: *mut std::ffi::c_void, id: *const c_char, value: *const c_char) {
+    let id = cstr(id);
+    if id.is_empty() {
+        return;
+    }
+    app(user)
+        .texts
+        .insert(id.to_string(), cstr(value).to_string());
+}
+
+extern "C" fn host_get_num(user: *mut std::ffi::c_void, key: *const c_char) -> u64 {
+    app(user).num(cstr(key))
+}
+
+extern "C" fn host_set_num(user: *mut std::ffi::c_void, key: *const c_char, value: u64) {
+    let key = cstr(key);
+    if key.is_empty() {
+        return;
+    }
+    app(user).nums.insert(key.to_string(), value);
+}
+
+extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 {
+    let _ = user;
+    let Some(key) = key_code(cstr(name)) else {
+        return 0;
+    };
+    let ptr = CTX_PTR.with(|c| c.get());
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: CtxGuard set this to the frame's context, on this thread, for this call.
+    let ctx = unsafe { &*ptr };
+    i32::from(ctx.input(|i| i.key_pressed(key)))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Tab {
+    Disasm,
+    Regs,
+    Hex,
+    Stack,
+    Log,
+    Breakpoints,
+    Modules,
+    Maps,
+    Threads,
+    Scanner,
+    Watches,
+    Patches,
+    Trace,
+    CallStack,
+    Caps,
+}
+
+impl Tab {
+    fn title(&self) -> &'static str {
+        match self {
+            Tab::Disasm => "disasm",
+            Tab::Regs => "registers",
+            Tab::Hex => "hex",
+            Tab::Stack => "stack",
+            Tab::Log => "log",
+            Tab::Breakpoints => "breakpoints",
+            Tab::Modules => "modules",
+            Tab::Maps => "maps",
+            Tab::Threads => "threads",
+            Tab::Scanner => "scanner",
+            Tab::Watches => "watches",
+            Tab::Patches => "patches",
+            Tab::Trace => "trace",
+            Tab::CallStack => "call stack",
+            Tab::Caps => "capabilities",
+        }
+    }
+}
+
+pub fn run(args: Vec<String>) {
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        &format!("OliverDBG {}", env!("CARGO_PKG_VERSION")),
+        native,
+        Box::new(move |cc| {
+            style(cc);
+            Ok(Box::new(App::new(args)))
+        }),
+    );
+    if let Err(e) = result {
+        eprintln!("window: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn style(cc: &eframe::CreationContext<'_>) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(22, 22, 22);
+    visuals.extreme_bg_color = Color32::from_rgb(16, 16, 16);
+    visuals.window_fill = Color32::from_rgb(22, 22, 22);
+    visuals.override_text_color = Some(Color32::from_rgb(210, 210, 204));
+    cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
+    cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.override_font_id = Some(egui::FontId::monospace(13.0));
+    });
+}
+
+struct App {
+    dbg: Debugger,
+    dock: DockState<Tab>,
+    texts: HashMap<String, String>,
+    nums: HashMap<String, u64>,
+    status: String,
+    output: String,
+    view_note: String,
+    quit: bool,
+    loader: ViewLoader,
+}
+
+impl App {
+    fn new(args: Vec<String>) -> Self {
+        let mut dock = DockState::new(vec![Tab::Disasm]);
+        let [disasm, _] = dock.main_surface_mut().split_right(
+            NodeIndex::root(),
+            0.74,
+            vec![Tab::Regs, Tab::CallStack, Tab::Caps],
+        );
+        let [_, bottom] =
+            dock.main_surface_mut()
+                .split_below(disasm, 0.58, vec![Tab::Hex, Tab::Stack, Tab::Log]);
+        let _ = dock.main_surface_mut().split_right(
+            bottom,
+            0.55,
+            vec![
+                Tab::Breakpoints,
+                Tab::Scanner,
+                Tab::Watches,
+                Tab::Modules,
+                Tab::Maps,
+                Tab::Threads,
+                Tab::Patches,
+                Tab::Trace,
+            ],
+        );
+        let (loader, view_note) = ViewLoader::open();
+        let mut texts = HashMap::new();
+        texts.insert("scan_type".into(), "u32".into());
+        texts.insert("scan_mode".into(), "eq".into());
+        texts.insert("disasm".into(), "0".into());
+        texts.insert("hex_at".into(), "0".into());
+        let mut app = Self {
+            dbg: Debugger::new(),
+            dock,
+            texts,
+            nums: HashMap::new(),
+            status: "no process".into(),
+            output: String::new(),
+            view_note,
+            quit: false,
+            loader,
+        };
+        if let Some(path) = args.first() {
+            app.texts.insert("path".into(), path.clone());
+            let mut line = format!("launch {}", quote_arg(path));
+            for arg in args.iter().skip(1) {
+                line.push(' ');
+                line.push_str(&quote_arg(arg));
+            }
+            app.run_cmd(&line);
+        }
+        app
+    }
+
+    fn num(&self, key: &str) -> u64 {
+        if key == "follow" {
+            self.nums.get(key).copied().unwrap_or(1)
+        } else {
+            self.nums.get(key).copied().unwrap_or(0)
+        }
+    }
+
+    fn follow(&self) -> bool {
+        self.num("follow") != 0
+    }
+
+    fn note_stop(&mut self, stop: &StopInfo) {
+        self.status = format_stop(stop);
+        self.nums.insert("sel".into(), stop.rip);
+        self.nums.insert("has_sel".into(), 1);
+        if self.follow() && stop.rip != 0 {
+            let text = format!("{:x}", stop.rip);
+            self.texts.insert("disasm".into(), text.clone());
+            self.texts.insert("hex_at".into(), text);
+        }
+        if let Some(pid) = self.dbg.pid() {
+            self.texts.insert("pid".into(), pid.to_string());
+        }
+    }
+
+    fn run_cmd(&mut self, line: &str) -> String {
+        let line = line.trim();
+        if line.is_empty() {
+            return String::new();
+        }
+        match self.dbg.command(line) {
+            Ok(text) => {
+                if text == "quit" {
+                    self.quit = true;
+                }
+                self.output = text.clone();
+                if self.dbg.is_running() {
+                    self.status = "running".into();
+                } else if let Some(stop) = self.dbg.stop() {
+                    self.note_stop(&stop);
+                }
+                text
+            }
+            Err(e) => {
+                let text = e.to_string();
+                self.output = text.clone();
+                if self.dbg.pid().is_none() {
+                    self.status = text.clone();
+                }
+                text
+            }
+        }
+    }
+
+    fn answer(&mut self, what: &str) -> serde_json::Value {
+        let mut parts = what.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        let err = |msg: String| serde_json::json!({"error": msg});
+        match name {
+            "status" => {
+                let rip = self.dbg.stop().map(|s| s.rip).unwrap_or(0);
+                serde_json::json!({
+                    "text": self.status,
+                    "output": self.output,
+                    "view": self.view_note,
+                    "running": self.dbg.is_running(),
+                    "rip": rip,
+                })
+            }
+            "disasm" => {
+                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let count = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(48).clamp(1, 80);
+                match self.dbg.disasm(addr, count) {
+                    Ok(rows) => serde_json::json!(rows
+                        .iter()
+                        .map(|row| serde_json::json!({
+                            "addr": row.addr,
+                            "bytes": row.bytes,
+                            "text": row.text,
+                            "comment": row.comment,
+                            "label": row.label,
+                            "is_bp": row.is_bp,
+                            "is_ip": row.is_ip,
+                        }))
+                        .collect::<Vec<_>>()),
+                    Err(e) => err(e.to_string()),
+                }
+            }
+            "regs" => match self.dbg.registers() {
+                Ok(rows) => serde_json::json!(rows
+                    .iter()
+                    .map(|row| serde_json::json!({
+                        "name": row.name,
+                        "text": row.text,
+                        "value": row.value,
+                        "changed": row.changed,
+                    }))
+                    .collect::<Vec<_>>()),
+                Err(e) => err(e.to_string()),
+            },
+            "mem" => {
+                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let len = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256).clamp(1, 4096);
+                match self.dbg.read_mem(addr, len) {
+                    Ok(bytes) => serde_json::json!({"base": addr, "bytes": bytes}),
+                    Err(e) => err(e.to_string()),
+                }
+            }
+            "stack" => match self.dbg.stack(24) {
+                Ok(rows) => serde_json::json!(rows
+                    .iter()
+                    .map(|row| serde_json::json!({"addr": row.addr, "value": row.value, "symbol": row.symbol}))
+                    .collect::<Vec<_>>()),
+                Err(e) => err(e.to_string()),
+            },
+            "log" => serde_json::json!(tail_vec(self.dbg.log(), 400)),
+            "trace" => serde_json::json!(tail_vec(self.dbg.trace_lines(), 300)),
+            "bps" => serde_json::json!(self
+                .dbg
+                .breakpoints()
+                .iter()
+                .map(|bp| serde_json::json!({
+                    "addr": bp.addr,
+                    "kind": bp.kind,
+                    "enabled": bp.enabled,
+                    "condition": bp.condition,
+                }))
+                .collect::<Vec<_>>()),
+            "modules" => serde_json::json!(self
+                .dbg
+                .modules()
+                .iter()
+                .map(|m| serde_json::json!({"base": m.base, "name": m.short()}))
+                .collect::<Vec<_>>()),
+            "maps" => {
+                let rows: Vec<_> = self
+                    .dbg
+                    .maps()
+                    .into_iter()
+                    .take(800)
+                    .map(|r| serde_json::json!({"start": r.start, "end": r.end, "perms": r.perms, "path": r.path}))
+                    .collect();
+                serde_json::json!(rows)
+            }
+            "threads" => serde_json::json!(self
+                .dbg
+                .threads()
+                .iter()
+                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current}))
+                .collect::<Vec<_>>()),
+            "hits" => {
+                let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
+                let hits: Vec<_> = self
+                    .dbg
+                    .scan_hits()
+                    .into_iter()
+                    .take(200)
+                    .map(|h| serde_json::json!({"addr": h.addr, "value": h.value}))
+                    .collect();
+                serde_json::json!({"hits": hits, "width": width})
+            }
+            "watches" => serde_json::json!(self
+                .dbg
+                .watches()
+                .iter()
+                .map(|(expr, value)| serde_json::json!({"expr": expr, "value": value}))
+                .collect::<Vec<_>>()),
+            "patches" => serde_json::json!(self
+                .dbg
+                .patches()
+                .iter()
+                .map(|p| {
+                    let current = p.current.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                    serde_json::json!({"addr": p.addr, "current": current})
+                })
+                .collect::<Vec<_>>()),
+            "callstack" => match self.dbg.callstack() {
+                Ok(rows) => serde_json::json!(rows
+                    .iter()
+                    .map(|row| serde_json::json!({"addr": row.addr, "via": row.via, "symbol": row.symbol}))
+                    .collect::<Vec<_>>()),
+                Err(e) => err(e.to_string()),
+            },
+            "caps" => serde_json::json!(self
+                .dbg
+                .capabilities()
+                .iter()
+                .map(|(name, state)| serde_json::json!({"name": name, "state": state}))
+                .collect::<Vec<_>>()),
+            other => err(format!("unknown query {other}")),
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if self.dbg.is_running() {
+            match self.dbg.poll() {
+                Ok(Some(stop)) => self.note_stop(&stop),
+                Ok(None) => self.status = "running".into(),
+                Err(e) => self.status = e.to_string(),
+            }
+            let _ = self.dbg.apply_freezes();
+        }
+        let wait = if self.dbg.is_running() || self.loader.busy() {
+            30
+        } else {
+            300
+        };
+        ctx.request_repaint_after(Duration::from_millis(wait));
+    }
+
+    fn call_fn(&mut self, ui: &mut egui::Ui, f: extern "C" fn(*const ViewApi)) -> bool {
+        let user = self as *mut App as *mut std::ffi::c_void;
+        let api = make_api(user);
+        let panicked = {
+            let _guard = UiGuard::push(ui);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&api))).is_err()
+        };
+        if panicked {
+            self.status = "view panicked. the debug session is still attached".into();
+        }
+        panicked
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.loader.table.as_ref().map(|t| t.toolbar) else {
+            ui.label(RichText::new(&self.view_note).monospace());
+            return;
+        };
+        self.call_fn(ui, f);
+    }
+
+    fn bottom(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.loader.table.as_ref().map(|t| t.bottom) else {
+            ui.label("command line arrives with the view");
+            return;
+        };
+        self.call_fn(ui, f);
+    }
+
+    fn draw_tab(&mut self, ui: &mut egui::Ui, name: &str) {
+        let Some(f) = self.loader.table.as_ref().map(|t| t.tab) else {
+            ui.label(RichText::new(&self.view_note).monospace());
+            return;
+        };
+        let c_name = match CString::new(name) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let user = self as *mut App as *mut std::ffi::c_void;
+        let api = make_api(user);
+        let panicked = {
+            let _guard = UiGuard::push(ui);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&api, c_name.as_ptr())))
+                .is_err()
+        };
+        if panicked {
+            self.status = "view panicked. the debug session is still attached".into();
+        }
+    }
+
+    fn call_keys(&mut self) {
+        let Some(f) = self.loader.table.as_ref().map(|t| t.keys) else {
+            return;
+        };
+        let user = self as *mut App as *mut std::ffi::c_void;
+        let api = make_api(user);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&api))).is_err() {
+            self.status = "view panicked. the debug session is still attached".into();
+        }
+    }
+}
+
+fn tail_vec(mut lines: Vec<String>, keep: usize) -> Vec<String> {
+    if lines.len() > keep {
+        lines.split_off(lines.len() - keep)
+    } else {
+        lines
+    }
+}
+
+fn format_stop(stop: &StopInfo) -> String {
+    let why = match &stop.reason {
+        StopReason::Entry => "entry".to_string(),
+        StopReason::Breakpoint { addr, kind } => format!("{kind} breakpoint {addr:#x}"),
+        StopReason::Step => "step".into(),
+        StopReason::Signal { name, .. } => name.clone(),
+        StopReason::Interrupt => "interrupt".into(),
+        StopReason::Exit { code } => format!("exit {code}"),
+        StopReason::Exec => "exec".into(),
+    };
+    format!(
+        "pid {} tid {} rip {:#x} {why}",
+        stop.pid, stop.tid, stop.rip
+    )
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(note) = self.loader.tick() {
+            self.view_note = note;
+        }
+        self.poll(ctx);
+        let _ctx = CtxGuard::set(ctx);
+        if !ctx.memory(|m| m.has_focus(field_id("cmd"))) {
+            self.call_keys();
+        }
+        if self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _ctx = CtxGuard::set(ui.ctx());
+        egui::Panel::top("bar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("cmd").show(ui, |ui| self.bottom(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Disasm]));
+            DockArea::new(&mut dock).show_inside(ui, self);
+            self.dock = dock;
+        });
+    }
+}
+
+impl TabViewer for App {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> Id {
+        Id::unique(tab.title())
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        let name = tab.title();
+        self.draw_tab(ui, name);
+    }
+
+    fn is_closeable(&self, _tab: &Self::Tab) -> bool {
+        false
+    }
+}
