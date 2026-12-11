@@ -84,9 +84,27 @@ pub struct RegSet {
     pub xmm: [[u8; 16]; 16],
 }
 
+fn flag_bit(name: &str) -> Option<u64> {
+    Some(match name {
+        "cf" => 0x001,
+        "pf" => 0x004,
+        "af" => 0x010,
+        "zf" => 0x040,
+        "sf" => 0x080,
+        "tf" => 0x100,
+        "if" => 0x200,
+        "df" => 0x400,
+        "of" => 0x800,
+        _ => return None,
+    })
+}
+
 impl RegSet {
     pub fn get(&self, name: &str) -> Option<u64> {
         let n = name.to_ascii_lowercase();
+        if let Some(bit) = flag_bit(&n) {
+            return Some(u64::from(self.eflags & bit != 0));
+        }
         Some(match n.as_str() {
             "rax" => self.rax,
             "rbx" => self.rbx,
@@ -139,8 +157,23 @@ impl RegSet {
         })
     }
 
+    /// Flip one status flag. The new state is true when the bit is set.
+    pub fn toggle_flag(&mut self, name: &str) -> Option<bool> {
+        let bit = flag_bit(&name.to_ascii_lowercase())?;
+        self.eflags ^= bit;
+        Some(self.eflags & bit != 0)
+    }
+
     pub fn set(&mut self, name: &str, value: u64) -> bool {
         let n = name.to_ascii_lowercase();
+        if let Some(bit) = flag_bit(&n) {
+            if value == 0 {
+                self.eflags &= !bit;
+            } else {
+                self.eflags |= bit;
+            }
+            return true;
+        }
         match n.as_str() {
             "rax" => self.rax = value,
             "rbx" => self.rbx = value,
@@ -252,6 +285,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zf_reads_and_toggles() {
+        let mut r = RegSet::default();
+        r.eflags = 0x202;
+        assert_eq!(r.get("zf"), Some(0));
+        assert_eq!(r.get("IF"), Some(1));
+        assert!(r.set("zf", 1));
+        assert_eq!(r.eflags & 0x242, 0x242);
+        assert_eq!(r.toggle_flag("ZF"), Some(false));
+        assert_eq!(r.get("zf"), Some(0));
+        assert_eq!(r.eflags & 0x202, 0x202);
+        assert!(r.toggle_flag("nope").is_none());
+    }
+
     fn eax_zero_extends() {
         let mut r = RegSet::default();
         r.rax = 0xffff_ffff_ffff_ffff;

@@ -11,6 +11,8 @@
 
    Button and selectable text may end with "##" and an id salt. The salt
    is not drawn. Use it when the same label appears on more than one row.
+   A disassembly row uses the salt "dmenu-" plus the address. The host
+   opens the disassembly menu on a right-click of that row.
 
    query and command return malloc'd strings. Free them with free_str.
    text_get writes into the caller buffer. Text ids and nums live in the

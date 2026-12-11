@@ -26,7 +26,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             if dbg.pid() == Some(pid) {
                 return Ok(format!("already debugging {pid}"));
             }
-            Ok(fmt_stop(&dbg.attach(pid)?))
+            let stop = dbg.attach(pid)?;
+            Ok(fmt_stop(dbg, &stop))
         }
         "detach" => {
             dbg.detach()?;
@@ -36,12 +37,18 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.kill()?;
             Ok("killed".into())
         }
+        "restart" => {
+            let stop = dbg.restart()?;
+            Ok(fmt_stop(dbg, &stop))
+        }
         "run" | "g" | "go" | "cont" => resume(dbg, Resume::Continue),
         "pause" | "break" => {
             dbg.interrupt()?;
             Ok("pause requested".into())
         }
         "step" | "si" | "t" | "sti" => resume(dbg, Resume::StepIn),
+        "srcstep" | "ss" => resume(dbg, Resume::Source),
+        "srcnext" | "sn" => resume(dbg, Resume::SourceOver),
         "stepover" | "so" | "p" | "sto" => resume(dbg, Resume::StepOver),
         "stepout" | "rtr" => resume(dbg, Resume::StepOut),
         "runto" | "rt" => {
@@ -49,6 +56,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             resume(dbg, Resume::RunTo(addr))
         }
         "bp" => cmd_bp(dbg, line),
+        "bpo" => cmd_bpo(dbg, line),
         "bph" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             dbg.set_hw_bp(addr, "x", 1)?;
@@ -73,6 +81,10 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok(format!("enabled {addr:#x}"))
         }
         "regs" | "r" => fmt_regs(dbg),
+        "flag" => {
+            let name = need(&args, 1)?;
+            dbg.toggle_flag(name)
+        }
         "set" => {
             let name = need(&args, 1)?;
             let value = dbg.eval(need(&args, 2)?)?;
@@ -80,6 +92,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok(format!("{name} = {value:#x}"))
         }
         "u" | "disasm" => cmd_disasm(dbg, &args[1..]),
+        "explain" => dbg.explain(),
         "db" => cmd_db(dbg, &args[1..]),
         "eb" => cmd_eb(dbg, &args[1..]),
         "stack" | "d" => {
@@ -87,6 +100,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             fmt_stack(dbg, n)
         }
         "callstack" | "k" => fmt_callstack(dbg),
+        "locals" => dbg.locals(),
         "modules" | "lm" => Ok(fmt_modules(dbg)),
         "maps" => Ok(fmt_maps(dbg)),
         "threads" => Ok(fmt_threads(dbg)),
@@ -100,6 +114,22 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             let name = need(&args, 1)?;
             let addr = dbg.symbol(name)?;
             Ok(format!("{name} = {addr:#x}"))
+        }
+        "bm" | "bookmark" => {
+            if args.len() == 1 {
+                return Ok(dbg.bookmark_text());
+            }
+            let addr = dbg.eval(need(&args, 1)?)?;
+            if dbg.toggle_bookmark(addr)? {
+                Ok(format!("bookmark {addr:#x}"))
+            } else {
+                Ok(format!("removed bookmark {addr:#x}"))
+            }
+        }
+        "bm-" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            dbg.remove_bookmark(addr)?;
+            Ok(format!("removed bookmark {addr:#x}"))
         }
         "label" => {
             let addr = dbg.eval(need(&args, 1)?)?;
@@ -141,6 +171,9 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "dec" | "decompile" => dbg.decompile(&after_words(line, 1)),
         "find" => cmd_find(dbg, line),
         "findasm" => dbg.find_asm(&after_words(line, 1)),
+        "findseq" => dbg.find_seq(&after_words(line, 1)),
+        "findconst" => dbg.find_const(&after_words(line, 1)),
+        "findinter" => dbg.find_inter(&after_words(line, 1)),
         "xref" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             let xs = dbg.xrefs(addr);
@@ -239,22 +272,23 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
 fn resume(dbg: &Debugger, how: Resume) -> Result<String> {
     dbg.begin(how)?;
     if let Some(stop) = dbg.poll()? {
-        return Ok(fmt_stop(&stop));
+        return Ok(fmt_stop(dbg, &stop));
     }
     if dbg.blocking() && dbg.is_running() {
-        return Ok(fmt_stop(&dbg.wait()?));
+        return Ok(fmt_stop(dbg, &dbg.wait()?));
     }
     if dbg.is_running() {
         Ok("running".into())
     } else {
-        Ok(dbg.stop().map(|s| fmt_stop(&s)).unwrap_or_else(|| "stopped".into()))
+        Ok(dbg.stop().map(|s| fmt_stop(dbg, &s)).unwrap_or_else(|| "stopped".into()))
     }
 }
 
 fn cmd_launch(dbg: &Debugger, args: &[String]) -> Result<String> {
     let path = args.first().ok_or_else(|| err("launch <path> [args...]"))?;
     let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    Ok(fmt_stop(&dbg.launch(Path::new(path), &rest)?))
+    let stop = dbg.launch(Path::new(path), &rest)?;
+    Ok(fmt_stop(dbg, &stop))
 }
 
 fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
@@ -269,8 +303,15 @@ fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
         }
         condition = Some(expr.trim().to_string());
     }
-    dbg.set_soft_bp_full(addr, condition, false, None)?;
+    dbg.set_soft_bp_full(addr, condition, false, None, false)?;
     Ok(format!("soft breakpoint at {addr:#x}"))
+}
+
+fn cmd_bpo(dbg: &Debugger, line: &str) -> Result<String> {
+    let args = split_args(line);
+    let addr = dbg.eval(need(&args, 1)?)?;
+    dbg.set_soft_bp_full(addr, None, false, None, true)?;
+    Ok(format!("one-shot breakpoint at {addr:#x}"))
 }
 
 fn cmd_bplog(dbg: &Debugger, line: &str) -> Result<String> {
@@ -278,7 +319,7 @@ fn cmd_bplog(dbg: &Debugger, line: &str) -> Result<String> {
     let addr = dbg.eval(need(&args, 1)?)?;
     let text = after_words(line, 2);
     let log_text = if text.trim().is_empty() { None } else { Some(text.trim().to_string()) };
-    dbg.set_soft_bp_full(addr, None, true, log_text)?;
+    dbg.set_soft_bp_full(addr, None, true, log_text, false)?;
     Ok(format!("log breakpoint at {addr:#x}"))
 }
 
@@ -305,8 +346,13 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
         let mark = if row.is_ip { ">" } else if row.is_bp { "*" } else { " " };
         let label = if row.label.is_empty() { String::new() } else { format!("{}:\n", row.label) };
         out.push_str(&label);
+        let source = if row.source.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", row.source)
+        };
         out.push_str(&format!(
-            "{mark}{:016x}  {:<22} {} {}\n",
+            "{mark}{:016x}  {:<22} {} {}{source}\n",
             row.addr, row.bytes, row.text, row.comment
         ));
     }
@@ -416,7 +462,7 @@ fn cmd_session(dbg: &Debugger, args: &[String]) -> Result<String> {
     }
 }
 
-fn fmt_stop(stop: &StopInfo) -> String {
+fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
     let why = match &stop.reason {
         StopReason::Entry => "entry".to_string(),
         StopReason::Breakpoint { addr, kind } => format!("{kind} breakpoint {addr:#x}"),
@@ -427,7 +473,12 @@ fn fmt_stop(stop: &StopInfo) -> String {
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
     };
-    format!("pid {} tid {} rip {:#x} {why}", stop.pid, stop.tid, stop.rip)
+    let mut text = format!("pid {} tid {} rip {:#x} {why}", stop.pid, stop.tid, stop.rip);
+    if let Some(line) = dbg.source_line(stop.rip) {
+        text.push(' ');
+        text.push_str(&line);
+    }
+    text
 }
 
 fn fmt_regs(dbg: &Debugger) -> Result<String> {
@@ -466,7 +517,15 @@ fn fmt_bps(dbg: &Debugger) -> String {
     let mut out = String::new();
     for bp in rows {
         let on = if bp.enabled { "on " } else { "off" };
-        out.push_str(&format!("{on} {:#x} {} {}\n", bp.addr, bp.kind, bp.condition));
+        let source = if bp.source.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", bp.source)
+        };
+        out.push_str(&format!(
+            "{on} {:#x} {} hits {} {}{source}\n",
+            bp.addr, bp.kind, bp.hits, bp.condition
+        ));
     }
     out
 }
@@ -652,25 +711,33 @@ fn after_words(line: &str, n: usize) -> String {
 const HELP: &str = "\
 launch <path> [args...]    start a program and stop at the loader
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
-detach | kill
+detach | kill | restart    restart runs the last launch again. breakpoints stay
 g | run                    continue
 pause                      interrupt a running target
 t | si                     step into
+ss | srcstep               step until the source line changes
+sn | srcnext               step over calls until the source line changes
 p | so                     step over
 rtr                        step out
 rt <expr>                  run until address
-bp <expr> [if <expr>]      software breakpoint. Expressions are hex
+bp <expr> [if <expr>]      software breakpoint. file:line is decimal. hits is the count
+bpo <expr>                 one-shot breakpoint. it fires once and is removed
 bph <expr>                 hardware execute breakpoint
 bpm <expr> w|rw|x [size]   memory breakpoint. size 1/2/4/8 aligned uses DR
 whatwrite <expr> [size]    hardware write watch
 bplog <expr> [text]        log and continue
 bc | bd | be <expr>        clear, disable, enable
 bl                         list breakpoints
-regs | set <reg> <expr>
-u [expr] [count]           disassemble
+regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it
+flag <name>                toggle CF PF AF ZF SF TF IF DF OF
+u [expr] [count]           disassemble. file:line when DWARF has it
+back | fwd                 earlier or later disassembly address. the window keeps 64
+bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
+explain                    what the instruction at the pointer does
 db <expr> [len]            hex dump
 eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
+locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 threadbreak [on|off]       stop when a thread is created
 sym <name> | label <expr> <name> | comment <expr> <text>
@@ -680,6 +747,9 @@ hittrace                   executed instructions and hit counts
 graph [expr]               procedure graph from here or the current instruction
 dec <symbol|addr>          decompile that function with Ghidra
 findasm <mnemonic> [text]  every instruction with that mnemonic
+findseq <insn> ; <insn>    consecutive instructions. at most 8
+findconst <expr>           instructions whose immediate is that number
+findinter [name]           calls from the program to an import
 find <text>
 xref <expr> | analyze
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x

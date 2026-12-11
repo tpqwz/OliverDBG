@@ -246,6 +246,193 @@ fn disasm_text(dbg: &Debugger, name: &str) -> String {
 }
 
 #[test]
+fn dwarf_line_on_hit_is_loop_c() {
+    let (dbg, _bomb) = launched();
+    let listing = dbg.command("u hit").expect("disasm hit");
+    assert!(listing.contains("loop.c:11"), "{listing}");
+    assert!(listing.contains("box += 1"), "{listing}");
+    dbg.set_blocking(true);
+    dbg.command("bp hit").expect("bp");
+    let stop = dbg.command("g").expect("run to hit");
+    assert!(stop.contains("loop.c:11"), "{stop}");
+    assert!(stop.contains("box += 1"), "{stop}");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let stack = dbg.command("k").expect("call stack");
+    assert!(stack.contains("loop.c:11"), "{stack}");
+    assert!(stack.contains("box += 1"), "{stack}");
+}
+
+#[test]
+fn breakpoint_on_a_source_line() {
+    let (dbg, _bomb) = launched();
+    let hit = dbg.symbol("hit").expect("hit");
+    assert_eq!(dbg.eval("loop.c:11").expect("line"), hit);
+    dbg.set_blocking(true);
+    dbg.command("bp loop.c:11").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains("loop.c:11"), "{stop}");
+    assert!(stop.contains("box += 1"), "{stop}");
+    let wide = dbg.command("u loop.c:13").expect("wide");
+    assert!(wide.contains("loop.c:13"), "{wide}");
+}
+
+#[test]
+fn one_shot_breakpoint_is_removed_after_it_fires() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command("bpo hit").expect("bpo");
+    let armed = dbg.command("bl").expect("bl");
+    assert!(armed.contains("once"), "{armed}");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let list = dbg.command("bl").expect("bl after");
+    assert!(!list.contains(&format!("{hit:#x}")), "{list}");
+}
+
+#[test]
+fn explain_the_usleep_setup() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp loop.c:63").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("usleep(20000)"), "{stop}");
+    let text = dbg.command("explain").expect("explain");
+    assert!(text.contains("edi becomes 0x4e20"), "{text}");
+}
+
+#[test]
+fn locals_show_the_argument_of_parent() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp parent").expect("bp");
+    dbg.command("g").expect("run");
+    let mut text = String::new();
+    for _ in 0..12 {
+        text = dbg.command("locals").expect("locals");
+        if text.contains("x = 0x1") {
+            break;
+        }
+        dbg.command("t").expect("step");
+    }
+    assert!(text.contains("x = 0x1"), "{text}");
+    let stack = dbg.command("k").expect("stack");
+    assert!(stack.contains("x = 0x1"), "{stack}");
+}
+
+#[test]
+fn dwarf_unwind_finds_parent_of_nfp() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp nfp").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let stack = dbg.command("k").expect("stack");
+    assert!(stack.contains("nfp"), "{stack}");
+    assert!(stack.contains("parent"), "{stack}");
+    assert!(stack.contains("dwarf"), "{stack}");
+}
+
+#[test]
+fn source_step_refuses_a_module_without_lines() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let err = dbg.command("ss").expect_err("ss at the loader");
+    assert!(err.to_string().contains("no source lines"), "{err}");
+    let err = dbg.command("sn").expect_err("sn at the loader");
+    assert!(err.to_string().contains("no source lines"), "{err}");
+    dbg.command("bp loop.c:11").expect("bp");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("loop.c:11"), "{list}");
+    assert!(list.contains("box += 1"), "{list}");
+}
+
+#[test]
+fn source_step_leaves_the_hit_line() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp loop.c:11").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("box += 1"), "{stop}");
+    let next = dbg.command("ss").expect("source step");
+    assert!(next.contains("step"), "{next}");
+    assert!(next.contains("loop.c:"), "{next}");
+    assert!(!next.contains("box += 1"), "{next}");
+}
+
+#[test]
+fn source_next_steps_over_usleep() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp loop.c:63").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("usleep(20000)"), "{stop}");
+    let next = dbg.command("sn").expect("source next");
+    assert!(next.contains("step"), "{next}");
+    assert!(next.contains("loop.c:"), "{next}");
+    assert!(!next.contains("usleep(20000)"), "{next}");
+    let stack = dbg.command("k").expect("stack");
+    assert!(stack.contains("main"), "{stack}");
+}
+
+#[test]
+fn source_pane_shows_the_loop_around_usleep() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp loop.c:63").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("usleep(20000)"), "{stop}");
+    let pane = dbg.source_pane().expect("source pane");
+    assert_eq!(pane.file, "loop.c");
+    let body = pane
+        .rows
+        .iter()
+        .map(|row| format!("{} {}", row.line, row.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(body.contains("hit();"), "{body}");
+    assert!(body.contains("usleep(20000);"), "{body}");
+    let current = pane.rows.iter().find(|row| row.current).expect("current line");
+    assert_eq!(current.line, 63, "{body}");
+    let landed = dbg.command("rt loop.c:62").expect("run to hit");
+    assert!(landed.contains("loop.c:62"), "{landed}");
+    assert!(landed.contains("hit();"), "{landed}");
+}
+
+#[test]
+fn findinter_lists_usleep_and_pthread_create() {
+    let (dbg, _bomb) = launched();
+    let text = dbg.command("findinter").expect("findinter");
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("usleep"), "{text}");
+    assert!(lower.contains("pthread_create"), "{text}");
+    let only = dbg.command("findinter usleep").expect("filter");
+    assert!(only.to_ascii_lowercase().contains("usleep"), "{only}");
+    assert!(!only.to_ascii_lowercase().contains("pthread"), "{only}");
+}
+
+#[test]
+fn findconst_4e20_is_the_usleep_argument() {
+    let (dbg, _bomb) = launched();
+    let text = dbg.command("findconst 4e20").expect("findconst");
+    assert!(text.to_ascii_lowercase().contains("mov"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("4e20"), "{text}");
+    assert!(!text.starts_with("no instruction"), "{text}");
+    let decimal = dbg.command("findconst 0n20000").expect("decimal");
+    assert!(decimal.to_ascii_lowercase().contains("4e20"), "{decimal}");
+}
+
+#[test]
+fn findseq_mov_edi_then_call_usleep() {
+    let (dbg, _bomb) = launched();
+    let text = dbg.command("findseq mov edi ; call usleep").expect("findseq");
+    assert!(text.to_ascii_lowercase().contains("mov"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("usleep"), "{text}");
+    assert!(!text.starts_with("no sequence"), "{text}");
+}
+
+#[test]
 fn findasm_call_usleep_hits_the_plt_call() {
     let (dbg, _bomb) = launched();
     let text = dbg.command("findasm call usleep").expect("findasm");
@@ -304,6 +491,30 @@ fn graph_of_parent_names_the_call_to_leaf() {
     let text = dbg.command(&format!("graph {parent:#x}")).expect("graph");
     assert!(text.contains("block "), "{text}");
     assert!(text.contains("leaf"), "{text}");
+}
+
+#[test]
+fn executed_trick_clears_the_overlap() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let trick = dbg.symbol("trick").expect("trick");
+    dbg.set_reg("rip", trick).expect("set rip");
+    for _ in 0..8 {
+        dbg.command("t").expect("step");
+    }
+    let listing = dbg.command("u trick 16").expect("listing");
+    assert!(listing.contains("add"), "{listing}");
+    assert!(!listing.to_ascii_lowercase().contains("call "), "{listing}");
+    let after = match dbg.command("dec trick") {
+        Ok(text) => text,
+        Err(e) => {
+            assert!(e.to_string().contains("not installed"), "{e}");
+            return;
+        }
+    };
+    assert!(after.contains("+ 1") || after.contains("+1"), "{after}");
+    assert!(!after.contains("overlaps"), "{after}");
+    assert!(!after.contains("unreachable"), "{after}");
 }
 
 #[test]
@@ -373,6 +584,108 @@ fn hit_trace_marks_the_breakpoint_and_keeps_its_start() {
     );
     let bps = dbg.breakpoints();
     assert!(bps.iter().any(|bp| bp.addr == hit && bp.hits >= 1));
+}
+
+#[test]
+fn flag_zf_toggles_in_the_live_process() {
+    let (dbg, _bomb) = launched();
+    let before = dbg.command("eval zf").expect("eval zf");
+    assert!(before == "0x0" || before == "0x1", "{before}");
+    let flipped = dbg.command("flag zf").expect("flag");
+    let after = dbg.command("eval zf").expect("eval again");
+    if before == "0x0" {
+        assert_eq!(after, "0x1", "{flipped}");
+        assert!(flipped.contains("ZF"), "{flipped}");
+    } else {
+        assert_eq!(after, "0x0", "{flipped}");
+        assert!(!flipped.contains("ZF"), "{flipped}");
+    }
+    dbg.command("flag ZF").expect("flag back");
+    assert_eq!(dbg.command("eval zf").expect("restored"), before);
+    let err = dbg.command("flag nope").expect_err("unknown flag");
+    assert!(err.to_string().contains("unknown flag"), "{err}");
+}
+
+#[test]
+fn restart_keeps_the_breakpoint_on_a_new_process() {
+    let dbg = Debugger::new();
+    let err = dbg.command("restart").expect_err("no program");
+    assert!(err.to_string().contains("no program"), "{err}");
+    let stop = dbg.launch(&fixture(), &["argone".into()]).expect("launch");
+    let _old_bomb = Bomb::arm(stop.pid);
+    let old = stop.pid;
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.set_soft_bp_full(hit, Some("1".into()), false, None, false)
+        .expect("bp");
+    dbg.set_label(hit, "mark");
+    let text = dbg.command("restart").expect("restart");
+    assert!(text.contains("entry"), "{text}");
+    let new = dbg.pid().expect("new pid");
+    assert_ne!(new, old);
+    let _new_bomb = Bomb::arm(new);
+    let cmd = std::fs::read(format!("/proc/{new}/cmdline")).expect("cmdline");
+    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    assert!(args.iter().any(|a| *a == b"argone"), "{args:?}");
+    let hit2 = dbg.symbol("hit").expect("hit after restart");
+    let bps = dbg.breakpoints();
+    assert!(
+        bps.iter().any(|bp| bp.addr == hit2 && bp.enabled && bp.condition == "1"),
+        "{bps:?}"
+    );
+    assert_eq!(dbg.eval("mark").expect("label"), hit2);
+    dbg.begin(Resume::Continue).unwrap();
+    let stop = dbg.wait().expect("hit after restart");
+    assert_eq!(stop.rip, hit2, "{stop:?}");
+}
+
+#[test]
+fn breakpoint_condition_stops_on_the_second_hit() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+    dbg.command("bp hit if hits == 2").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg.breakpoints().into_iter().find(|bp| bp.addr == hit).expect("bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(u32_at(&dbg, box_addr), 0x11223345);
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("hits 2"), "{list}");
+}
+
+#[test]
+fn bookmark_survives_restart() {
+    let dbg = Debugger::new();
+    for i in 0..64u64 {
+        dbg.toggle_bookmark(i).expect("mark");
+    }
+    let err = dbg.toggle_bookmark(64).expect_err("full");
+    assert!(err.to_string().contains("full"), "{err}");
+    let (dbg, _old_bomb) = launched();
+    let hit = dbg.symbol("hit").expect("hit");
+    let set = dbg.command("bm hit").expect("bm");
+    assert!(set.contains(&format!("{hit:#x}")), "{set}");
+    let rows = dbg.disasm(hit, 4).expect("disasm");
+    assert!(rows.iter().any(|row| row.addr == hit && row.bookmark), "{rows:?}");
+    dbg.command("bm hit").expect("toggle off");
+    let rows = dbg.disasm(hit, 4).expect("disasm off");
+    assert!(rows.iter().any(|row| row.addr == hit && !row.bookmark));
+    dbg.command("bm hit").expect("toggle on");
+    let old = dbg.pid().expect("pid");
+    let text = dbg.command("restart").expect("restart");
+    assert!(text.contains("entry"), "{text}");
+    let new = dbg.pid().expect("new pid");
+    assert_ne!(new, old);
+    let _new_bomb = Bomb::arm(new);
+    let hit2 = dbg.symbol("hit").expect("hit after restart");
+    let rows = dbg.disasm(hit2, 4).expect("disasm after");
+    assert!(rows.iter().any(|row| row.addr == hit2 && row.bookmark), "{rows:?}");
+    let list = dbg.command("bm").expect("list");
+    assert!(list.contains(&format!("{hit2:#x}")), "{list}");
+    dbg.command(&format!("bm- {hit2:x}")).expect("remove");
+    assert_eq!(dbg.command("bm").expect("empty"), "no bookmarks");
 }
 
 #[test]

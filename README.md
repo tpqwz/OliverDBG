@@ -1,6 +1,6 @@
 # OliverDBG
 
-OliverDBG 0.1.0-alpha.2. The name is for Ollie.
+OliverDBG 0.2.0-alpha.2. The name is for Ollie.
 
 A Linux x86_64 debugger. The window is the OllyDbg layout: disassembly, registers, hex, stack, breakpoints, and a command line that stays on screen. The scanner, freezes, and pointer scan follow the Cheat Engine workflow. Missing pieces are named capabilities a plugin can fill in.
 
@@ -14,28 +14,34 @@ Launch the loop fixture and pause. The disassembly follows the instruction point
 
 ![findasm listing the usleep call sites](docs/findasm.png)
 
-`findasm call usleep` lists those call sites above the command line.
+`findasm call usleep` lists those call sites above the command line. `findseq mov edi ; call usleep` finds that pair in order. `findconst 4e20` finds the `20000` passed to `usleep`. The number is hex unless it starts with `0n`. `findinter` lists calls from the program into imports, and `findinter usleep` keeps only that name.
 
 ## What works here
 
 Tested on this machine with `cargo test --lib --test live --test hostile`:
 
-- Launch a 64-bit ELF and stop at the dynamic loader. Attach works for a child of this process. Attaching the pid you already launched reports that you are already debugging it. An unrelated pid is refused while `kernel.yama.ptrace_scope` is 1. The error tells you about `sysctl kernel.yama.ptrace_scope=0`.
-- Registers, including XMM0–XMM15, memory, modules, maps, threads. `threadbreak on` stops when a thread is created and selects that thread. It is off unless you turn it on. Code bytes are written through `/proc/<pid>/mem`. `set xmm0` writes the low 8 bytes.
-- Software breakpoints, including re-arm, conditions, and log-only breakpoints. Hardware execute, write, and access breakpoints (4 slots, lengths 1, 2, 4, 8). A memory breakpoint wider than that is a page guard, except on executable pages.
+- Launch a 64-bit ELF and stop at the dynamic loader. `restart` runs that same command again and keeps breakpoints, labels, comments, and bookmarks. The new process gets new addresses. Pause before restarting a running program. Attach works for a child of this process. Attaching the pid you already launched reports that you are already debugging it. An unrelated pid is refused while `kernel.yama.ptrace_scope` is 1. The error tells you about `sysctl kernel.yama.ptrace_scope=0`.
+- Registers, including XMM0–XMM15, memory, modules, maps, threads. `threadbreak on` stops when a thread is created and selects that thread. It is off unless you turn it on. Code bytes are written through `/proc/<pid>/mem`. `set xmm0` writes the low 8 bytes. Clicking CF, PF, AF, ZF, SF, TF, IF, DF, or OF toggles that bit. `flag zf` does the same. In an expression the name is 0 or 1, and `set zf 0` clears it. TF is the trap flag.
+- Software breakpoints, including re-arm, conditions, log-only breakpoints, and one-shot breakpoints (`bpo`). A one-shot fires once and is removed. `bp hit if hits == 2` lets the first hit pass and stops on the second. `hits` in that condition is the breakpoint's own count. Hardware execute, write, and access breakpoints (4 slots, lengths 1, 2, 4, 8). A memory breakpoint wider than that is a page guard, except on executable pages.
+- The call stack is unwound with DWARF `.eh_frame`. A frame with no unwind row uses the frame-pointer chain. `locals` prints parameters and locals whose location is a frame address or a register, for example `x = 0x1` inside `parent`. The current frame in the call stack shows the same text.
+- A stop, the call stack, and the disassembly show the DWARF source location and the text of that line when the module was built with it, for example `loop.c:11  box += 1;`. The window prints that line once, above the instructions that came from it. The source tab shows the rest of that function, marks the current line, and runs to a line you click. The name is the file name, not the full path.
+- `back` and `fwd` move through addresses you followed in the disassembly. A stop with follow on is one of those steps. Typing in the address box is not. `bm <expr>` toggles a bookmark. The listing shows a star on that line. `bm` lists them, and `bm-` removes one. Restart keeps up to 64.
+- The line above the disassembly says what the instruction at the instruction pointer does, using the live registers. `mov edi, 4E20h` is `edi becomes 0x4e20`. `add edx, 1` includes the sum when `edx` is known. A direct call names the target.
+- Right-click a disassembly line for the menu: breakpoint, run to here, bookmark, follow, label, comment, cross-references, assemble, source breakpoint, decompile, procedure blocks, and find this mnemonic. A source line, a breakpoint, a register, and a hex row have a shorter menu for that address.
+- `ss` steps until the source line changes. `sn` does the same and steps over calls. Each stops after 4000 instructions if the line does not change. In a module with no line info they stop at once. A breakpoint list entry shows the source line when the address has one.
 - Step into, step over, and step out. `trace <count>` records each single step and the general registers that changed since the previous step. Each stop and each traced instruction is a hit-trace record: the address is an instruction start, the listing will not swallow that start inside a longer guess, and a breakpoint counts how many times it fired. `hittrace` lists the counts. Direct call and jump targets seen on those instructions become cross-references.
-- Expressions are hexadecimal, as in OllyDbg. `0n` is decimal. `[]` reads a qword.
+- Expressions are hexadecimal, as in OllyDbg. `0n` is decimal. `[]` reads a qword. A source location is an address: `loop.c:11` is the first instruction of that line, and the line number is decimal. `bp loop.c:11` breaks there.
 - Scan values are decimal unless written `0x`. Types: integers, f32, f64, strings, and byte patterns. Next scan, freeze, and a two-level pointer scan.
 - `analyze` finds calls, function starts, and strings. A gcc-style relative jump table (`lea` of the table, `movsxd` of a scaled dword, `add`, `jmp`) and an absolute one (`jmp qword ptr [index*8+table]`) each become one cross-reference per case, labeled `case_<addr>`. `xref` lists callers and those case edges.
-- `dec <symbol>` decompiles that function with the installed Ghidra, one address on each C line that came from an instruction. The C is cached until a new cross-reference is recorded. Ghidra is external. `caps` says `missing` when it is not installed.
+- `dec <symbol>` decompiles that function with the installed Ghidra, one address on each C line that came from an instruction. Before that, proven instruction starts and taken edges from the run are applied: a start that falls inside a static instruction clears that instruction, and a taken call or jump is recorded as a reference. The window starts that work in the background and keeps responding. The C lands in the decompile tab. The command line waits. The C is cached until a new start or edge is recorded. Ghidra is external. `caps` says `missing` when it is not installed.
 - `graph <expr>` splits the procedure into blocks at jumps and returns. A direct `call` is listed on its block and is not followed. Recorded switch edges are successors too. The graph tab shows the last result.
 - A direct call to a known C library function shows the argument names, for example `usleep(usec)`. A comment you set yourself is kept in front of that. The names are not the values in the registers. `findasm call usleep` finds those call sites.
 - `asm <addr> <instruction>` writes one instruction. It accepts registers, immediates, `[reg]`, `[reg+disp]`, `[rip+disp]`, and `[base+index*scale+disp]` with scale 1, 2, 4, or 8, plus `lea`, `syscall`, `leave`, shifts, `not`, `neg`, `xchg`, and `imul`.
-- Sessions save labels, comments, breakpoints, and watches. Plugins are not loaded from a session.
+- Sessions save labels, comments, bookmarks, breakpoints, and watches. Plugins are not loaded from a session.
 - Plugins are in-process shared libraries. They are not sandboxed: they run with the debugger's privileges. The C ABI is `include/gbd_plugin.h`, and the exported symbol is `oliver_plugin`. A plugin whose ABI does not match is not initialized.
 - The window's panels are also an in-process library, `view/`, with the ABI in `include/gbd_view.h`. The host keeps the debug session. When a file under `view/src` changes, the host rebuilds that library and loads it without detaching. A view whose ABI does not match is not called. Text you typed and the breakpoints you set stay, because they live in the host.
 
-The command `caps` lists what is built in and what is left open: graph layout, a full assembler, speedhack, DWARF lines, Windows and macOS backends, Lua, SEH, and handle lists.
+The command `caps` lists what is built in and what is left open: graph layout, a full assembler, speedhack, Windows and macOS backends, Lua, SEH, and handle lists.
 
 Other operating systems build, and every debug operation returns an error from `src/backend/unsupported.rs`. There is no Windows or macOS debugger in this tree.
 

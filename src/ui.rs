@@ -12,7 +12,13 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
+
+struct DecJob {
+    req: oliverdbg::debugger::DecRequest,
+    rx: Receiver<oliverdbg::Result<oliverdbg::decomp::Decompiled>>,
+}
 
 const ABI: u64 = 1;
 const FIELD: &str = "oliverdbg-field";
@@ -393,6 +399,93 @@ fn shown_and_salt(text: &str) -> (&str, &str) {
     }
 }
 
+fn menu_field(app: &mut App, ui: &mut egui::Ui, id: &str, hint: &str) -> String {
+    let mut buf = app.texts.get(id).cloned().unwrap_or_default();
+    ui.add(TextEdit::singleline(&mut buf).desired_width(160.0).hint_text(hint));
+    app.texts.insert(id.to_string(), buf.clone());
+    buf
+}
+
+fn menu_run(app: &mut App, ui: &mut egui::Ui, label: &str, cmd: &str) {
+    if ui.button(label).clicked() {
+        app.run_cmd(cmd);
+        ui.close();
+    }
+}
+
+fn source_loc(text: &str) -> Option<&str> {
+    let loc = text.split_whitespace().next()?;
+    let (file, line) = loc.split_once(':')?;
+    if !file.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) {
+        Some(loc)
+    } else {
+        None
+    }
+}
+
+fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
+    let here = format!("{addr:x}");
+    let exists = app.dbg.breakpoints().iter().any(|bp| bp.addr == addr && bp.enabled);
+    let any = app.dbg.breakpoints().iter().any(|bp| bp.addr == addr);
+    menu_run(app, ui, "Toggle breakpoint", &if any { format!("bc {here}") } else { format!("bp {here}") });
+    menu_run(app, ui, "One-shot breakpoint", &format!("bpo {here}"));
+    if exists {
+        menu_run(app, ui, "Disable breakpoint", &format!("bd {here}"));
+    } else if any {
+        menu_run(app, ui, "Enable breakpoint", &format!("be {here}"));
+    }
+    if any {
+        menu_run(app, ui, "Remove breakpoint", &format!("bc {here}"));
+    }
+    menu_run(app, ui, "Log and continue", &format!("bplog {here}"));
+    let cond = menu_field(app, ui, "menu-cond", "hits == 2");
+    if ui.button("Breakpoint if").clicked() && !cond.trim().is_empty() {
+        app.run_cmd(&format!("bp {here} if {}", cond.trim()));
+        ui.close();
+    }
+    ui.separator();
+    menu_run(app, ui, "Run to here", &format!("rt {here}"));
+    menu_run(app, ui, "Bookmark", &format!("bm {here}"));
+    if ui.button("Follow in disassembly").clicked() {
+        follow_disasm(app, addr);
+        ui.close();
+    }
+    if ui.button("Follow in hex dump").clicked() {
+        app.texts.insert("hex_at".into(), here.clone());
+        ui.close();
+    }
+    ui.separator();
+    let label = menu_field(app, ui, "menu-label", "label");
+    if ui.button("Set label").clicked() && !label.trim().is_empty() {
+        app.run_cmd(&format!("label {here} {}", label.trim()));
+        ui.close();
+    }
+    let comment = menu_field(app, ui, "menu-comment", "comment");
+    if ui.button("Set comment").clicked() {
+        app.run_cmd(&format!("comment {here} {}", comment.trim()));
+        ui.close();
+    }
+    menu_run(app, ui, "Cross-references", &format!("xref {here}"));
+    let asm = menu_field(app, ui, "menu-asm", "nop");
+    if ui.button("Assemble").clicked() && !asm.trim().is_empty() {
+        app.run_cmd(&format!("asm {here} {}", asm.trim()));
+        ui.close();
+    }
+    ui.separator();
+    if let Some(loc) = app.dbg.source_line(addr).as_deref().and_then(source_loc) {
+        menu_run(app, ui, "Breakpoint on this source line", &format!("bp {loc}"));
+    }
+    menu_run(app, ui, "Decompile function", &format!("dec {here}"));
+    menu_run(app, ui, "Procedure blocks", &format!("graph {here}"));
+    if let Ok(rows) = app.dbg.disasm(addr, 1) {
+        if let Some(word) = rows.first().and_then(|row| row.text.split_whitespace().next()) {
+            if !word.is_empty() && word != "?" {
+                menu_run(app, ui, &format!("Find {word}"), &format!("findasm {word}"));
+            }
+        }
+    }
+}
+
 fn rgb(value: u32) -> Color32 {
     if value == 0 {
         Color32::from_rgb(210, 210, 204)
@@ -407,6 +500,110 @@ fn quote_arg(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+fn follow_disasm(app: &mut App, addr: u64) {
+    app.set_disasm(format!("{addr:x}"), true);
+    app.nums.insert("sel".into(), addr);
+    app.nums.insert("has_sel".into(), 1);
+}
+
+fn follow_hex(app: &mut App, addr: u64) {
+    app.texts.insert("hex_at".into(), format!("{addr:x}"));
+}
+
+fn bp_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
+    let here = format!("{addr:x}");
+    let enabled = app.dbg.breakpoints().iter().any(|bp| bp.addr == addr && bp.enabled);
+    if ui.button("Follow in disassembly").clicked() {
+        follow_disasm(app, addr);
+        ui.close();
+    }
+    if ui.button("Follow in hex dump").clicked() {
+        follow_hex(app, addr);
+        ui.close();
+    }
+    menu_run(app, ui, "Run to here", &format!("rt {here}"));
+    if enabled {
+        menu_run(app, ui, "Disable breakpoint", &format!("bd {here}"));
+    } else {
+        menu_run(app, ui, "Enable breakpoint", &format!("be {here}"));
+    }
+    menu_run(app, ui, "Remove breakpoint", &format!("bc {here}"));
+}
+
+fn source_menu(app: &mut App, ui: &mut egui::Ui, file: &str, line: u64) {
+    let loc = format!("{file}:{line}");
+    menu_run(app, ui, "Run to this line", &format!("rt {loc}"));
+    menu_run(app, ui, "Breakpoint on this line", &format!("bp {loc}"));
+}
+
+fn reg_menu(app: &mut App, ui: &mut egui::Ui, name: &str) {
+    let Ok(value) = app.dbg.eval(name) else {
+        return;
+    };
+    let exec = app.dbg.maps().iter().any(|map| map.executable && map.contains(value));
+    if exec && ui.button("Follow in disassembly").clicked() {
+        follow_disasm(app, value);
+        ui.close();
+    }
+    if ui.button("Follow in hex dump").clicked() {
+        follow_hex(app, value);
+        ui.close();
+    }
+}
+
+fn hex_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
+    let here = format!("{addr:x}");
+    if ui.button("Follow in disassembly").clicked() {
+        follow_disasm(app, addr);
+        ui.close();
+    }
+    menu_run(app, ui, "Hardware write breakpoint", &format!("bpm {here} w 1"));
+    menu_run(app, ui, "Hardware read/write breakpoint", &format!("bpm {here} rw 1"));
+}
+
+fn menu_addr(salt: &str, prefix: &str) -> Option<u64> {
+    let hex = salt.strip_prefix(prefix)?;
+    let end = hex.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(hex.len());
+    if end == 0 {
+        None
+    } else {
+        u64::from_str_radix(&hex[..end], 16).ok()
+    }
+}
+
+fn smenu(salt: &str) -> Option<(String, u64)> {
+    let rest = salt.strip_prefix("smenu-")?;
+    let (line, file) = rest.split_once('-')?;
+    let line = line.parse().ok()?;
+    if file.is_empty() {
+        None
+    } else {
+        Some((file.to_string(), line))
+    }
+}
+
+fn dec_query(line: &str) -> Option<&str> {
+    let rest = if let Some(rest) = line.strip_prefix("decompile") {
+        rest
+    } else if let Some(rest) = line.strip_prefix("dec") {
+        rest
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some("");
+    }
+    if rest.starts_with(|c: char| c.is_whitespace()) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn dmenu_addr(salt: &str) -> Option<u64> {
+    menu_addr(salt, "dmenu-")
 }
 
 fn parse_hex(text: &str) -> Option<u64> {
@@ -504,6 +701,19 @@ extern "C" fn host_selectable(
     let resp = ui
         .push_id(salt, |ui| ui.selectable_label(on != 0, line))
         .inner;
+    let app = app(user);
+    if let Some(addr) = dmenu_addr(salt) {
+        resp.context_menu(|ui| disasm_menu(app, ui, addr));
+    } else if let Some(addr) = menu_addr(salt, "bmenu-") {
+        resp.context_menu(|ui| bp_menu(app, ui, addr));
+    } else if let Some(addr) = menu_addr(salt, "hmenu-") {
+        resp.context_menu(|ui| hex_menu(app, ui, addr));
+    } else if let Some((file, line)) = smenu(salt) {
+        resp.context_menu(|ui| source_menu(app, ui, &file, line));
+    } else if let Some(name) = salt.strip_prefix("rmenu-") {
+        let name = name.to_string();
+        resp.context_menu(|ui| reg_menu(app, ui, &name));
+    }
     let mut bits = 0;
     if resp.clicked() {
         bits |= 1;
@@ -624,9 +834,13 @@ extern "C" fn host_text_set(user: *mut std::ffi::c_void, id: *const c_char, valu
     if id.is_empty() {
         return;
     }
-    app(user)
-        .texts
-        .insert(id.to_string(), cstr(value).to_string());
+    let value = cstr(value).to_string();
+    let app = app(user);
+    if id == "disasm" {
+        app.set_disasm(value, true);
+    } else {
+        app.texts.insert(id.to_string(), value);
+    }
 }
 
 extern "C" fn host_get_num(user: *mut std::ffi::c_void, key: *const c_char) -> u64 {
@@ -658,6 +872,7 @@ extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 
 #[derive(Clone, PartialEq, Eq)]
 enum Tab {
     Disasm,
+    Source,
     Regs,
     Hex,
     Stack,
@@ -680,6 +895,7 @@ impl Tab {
     fn title(&self) -> &'static str {
         match self {
             Tab::Disasm => "disasm",
+            Tab::Source => "source",
             Tab::Regs => "registers",
             Tab::Hex => "hex",
             Tab::Stack => "stack",
@@ -743,11 +959,13 @@ struct App {
     loader: ViewLoader,
     file_dialog: Option<FileDialog>,
     proc_dialog: Option<ProcDialog>,
+    dec_job: Option<DecJob>,
+    disasm_trail: oliverdbg::history::Trail,
 }
 
 impl App {
     fn new(args: Vec<String>) -> Self {
-        let mut dock = DockState::new(vec![Tab::Disasm]);
+        let mut dock = DockState::new(vec![Tab::Disasm, Tab::Source]);
         let [disasm, _] = dock.main_surface_mut().split_right(
             NodeIndex::root(),
             0.74,
@@ -790,6 +1008,8 @@ impl App {
             loader,
             file_dialog: None,
             proc_dialog: None,
+            dec_job: None,
+            disasm_trail: oliverdbg::history::Trail::default(),
         };
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
@@ -801,6 +1021,32 @@ impl App {
             app.run_cmd(&line);
         }
         app
+    }
+
+    fn set_disasm(&mut self, next: String, record: bool) {
+        if record {
+            let current = self.texts.get("disasm").cloned().unwrap_or_default();
+            self.disasm_trail.go(&current, &next);
+        }
+        self.texts.insert("disasm".into(), next);
+    }
+
+    fn disasm_back(&mut self) -> String {
+        let current = self.texts.get("disasm").cloned().unwrap_or_default();
+        let Some(prev) = self.disasm_trail.back(&current) else {
+            return "no earlier address".into();
+        };
+        self.set_disasm(prev.clone(), false);
+        prev
+    }
+
+    fn disasm_forward(&mut self) -> String {
+        let current = self.texts.get("disasm").cloned().unwrap_or_default();
+        let Some(next) = self.disasm_trail.forward(&current) else {
+            return "no later address".into();
+        };
+        self.set_disasm(next.clone(), false);
+        next
     }
 
     fn num(&self, key: &str) -> u64 {
@@ -817,11 +1063,15 @@ impl App {
 
     fn note_stop(&mut self, stop: &StopInfo) {
         self.status = format_stop(stop);
+        if let Some(line) = self.dbg.source_line(stop.rip) {
+            self.status.push(' ');
+            self.status.push_str(&line);
+        }
         self.nums.insert("sel".into(), stop.rip);
         self.nums.insert("has_sel".into(), 1);
         if self.follow() && stop.rip != 0 {
             let text = format!("{:x}", stop.rip);
-            self.texts.insert("disasm".into(), text.clone());
+            self.set_disasm(text.clone(), true);
             self.texts.insert("hex_at".into(), text);
         }
         if let Some(pid) = self.dbg.pid() {
@@ -839,10 +1089,23 @@ impl App {
             self.proc_dialog = None;
             return "choose a program".into();
         }
+        if line == "back" {
+            let text = self.disasm_back();
+            self.output = text.clone();
+            return text;
+        }
+        if line == "fwd" {
+            let text = self.disasm_forward();
+            self.output = text.clone();
+            return text;
+        }
         if line == "dialog procs" {
             self.proc_dialog = Some(ProcDialog::load());
             self.file_dialog = None;
             return "choose a process".into();
+        }
+        if let Some(query) = dec_query(line) {
+            return self.start_decompile(query);
         }
         match self.dbg.command(line) {
             Ok(text) => {
@@ -895,11 +1158,13 @@ impl App {
                             "bytes": row.bytes,
                             "text": row.text,
                             "comment": row.comment,
+                            "source": row.source,
                             "label": row.label,
                             "is_bp": row.is_bp,
                             "is_ip": row.is_ip,
                             "hits": row.hits,
                             "proven": row.proven,
+                            "bookmark": row.bookmark,
                         }))
                         .collect::<Vec<_>>()),
                     Err(e) => err(e.to_string()),
@@ -944,6 +1209,7 @@ impl App {
                     "enabled": bp.enabled,
                     "condition": bp.condition,
                     "hits": bp.hits,
+                    "source": bp.source,
                 }))
                 .collect::<Vec<_>>()),
             "modules" => serde_json::json!(self
@@ -1003,6 +1269,21 @@ impl App {
             },
             "decompile" => serde_json::json!({"text": self.dbg.last_decompile()}),
             "graph" => serde_json::json!({"text": self.dbg.last_graph()}),
+            "explain" => match self.dbg.explain() {
+                Ok(text) => serde_json::json!({"text": text}),
+                Err(e) => err(e.to_string()),
+            },
+            "source" => match self.dbg.source_pane() {
+                Some(pane) => serde_json::json!({
+                    "file": pane.file,
+                    "rows": pane.rows.iter().map(|row| serde_json::json!({
+                        "line": row.line,
+                        "text": row.text,
+                        "current": row.current,
+                    })).collect::<Vec<_>>(),
+                }),
+                None => serde_json::json!({"file": "", "rows": []}),
+            },
             "caps" => serde_json::json!(self
                 .dbg
                 .capabilities()
@@ -1013,8 +1294,77 @@ impl App {
         }
     }
 
+    fn start_decompile(&mut self, query: &str) -> String {
+        if self.dec_job.is_some() {
+            return "already decompiling".into();
+        }
+        let req = match self.dbg.decompile_request(query) {
+            Ok(req) => req,
+            Err(e) => {
+                let text = e.to_string();
+                self.output = text.clone();
+                self.status = text.clone();
+                return text;
+            }
+        };
+        if let Some(text) = &req.cached {
+            self.output = text.clone();
+            self.status = format!("decompiled {}", req.ghidra_query);
+            return text.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        let path = req.path.clone();
+        let ghidra_query = req.ghidra_query.clone();
+        let facts = req.facts.clone();
+        let worker_query = ghidra_query.clone();
+        std::thread::spawn(move || {
+            let result = oliverdbg::decomp::decompile_file(&path, &worker_query, facts.as_deref());
+            let _ = tx.send(result);
+        });
+        let msg = format!("decompiling {ghidra_query}");
+        self.dbg.set_last_decompile(&msg);
+        self.status = msg.clone();
+        self.output = msg.clone();
+        self.dec_job = Some(DecJob { req, rx });
+        msg
+    }
+
+    fn take_decompile(&mut self) {
+        let Some(job) = self.dec_job.as_ref() else {
+            return;
+        };
+        let ready = match job.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(oliverdbg::Error("decompiler stopped".into()))),
+        };
+        let Some(result) = ready else {
+            return;
+        };
+        let job = self.dec_job.take().expect("job");
+        if let Some(path) = &job.req.facts {
+            let _ = std::fs::remove_file(path);
+        }
+        match result {
+            Ok(dec) => {
+                let name = dec.name.clone();
+                let text = self.dbg.finish_decompile(&job.req, dec);
+                self.output = text;
+                self.status = format!("decompiled {name}");
+            }
+            Err(e) => {
+                let text = e.to_string();
+                self.dbg.set_last_decompile(&text);
+                self.output = text.clone();
+                self.status = text;
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.dbg.is_running() {
+        self.take_decompile();
+        let decompiling = self.dec_job.is_some();
+        if self.dbg.is_running() && !decompiling {
             match self.dbg.poll() {
                 Ok(Some(stop)) => self.note_stop(&stop),
                 Ok(None) => self.status = "running".into(),
@@ -1022,7 +1372,7 @@ impl App {
             }
             let _ = self.dbg.apply_freezes();
         }
-        let wait = if self.dbg.is_running() || self.loader.busy() {
+        let wait = if self.dbg.is_running() || self.loader.busy() || self.dec_job.is_some() {
             30
         } else {
             300

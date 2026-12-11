@@ -33,7 +33,15 @@ __attribute__((noinline, optimize("O1"))) int sw(unsigned n) {
 
 __attribute__((noinline)) uint64_t leaf(uint64_t x) { return x + (uint64_t)box; }
 
-__attribute__((noinline)) uint64_t parent(uint64_t x) { return leaf(x); }
+__attribute__((noinline, optimize("O1"), optimize("omit-frame-pointer"))) int nfp(int x) {
+    return x + 7;
+}
+
+__attribute__((noinline)) uint64_t parent(uint64_t x) {
+    uint64_t y = leaf(x);
+    (void)nfp((int)x);
+    return y;
+}
 
 static void *worker(void *p) {
     (void)p;
@@ -54,4 +62,19 @@ int main(void) {
         hit();
         usleep(20000);
     }
+}
+
+/* xor/jz is always taken. The skipped byte is not an instruction.
+   A sweep that does not fold the zero sees a call there. */
+__attribute__((noinline)) int trick(int x) {
+    __asm__ volatile(
+        "xor %%eax, %%eax\n\t"
+        "jz 1f\n\t"
+        ".byte 0xe8\n\t"
+        "1:\n\t"
+        "addl $1, %0\n\t"
+        : "+r"(x)
+        :
+        : "eax", "cc");
+    return x;
 }

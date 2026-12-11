@@ -11,6 +11,8 @@ pub struct SavedBp {
     pub condition: Option<String>,
     pub log_only: bool,
     pub log_text: Option<String>,
+    #[serde(default)]
+    pub once: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct Session {
     pub comments: Vec<(String, String)>,
     pub breakpoints: Vec<SavedBp>,
     pub watches: Vec<String>,
+    #[serde(default)]
+    pub bookmarks: Vec<String>,
 }
 
 impl Session {

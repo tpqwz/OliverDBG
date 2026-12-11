@@ -10,6 +10,27 @@ use std::ffi::{CStr, CString, c_char};
 // row it should draw. The row waits here for that re-entry. One thread draws.
 thread_local! {
     static LINE: RefCell<Line> = const { RefCell::new(Line::Empty) };
+    static DISASM: RefCell<Option<DisasmPaint>> = const { RefCell::new(None) };
+    static HEX: RefCell<Option<HexPaint>> = const { RefCell::new(None) };
+    static FLAGS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+#[derive(Clone)]
+struct DisasmPaint {
+    addr_text: String,
+    body_text: String,
+    addr_rgb: u32,
+    body_rgb: u32,
+    selected: bool,
+    addr: u64,
+}
+
+#[derive(Clone)]
+struct HexPaint {
+    at: u64,
+    addr: String,
+    bytes: String,
+    ascii: String,
 }
 
 enum Line {
@@ -20,6 +41,7 @@ enum Line {
         kind: String,
         condition: String,
         hits: u32,
+        source: String,
     },
     Thr {
         tid: i32,
@@ -44,6 +66,14 @@ const GREEN: u32 = 0x0096_D68C;
 const BLUE: u32 = 0x008C_B4D6;
 const HIT: u32 = 0x006E_A8D6;
 const DIM: u32 = 0x00BE_BEB4;
+
+fn dimmer(rgb: u32) -> u32 {
+    let scale = |channel: u32| (channel & 0xff) * 3 / 4;
+    let r = scale(rgb >> 16);
+    let g = scale(rgb >> 8);
+    let b = scale(rgb);
+    (r << 16) | (g << 8) | b
+}
 
 #[repr(C)]
 struct ViewApi {
@@ -343,6 +373,8 @@ struct Insn {
     bytes: String,
     text: String,
     comment: String,
+    #[serde(default)]
+    source: String,
     label: String,
     is_bp: bool,
     is_ip: bool,
@@ -350,6 +382,8 @@ struct Insn {
     hits: u32,
     #[serde(default)]
     proven: bool,
+    #[serde(default)]
+    bookmark: bool,
 }
 
 #[derive(Deserialize)]
@@ -368,6 +402,8 @@ struct Bp {
     condition: String,
     #[serde(default)]
     hits: u32,
+    #[serde(default)]
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -461,12 +497,21 @@ extern "C" fn toolbar_row(api: *const ViewApi) {
     if button(api, "Kill") {
         command(api, "kill");
     }
+    if button(api, "Restart") {
+        command(api, "restart");
+    }
     separator(api);
     if button(api, "F7 in") {
         command(api, "step");
     }
     if button(api, "F8 over") {
         command(api, "stepover");
+    }
+    if button(api, "ss line") {
+        command(api, "srcstep");
+    }
+    if button(api, "sn over") {
+        command(api, "srcnext");
     }
     if button(api, "F9 run") {
         command(api, "g");
@@ -519,6 +564,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         "patches" => scroll(api, "patches", false, 0.0, patch_body),
         "trace" => scroll(api, "trace", true, 0.0, trace_body),
         "graph" => scroll(api, "graph", false, 0.0, graph_body),
+        "source" => scroll(api, "source", false, 0.0, source_body),
         "decompile" => scroll(api, "dec", false, 0.0, dec_body),
         "call stack" => scroll(api, "k", false, 0.0, k_body),
         "capabilities" => scroll(api, "caps", false, 0.0, caps_body),
@@ -540,9 +586,19 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         label(api, "no instructions", DIM);
         return;
     }
+    if let Some(text) = query_value(api, "explain").get("text").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            label(api, text, BLUE);
+        }
+    }
     let sel = selected(api);
     let modules: Vec<Mod> = serde_json::from_value(query_value(api, "modules")).unwrap_or_default();
+    let mut shown_source = String::new();
     for row in rows {
+        if !row.source.is_empty() && row.source != shown_source {
+            label(api, &row.source, BLUE);
+            shown_source = row.source.clone();
+        }
         // A label that is only the module file name is repeated on every line
         // that has no nearby symbol. Real names still show.
         let module_name = modules.iter().any(|m| m.name == row.label);
@@ -554,7 +610,7 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         } else {
             "     ".into()
         };
-        let line = format!("{mark}{:016x}  {:<22} {}", row.addr, row.bytes, row.text);
+        let star = if row.bookmark { "*" } else { " " };
         let rgb = if row.is_ip {
             GREEN
         } else if row.is_bp {
@@ -564,21 +620,60 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         } else {
             AMBER
         };
-        let hit = selectable(api, &line, sel == Some(row.addr), rgb);
-        if hit & 2 != 0 {
-            toggle_bp(api, row.addr);
-        } else if hit & 1 != 0 {
-            select(api, row.addr);
-        }
+        let selected = sel == Some(row.addr);
+        DISASM.with(|c| {
+            *c.borrow_mut() = Some(DisasmPaint {
+                addr_text: format!("{mark}{star}{:016x}  ##dmenu-{:x}-a", row.addr, row.addr),
+                body_text: format!("{:<22} {}##dmenu-{:x}-b", row.bytes, row.text, row.addr),
+                addr_rgb: dimmer(rgb),
+                body_rgb: rgb,
+                selected,
+                addr: row.addr,
+            });
+        });
+        horizontal(api, disasm_row);
         if !row.comment.is_empty() {
             label(api, &row.comment, DIM);
         }
     }
 }
 
+extern "C" fn disasm_row(api: *const ViewApi) {
+    let Some(paint) = DISASM.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let hit = selectable(api, &paint.addr_text, paint.selected, paint.addr_rgb)
+        | selectable(api, &paint.body_text, paint.selected, paint.body_rgb);
+    if hit & 2 != 0 {
+        toggle_bp(api, paint.addr);
+    } else if hit & 1 != 0 {
+        select(api, paint.addr);
+    }
+}
+
+extern "C" fn hex_row(api: *const ViewApi) {
+    let Some(paint) = HEX.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    selectable(
+        api,
+        &format!("{}##hmenu-{:x}", paint.addr, paint.at),
+        false,
+        dimmer(AMBER),
+    );
+    label(api, &paint.bytes, AMBER);
+    label(api, &paint.ascii, DIM);
+}
+
 extern "C" fn disasm_bar(api: *const ViewApi) {
     label(api, "at", 0);
     text_edit(api, "disasm", "hex", 150.0);
+    if button(api, "back") {
+        command(api, "back");
+    }
+    if button(api, "fwd") {
+        command(api, "fwd");
+    }
     if button(api, "cip") {
         let status = query_value(api, "status");
         let rip = status.get("rip").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -608,19 +703,35 @@ extern "C" fn regs_lines(api: *const ViewApi) {
         return;
     };
     for row in rows {
-        let body = if row.name.starts_with("xmm") {
-            row.text.clone()
-        } else if row.text.is_empty() {
+        let body = if row.name == "eflags" || row.text.is_empty() {
             format!("{:x}", row.value)
+        } else if row.name.starts_with("xmm") {
+            row.text.clone()
         } else {
             format!("{:x}  {}", row.value, row.text)
         };
-        let line = format!("{:<8} {body}", row.name);
+        let line = format!("{:<8} {body}##rmenu-{}", row.name, row.name);
         let rgb = if row.changed { RED } else { 0 };
         let hit = selectable(api, &line, false, rgb);
         if hit & 1 != 0 {
             text_set(api, "reg_name", &row.name);
             text_set(api, "reg_value", &format!("{:x}", row.value));
+        }
+        if row.name == "eflags" && !row.text.is_empty() {
+            FLAGS.with(|c| *c.borrow_mut() = row.text.clone());
+            horizontal(api, flag_bits);
+        }
+    }
+}
+
+extern "C" fn flag_bits(api: *const ViewApi) {
+    let text = FLAGS.with(|c| c.borrow().clone());
+    for bit in text.split_whitespace() {
+        let key = bit.to_ascii_lowercase();
+        let on = bit.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let label = format!("{bit}##flag-{key}");
+        if selectable(api, &label, false, if on { GREEN } else { DIM }) & 1 != 0 {
+            command(api, &format!("flag {key}"));
         }
     }
 }
@@ -668,11 +779,16 @@ extern "C" fn hex_lines(api: *const ViewApi) {
                 }
             })
             .collect();
-        label(
-            api,
-            &format!("{:016x}  {:<48} {ascii}", mem.base + i as u64 * 16, hex),
-            AMBER,
-        );
+        let addr = mem.base + i as u64 * 16;
+        HEX.with(|c| {
+            *c.borrow_mut() = Some(HexPaint {
+                at: addr,
+                addr: format!("{addr:016x}  "),
+                bytes: format!("{hex:<48} "),
+                ascii,
+            });
+        });
+        horizontal(api, hex_row);
     }
 }
 
@@ -729,6 +845,7 @@ extern "C" fn bp_body(api: *const ViewApi) {
                 kind: bp.kind,
                 condition: bp.condition,
                 hits: bp.hits,
+                source: bp.source,
             }
         });
         horizontal(api, bp_line);
@@ -742,12 +859,18 @@ extern "C" fn bp_line(api: *const ViewApi) {
         kind,
         condition,
         hits,
+        source,
     } = LINE.with(|c| take_line(&c))
     else {
         return;
     };
     let mark = if enabled { "on " } else { "off" };
-    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}");
+    let source = if source.is_empty() {
+        String::new()
+    } else {
+        format!("  {source}")
+    };
+    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}{source}##bmenu-{addr:x}");
     if selectable(
         api,
         &line,
@@ -959,6 +1082,30 @@ extern "C" fn trace_body(api: *const ViewApi) {
     };
     for line in lines {
         label(api, &line, DIM);
+    }
+}
+
+extern "C" fn source_body(api: *const ViewApi) {
+    let value = query_value(api, "source");
+    let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(rows) = value.get("rows").and_then(|v| v.as_array()) else {
+        label(api, "no source for this address", DIM);
+        return;
+    };
+    if file.is_empty() || rows.is_empty() {
+        label(api, "no source for this address", DIM);
+        return;
+    }
+    label(api, file, BLUE);
+    for row in rows {
+        let line = row.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+        let text = row.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let current = row.get("current").and_then(|v| v.as_bool()).unwrap_or(false);
+        let shown = format!("{line:<4} {text}##smenu-{line}-{file}");
+        let hit = selectable(api, &shown, current, if current { GREEN } else { 0 });
+        if hit & 1 != 0 || hit & 2 != 0 {
+            command(api, &format!("rt {file}:{line}"));
+        }
     }
 }
 
@@ -1204,6 +1351,7 @@ mod tests {
             "patches",
             "trace",
             "graph",
+            "source",
             "call stack",
             "capabilities",
             "nope",

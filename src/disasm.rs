@@ -292,6 +292,229 @@ fn as_bytes(addr: u64, raw: &[u8]) -> Decoded {
     }
 }
 
+/// One sentence for the instruction at `ip`. `reg` reads a live register by its
+/// Intel name. `name` turns an address into a symbol, or returns empty.
+pub fn explain(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>, name: impl Fn(u64) -> String) -> Option<String> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return None;
+    }
+    Some(explain_instr(&instr, &reg, &name))
+}
+
+fn explain_instr(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>, name: &impl Fn(u64) -> String) -> String {
+    let dest = op_text(instr, 0, reg);
+    let src = op_text(instr, 1, reg);
+    let mnem = instr.mnemonic();
+    match mnem {
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Lea => {
+            becomes(instr, 0, &src, reg, mnem == Mnemonic::Lea)
+        }
+        Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => {
+            arith(instr, mnem, reg)
+        }
+        Mnemonic::Inc | Mnemonic::Dec => {
+            let op = if mnem == Mnemonic::Inc { "+" } else { "-" };
+            let name = op_reg_name(instr, 0);
+            match (name.as_deref(), name.as_deref().and_then(reg)) {
+                (Some(reg_name), Some(value)) => {
+                    let next = if mnem == Mnemonic::Inc { value.wrapping_add(1) } else { value.wrapping_sub(1) };
+                    format!("{reg_name} becomes {next:#x}")
+                }
+                (Some(reg_name), None) => format!("{reg_name} becomes {reg_name} {op} 1"),
+                _ => format!("{dest} {op} 1"),
+            }
+        }
+        Mnemonic::Cmp => format!("compares {dest} with {src}"),
+        Mnemonic::Test => format!("tests {dest} and {src}"),
+        Mnemonic::Push => format!("pushes {dest}"),
+        Mnemonic::Pop => format!("pops into {dest}"),
+        Mnemonic::Ret | Mnemonic::Retf => "returns".into(),
+        Mnemonic::Nop => "does nothing".into(),
+        Mnemonic::Call => call_text(instr, name, "calls"),
+        Mnemonic::Jmp => call_text(instr, name, "jumps to"),
+        Mnemonic::Je => cond_jump(instr, name, "equal"),
+        Mnemonic::Jne => cond_jump(instr, name, "not equal"),
+        Mnemonic::Ja => cond_jump(instr, name, "above"),
+        Mnemonic::Jae => cond_jump(instr, name, "above or equal"),
+        Mnemonic::Jb => cond_jump(instr, name, "below"),
+        Mnemonic::Jbe => cond_jump(instr, name, "below or equal"),
+        Mnemonic::Jg => cond_jump(instr, name, "greater"),
+        Mnemonic::Jl => cond_jump(instr, name, "less"),
+        Mnemonic::Js => cond_jump(instr, name, "sign"),
+        _ => {
+            let mut text = String::new();
+            IntelFormatter::new().format(instr, &mut text);
+            text
+        }
+    }
+}
+
+fn becomes(instr: &Instruction, dest_op: u32, src: &str, reg: &impl Fn(&str) -> Option<u64>, address: bool) -> String {
+    let dest = op_reg_name(instr, dest_op).unwrap_or_else(|| op_text(instr, dest_op, reg));
+    if address {
+        if let Some(ea) = mem_addr(instr, reg) {
+            return format!("{dest} becomes the address {ea:#x}");
+        }
+    }
+    if let Some(imm) = op_imm(instr, 1) {
+        return format!("{dest} becomes {imm:#x}");
+    }
+    if let Some(src_reg) = op_reg_name(instr, 1) {
+        if let Some(value) = reg(&src_reg) {
+            return format!("{dest} becomes {src_reg} = {value:#x}");
+        }
+        return format!("{dest} becomes {src_reg}");
+    }
+    if let Some(ea) = mem_addr(instr, reg) {
+        return format!("{dest} becomes the value at {ea:#x}");
+    }
+    format!("{dest} becomes {src}")
+}
+
+fn arith(instr: &Instruction, mnem: Mnemonic, reg: &impl Fn(&str) -> Option<u64>) -> String {
+    let (word, apply): (_, fn(u64, u64) -> u64) = match mnem {
+        Mnemonic::Add => ("+", u64::wrapping_add),
+        Mnemonic::Sub => ("-", u64::wrapping_sub),
+        Mnemonic::And => ("&", |a, b| a & b),
+        Mnemonic::Or => ("|", |a, b| a | b),
+        Mnemonic::Xor => ("^", |a, b| a ^ b),
+        Mnemonic::Shl => ("<<", |a, b| a.wrapping_shl(b as u32)),
+        Mnemonic::Shr => (">>", |a, b| a.wrapping_shr(b as u32)),
+        Mnemonic::Sar => (">>", |a, b| ((a as i64).wrapping_shr(b as u32)) as u64),
+        _ => ("?", |a, _| a),
+    };
+    let dest = op_reg_name(instr, 0).unwrap_or_else(|| op_text(instr, 0, reg));
+    let src = op_reg_name(instr, 1).unwrap_or_else(|| {
+        op_imm(instr, 1).map(|imm| format!("{imm:#x}")).unwrap_or_else(|| op_text(instr, 1, reg))
+    });
+    let right = op_imm(instr, 1).or_else(|| op_reg_name(instr, 1).as_deref().and_then(reg));
+    if let (Some(left), Some(right)) = (op_reg_name(instr, 0).as_deref().and_then(reg), right) {
+        let value = apply(left, right);
+        format!("{dest} becomes {dest} {word} {src} = {value:#x}")
+    } else {
+        format!("{dest} becomes {dest} {word} {src}")
+    }
+}
+
+fn call_text(instr: &Instruction, name: &impl Fn(u64) -> String, verb: &str) -> String {
+    let target = instr.near_branch_target();
+    if target == 0 {
+        return format!("{verb} an indirect target");
+    }
+    let called = name(target);
+    if called.is_empty() {
+        format!("{verb} {target:#x}")
+    } else {
+        format!("{verb} {called}")
+    }
+}
+
+fn cond_jump(instr: &Instruction, name: &impl Fn(u64) -> String, when: &str) -> String {
+    format!("{} if {when}", call_text(instr, name, "jumps to"))
+}
+
+fn op_reg_name(instr: &Instruction, operand: u32) -> Option<String> {
+    if operand >= instr.op_count() || instr.op_kind(operand) != OpKind::Register {
+        return None;
+    }
+    Some(reg_name(instr.op_register(operand)))
+}
+
+fn op_imm(instr: &Instruction, operand: u32) -> Option<u64> {
+    if operand >= instr.op_count() {
+        return None;
+    }
+    Some(match instr.op_kind(operand) {
+        OpKind::Immediate8 => instr.immediate8() as u64,
+        OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => instr.immediate8() as i8 as i64 as u64,
+        OpKind::Immediate16 => instr.immediate16() as u64,
+        OpKind::Immediate32 => instr.immediate32() as u64,
+        OpKind::Immediate32to64 => instr.immediate32() as i32 as i64 as u64,
+        OpKind::Immediate64 => instr.immediate64(),
+        _ => return None,
+    })
+}
+
+fn op_text(instr: &Instruction, operand: u32, reg: &impl Fn(&str) -> Option<u64>) -> String {
+    if operand >= instr.op_count() {
+        return String::new();
+    }
+    if let Some(name) = op_reg_name(instr, operand) {
+        return name;
+    }
+    if let Some(imm) = op_imm(instr, operand) {
+        return format!("{imm:#x}");
+    }
+    if instr.op_kind(operand) == OpKind::Memory {
+        if let Some(addr) = mem_addr(instr, reg) {
+            return format!("[{addr:#x}]");
+        }
+    }
+    let mut text = String::new();
+    let _ = IntelFormatter::new().format_operand(instr, &mut text, operand);
+    text
+}
+
+fn mem_addr(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>) -> Option<u64> {
+    let base = instr.memory_base();
+    let index = instr.memory_index();
+    let disp = instr.memory_displacement64();
+    if base.is_ip() {
+        return Some(instr.next_ip().wrapping_add(disp));
+    }
+    let mut addr = 0u64;
+    let mut any = false;
+    if base != Register::None {
+        addr = reg(&reg_name(base))?;
+        any = true;
+    }
+    if index != Register::None {
+        let scale = instr.memory_index_scale() as u64;
+        addr = addr.wrapping_add(reg(&reg_name(index))?.wrapping_mul(scale.max(1)));
+        any = true;
+    }
+    if !any && disp == 0 {
+        return None;
+    }
+    Some(addr.wrapping_add(disp))
+}
+
+fn reg_name(reg: Register) -> String {
+    IntelFormatter::new().format_register(reg).to_ascii_lowercase()
+}
+
+/// Immediate operands and a non-zero memory displacement in the instruction at `ip`.
+pub fn constants(bytes: &[u8], ip: u64) -> Vec<u64> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return Vec::new();
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..instr.op_count() {
+        if let Some(imm) = op_imm(&instr, i) {
+            out.push(imm);
+        }
+    }
+    if (0..instr.op_count()).any(|i| instr.op_kind(i) == OpKind::Memory) {
+        let disp = instr.memory_displacement64();
+        if disp != 0 {
+            out.push(disp);
+        }
+    }
+    out
+}
+
 pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Decoded> {
     let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
@@ -348,6 +571,23 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constants_include_the_mov_immediate() {
+        let values = constants(&[0xbf, 0x20, 0x4e, 0x00, 0x00], 0x1000);
+        assert!(values.contains(&0x4e20), "{values:?}");
+    }
+
+    #[test]
+    fn explain_mov_immediate_and_add() {
+        let mov = explain(&[0xbf, 0x20, 0x4e, 0x00, 0x00], 0x1000, |_| None, |_| String::new()).unwrap();
+        assert_eq!(mov, "edi becomes 0x4e20");
+        let add = explain(&[0x83, 0xc2, 0x01], 0x1000, |name| (name == "edx").then_some(7), |_| String::new()).unwrap();
+        assert!(add.contains("edx becomes edx + 0x1"), "{add}");
+        assert!(add.contains("= 0x8"), "{add}");
+        let call = explain(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, |_| None, |_| "usleep".into()).unwrap();
+        assert_eq!(call, "calls usleep");
+    }
 
     #[test]
     fn nop_and_ret() {

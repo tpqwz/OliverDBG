@@ -18,6 +18,18 @@ pub struct Module {
     pub symbols: Vec<Sym>,
     /// Runtime address of a GOT slot to the imported function name.
     pub imports: HashMap<u64, String>,
+    /// Added to a file virtual address to get the runtime address.
+    pub bias: u64,
+    lines: Vec<SourceLine>,
+}
+
+#[derive(Clone, Debug)]
+struct SourceLine {
+    addr: u64,
+    end: u64,
+    loc: String,
+    path: String,
+    line: u32,
 }
 
 impl Module {
@@ -59,8 +71,8 @@ pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
         }
         let base = group.iter().map(|r| r.start).min().unwrap();
         let end = group.iter().map(|r| r.end).max().unwrap();
-        let (symbols, imports) = if path.starts_with('[') {
-            (Vec::new(), HashMap::new())
+        let (symbols, imports, lines, bias) = if path.starts_with('[') {
+            (Vec::new(), HashMap::new(), Vec::new(), 0)
         } else {
             load_syms(&path, &group)
         };
@@ -70,22 +82,24 @@ pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
             end,
             symbols,
             imports,
+            lines,
+            bias,
         });
     }
     modules
 }
 
-fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>) {
+fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, Vec<SourceLine>, u64) {
     let data = match std::fs::read(path) {
         Ok(d) if d.len() <= 64 * 1024 * 1024 => d,
-        _ => return (Vec::new(), HashMap::new()),
+        _ => return (Vec::new(), HashMap::new(), Vec::new(), 0),
     };
     let obj = match object::File::parse(&*data) {
         Ok(o) => o,
-        Err(_) => return (Vec::new(), HashMap::new()),
+        Err(_) => return (Vec::new(), HashMap::new(), Vec::new(), 0),
     };
     if obj.architecture() != object::Architecture::X86_64 {
-        return (Vec::new(), HashMap::new());
+        return (Vec::new(), HashMap::new(), Vec::new(), 0);
     }
     let bias = bias(&obj, group);
     let mut syms = Vec::new();
@@ -112,8 +126,228 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>) 
     }
     syms.sort_by_key(|s| s.addr);
     syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-    (syms, jump_slots(&obj, bias))
+    (syms, jump_slots(&obj, bias), load_lines(path, bias), bias)
 }
+
+fn load_lines(path: &str, bias: u64) -> Vec<SourceLine> {
+    let Ok(loader) = addr2line::Loader::new(path) else {
+        return Vec::new();
+    };
+    let Ok(rows) = loader.find_location_range(0, u64::MAX) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for (addr, size, loc) in rows {
+        if lines.len() >= 250_000 {
+            break;
+        }
+        if size == 0 || size > 0x10000 {
+            continue;
+        }
+        let Some(file) = loc.file else { continue };
+        let Some(line) = loc.line else { continue };
+        if line == 0 || file.is_empty() {
+            continue;
+        }
+        let name = Path::new(file)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file);
+        lines.push(SourceLine {
+            addr: addr.wrapping_add(bias),
+            end: addr.wrapping_add(bias).wrapping_add(size),
+            loc: format!("{name}:{line}"),
+            path: file.to_string(),
+            line,
+        });
+    }
+    lines.sort_by_key(|row| row.addr);
+    let mut out: Vec<SourceLine> = Vec::with_capacity(lines.len());
+    for row in lines {
+        if let Some(prev) = out.last_mut() {
+            if prev.addr == row.addr {
+                *prev = row;
+                continue;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// First instruction of `file:line`. The line number is decimal. The file is the
+/// file name, so `loop.c:11` and `fixtures/loop.c:11` name the same line.
+pub fn source_addr(mods: &[Module], spec: &str) -> Option<u64> {
+    let (file, line_text) = spec.rsplit_once(':')?;
+    if file.is_empty() || line_text.is_empty() || line_text.len() > 8 || !line_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line: u32 = line_text.parse().ok()?;
+    if line == 0 {
+        return None;
+    }
+    let want = Path::new(file).file_name()?.to_str()?;
+    let mut best: Option<u64> = None;
+    for module in mods {
+        for row in &module.lines {
+            if row.line != line {
+                continue;
+            }
+            let loc_file = row.loc.split_once(':').map(|(name, _)| name).unwrap_or(row.loc.as_str());
+            let path_file = Path::new(&row.path).file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if loc_file != want && path_file != want && row.path != file {
+                continue;
+            }
+            best = Some(best.map_or(row.addr, |addr| addr.min(row.addr)));
+        }
+    }
+    best
+}
+
+#[derive(Clone, Debug)]
+pub struct SourcePaneLine {
+    pub line: u32,
+    pub text: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourcePane {
+    pub file: String,
+    pub rows: Vec<SourcePaneLine>,
+}
+
+/// Lines of the function that contains `addr`, from the source file.
+/// At most 120 lines, centered on the current one.
+pub fn source_pane(mods: &[Module], addr: u64) -> Option<SourcePane> {
+    let row = line_row(mods, addr)?;
+    let module = mods.iter().find(|m| m.contains(addr))?;
+    let (start, end) = function_span(module, addr);
+    let mut covered: Vec<&SourceLine> = module
+        .lines
+        .iter()
+        .filter(|line| line.path == row.path && line.addr >= start && line.addr < end)
+        .collect();
+    if covered.is_empty() {
+        covered = module
+            .lines
+            .iter()
+            .filter(|line| line.path == row.path && line.line.abs_diff(row.line) <= 40)
+            .collect();
+    }
+    if covered.is_empty() {
+        covered.push(row);
+    }
+    let mut min_line = covered.iter().map(|line| line.line).min().unwrap_or(row.line);
+    let mut max_line = covered.iter().map(|line| line.line).max().unwrap_or(row.line);
+    if max_line.saturating_sub(min_line) > 120 {
+        min_line = row.line.saturating_sub(40).max(min_line);
+        max_line = min_line.saturating_add(120).min(max_line);
+        if max_line.saturating_sub(min_line) < 120 {
+            min_line = max_line.saturating_sub(120).max(1);
+        }
+    }
+    let file = row.loc.split_once(':').map(|(name, _)| name).unwrap_or("source");
+    let mut rows = Vec::new();
+    for line in min_line..=max_line {
+        rows.push(SourcePaneLine {
+            line,
+            text: read_source_line(&row.path, line),
+            current: line == row.line,
+        });
+    }
+    Some(SourcePane {
+        file: file.to_string(),
+        rows,
+    })
+}
+
+fn function_span(module: &Module, addr: u64) -> (u64, u64) {
+    let mut best: Option<&Sym> = None;
+    for sym in &module.symbols {
+        if sym.addr <= addr && best.map(|prev| sym.addr >= prev.addr).unwrap_or(true) {
+            best = Some(sym);
+        }
+    }
+    let Some(sym) = best else {
+        return (module.base, module.end);
+    };
+    let end = if sym.size > 0 {
+        sym.addr.saturating_add(sym.size)
+    } else {
+        module
+            .symbols
+            .iter()
+            .filter(|other| other.addr > sym.addr)
+            .map(|other| other.addr)
+            .min()
+            .unwrap_or(module.end)
+    };
+    (sym.addr, end.max(sym.addr.saturating_add(1)))
+}
+
+pub fn module_has_lines(mods: &[Module], addr: u64) -> bool {
+    mods.iter().any(|module| module.contains(addr) && !module.lines.is_empty())
+}
+
+pub fn source_line(mods: &[Module], addr: u64) -> Option<String> {
+    let row = line_row(mods, addr)?;
+    let code = read_source_line(&row.path, row.line);
+    if code.is_empty() {
+        Some(row.loc.clone())
+    } else {
+        Some(format!("{}  {code}", row.loc))
+    }
+}
+
+fn line_row(mods: &[Module], addr: u64) -> Option<&SourceLine> {
+    let module = mods.iter().find(|m| m.contains(addr))?;
+    let i = module.lines.partition_point(|row| row.addr <= addr);
+    if i == 0 {
+        return None;
+    }
+    let row = &module.lines[i - 1];
+    if addr < row.end { Some(row) } else { None }
+}
+
+fn read_source_line(path: &str, line: u32) -> String {
+    if line == 0 || line > 100_000 || path.is_empty() {
+        return String::new();
+    }
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    if !cache.contains_key(path) {
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), read_source_file(path));
+    }
+    let Some(lines) = cache.get(path) else {
+        return String::new();
+    };
+    let Some(text) = lines.get(line as usize - 1) else {
+        return String::new();
+    };
+    let trimmed = text.trim();
+    trimmed.chars().take(160).collect()
+}
+
+fn read_source_file(path: &str) -> Vec<String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let reader = std::io::BufReader::new(file);
+    std::io::BufRead::lines(reader).take(100_000).map(|row| row.unwrap_or_default()).collect()
+}
+
+static SOURCE_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn jump_slots(obj: &object::File<'_>, bias: u64) -> HashMap<u64, String> {
     let mut out = HashMap::new();

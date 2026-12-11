@@ -36,7 +36,7 @@ pub fn ghidra_root() -> Option<PathBuf> {
     found
 }
 
-pub fn decompile_file(elf: &Path, query: &str) -> Result<Decompiled> {
+pub fn decompile_file(elf: &Path, query: &str, facts: Option<&Path>) -> Result<Decompiled> {
     let ghidra = ghidra_root().ok_or_else(|| err("Ghidra is not installed"))?;
     let launcher = prepare_launcher(&ghidra)?;
     let script = script_dir();
@@ -59,8 +59,11 @@ pub fn decompile_file(elf: &Path, query: &str) -> Result<Decompiled> {
         .arg(&script)
         .arg("-postScript")
         .arg("OliverDec.java")
-        .arg(query)
-        .arg("-deleteProject")
+        .arg(query);
+    if let Some(facts) = facts {
+        cmd.arg(facts);
+    }
+    cmd.arg("-deleteProject")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

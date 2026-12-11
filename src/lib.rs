@@ -6,6 +6,7 @@ pub mod debugger;
 pub mod decomp;
 pub mod disasm;
 pub mod error;
+pub mod history;
 pub mod expr;
 pub mod model;
 pub mod pattern;

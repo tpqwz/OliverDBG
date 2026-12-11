@@ -305,6 +305,16 @@ impl<'a> Parser<'a> {
             {
                 self.i += 1;
             }
+            // `file:line` is a source location. The line number is decimal.
+            if self.src.get(self.i) == Some(&b':') {
+                let mut j = self.i + 1;
+                while matches!(self.src.get(j), Some(b) if b.is_ascii_digit()) {
+                    j += 1;
+                }
+                if j > self.i + 1 {
+                    self.i = j;
+                }
+            }
             let name = std::str::from_utf8(&self.src[start..self.i]).unwrap_or("");
             return (self.env.lookup)(name).ok_or_else(|| err(format!("unknown name {name}")));
         }
