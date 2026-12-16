@@ -7,6 +7,7 @@ pub mod decomp;
 pub mod disasm;
 pub mod error;
 pub mod history;
+pub mod lua;
 pub mod expr;
 pub mod model;
 pub mod pattern;
@@ -14,6 +15,7 @@ pub mod plugin;
 pub mod scan;
 pub mod session;
 pub mod symbols;
+pub mod windowset;
 
 pub use debugger::{Debugger, Resume, StopInfo, StopReason};
 pub use error::{Error, Result};

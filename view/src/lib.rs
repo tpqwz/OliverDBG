@@ -47,6 +47,8 @@ enum Line {
         tid: i32,
         running: bool,
         current: bool,
+        priority: i64,
+        fs_base: u64,
     },
     Watch {
         expr: String,
@@ -83,6 +85,7 @@ struct ViewApi {
     button: extern "C" fn(*mut std::ffi::c_void, *const c_char) -> i32,
     selectable: extern "C" fn(*mut std::ffi::c_void, *const c_char, i32, u32) -> i32,
     text_edit: extern "C" fn(*mut std::ffi::c_void, *const c_char, *const c_char, f32) -> i32,
+    #[allow(dead_code)]
     separator: extern "C" fn(*mut std::ffi::c_void),
     horizontal: extern "C" fn(*mut std::ffi::c_void, Option<extern "C" fn(*const ViewApi)>),
     scroll: extern "C" fn(
@@ -174,12 +177,6 @@ fn text_edit(api: *const ViewApi, id: &str, hint: &str, width: f32) -> i32 {
     let i = cstring(id);
     let h = cstring(hint);
     unsafe { ((*api).text_edit)((*api).user, i.as_ptr(), h.as_ptr(), width) }
-}
-
-fn separator(api: *const ViewApi) {
-    if !api.is_null() {
-        unsafe { ((*api).separator)((*api).user) }
-    }
 }
 
 fn horizontal(api: *const ViewApi, body: extern "C" fn(*const ViewApi)) {
@@ -384,6 +381,10 @@ struct Insn {
     proven: bool,
     #[serde(default)]
     bookmark: bool,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    gutter: String,
 }
 
 #[derive(Deserialize)]
@@ -420,6 +421,13 @@ struct Mod {
 }
 
 #[derive(Deserialize)]
+struct Name {
+    addr: u64,
+    module: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct Map {
     start: u64,
     end: u64,
@@ -432,6 +440,10 @@ struct Thr {
     tid: i32,
     running: bool,
     current: bool,
+    #[serde(default)]
+    priority: i64,
+    #[serde(default)]
+    fs_base: u64,
 }
 
 #[derive(Deserialize)]
@@ -472,10 +484,60 @@ struct Mem {
 }
 
 extern "C" fn toolbar(api: *const ViewApi) {
-    horizontal(api, toolbar_row);
+    horizontal(api, run_row);
+    status_line(api);
+    horizontal(api, launch_row);
 }
 
-extern "C" fn toolbar_row(api: *const ViewApi) {
+extern "C" fn run_row(api: *const ViewApi) {
+    if button(api, "F7 in") {
+        command(api, "step");
+    }
+    if button(api, "F8 over") {
+        command(api, "stepover");
+    }
+    if button(api, "ss line") {
+        command(api, "srcstep");
+    }
+    if button(api, "sn over") {
+        command(api, "srcnext");
+    }
+    if button(api, "ai") {
+        command(api, "ai 40");
+    }
+    if button(api, "ao") {
+        command(api, "ao 40");
+    }
+    if button(api, "F9 run") {
+        command(api, "g");
+    }
+    if button(api, "F12 pause") {
+        command(api, "pause");
+    }
+    if button(api, "Restart") {
+        command(api, "restart");
+    }
+    let status = query_value(api, "status");
+    if let Some(view) = status.get("view").and_then(|v| v.as_str()) {
+        if !view.is_empty() {
+            label(api, view, DIM);
+        }
+    }
+}
+
+extern "C" fn status_line(api: *const ViewApi) {
+    let status = query_value(api, "status");
+    if let Some(text) = status.get("text").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            label(api, text, 0);
+        }
+    }
+    if get_num(api, "cmd_focus") != 0 {
+        label(api, "F7, F8, F9, and F12 wait while the command line is focused", DIM);
+    }
+}
+
+extern "C" fn launch_row(api: *const ViewApi) {
     if button(api, "Open") {
         command(api, "dialog open");
     }
@@ -497,36 +559,6 @@ extern "C" fn toolbar_row(api: *const ViewApi) {
     if button(api, "Kill") {
         command(api, "kill");
     }
-    if button(api, "Restart") {
-        command(api, "restart");
-    }
-    separator(api);
-    if button(api, "F7 in") {
-        command(api, "step");
-    }
-    if button(api, "F8 over") {
-        command(api, "stepover");
-    }
-    if button(api, "ss line") {
-        command(api, "srcstep");
-    }
-    if button(api, "sn over") {
-        command(api, "srcnext");
-    }
-    if button(api, "F9 run") {
-        command(api, "g");
-    }
-    if button(api, "F12 pause") {
-        command(api, "pause");
-    }
-    separator(api);
-    let status = query_value(api, "status");
-    if let Some(text) = status.get("text").and_then(|v| v.as_str()) {
-        label(api, text, 0);
-    }
-    if let Some(view) = status.get("view").and_then(|v| v.as_str()) {
-        label(api, view, DIM);
-    }
 }
 
 extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
@@ -541,6 +573,11 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "registers" => {
             horizontal(api, regs_bar);
+            let flags = eflags_text(api);
+            if !flags.is_empty() {
+                FLAGS.with(|c| *c.borrow_mut() = flags);
+                horizontal(api, flag_bits);
+            }
             scroll(api, "regs", false, 0.0, regs_lines);
         }
         "hex" => {
@@ -549,8 +586,15 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "stack" => scroll(api, "stack", false, 0.0, stack_body),
         "log" => scroll(api, "log", true, 0.0, log_body),
-        "breakpoints" => scroll(api, "bps", false, 0.0, bp_body),
+        "breakpoints" => {
+            horizontal(api, bp_bar);
+            scroll(api, "bps", false, 0.0, bp_body);
+        }
         "modules" => scroll(api, "mods", false, 0.0, mods_body),
+        "names" => {
+            horizontal(api, names_bar);
+            scroll(api, "names", false, 0.0, names_body);
+        }
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
         "scanner" => {
@@ -563,6 +607,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "patches" => scroll(api, "patches", false, 0.0, patch_body),
         "trace" => scroll(api, "trace", true, 0.0, trace_body),
+        "profile" => scroll(api, "profile", false, 0.0, profile_body),
         "graph" => scroll(api, "graph", false, 0.0, graph_body),
         "source" => scroll(api, "source", false, 0.0, source_body),
         "decompile" => scroll(api, "dec", false, 0.0, dec_body),
@@ -613,17 +658,33 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         let star = if row.bookmark { "*" } else { " " };
         let rgb = if row.is_ip {
             GREEN
-        } else if row.is_bp {
+        } else if row.class == "breakpoint" || row.is_bp {
             RED
+        } else if row.class == "patched" {
+            0x00C0_60C0
+        } else if row.class == "call" {
+            0x0060_C0FF
+        } else if row.class == "jump" {
+            0x00FF_C040
+        } else if row.class == "const" {
+            0x00E0_E080
+        } else if mentions_reg(&row.text, &text_of(api, "reg_name")) {
+            BLUE
         } else if row.proven {
             HIT
         } else {
             AMBER
         };
+        let gutter = match row.gutter.as_str() {
+            "back" => "<",
+            "forward" => ">",
+            "loop" => "L",
+            _ => " ",
+        };
         let selected = sel == Some(row.addr);
         DISASM.with(|c| {
             *c.borrow_mut() = Some(DisasmPaint {
-                addr_text: format!("{mark}{star}{:016x}  ##dmenu-{:x}-a", row.addr, row.addr),
+                addr_text: format!("{gutter}{mark}{star}{:016x}  ##dmenu-{:x}-a", row.addr, row.addr),
                 body_text: format!("{:<22} {}##dmenu-{:x}-b", row.bytes, row.text, row.addr),
                 addr_rgb: dimmer(rgb),
                 body_rgb: rgb,
@@ -636,6 +697,15 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
             label(api, &row.comment, DIM);
         }
     }
+}
+
+fn mentions_reg(text: &str, reg: &str) -> bool {
+    let reg = reg.trim();
+    if reg.len() < 2 {
+        return false;
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(reg))
 }
 
 extern "C" fn disasm_row(api: *const ViewApi) {
@@ -698,11 +768,29 @@ extern "C" fn disasm_bar(api: *const ViewApi) {
     label(api, "F2 or double-click toggles a breakpoint", DIM);
 }
 
+fn eflags_text(api: *const ViewApi) -> String {
+    let value = query_value(api, "regs");
+    if value.is_null() || value.get("error").is_some() {
+        return String::new();
+    }
+    let Ok(rows) = serde_json::from_value::<Vec<Reg>>(value) else {
+        return String::new();
+    };
+    rows.into_iter()
+        .find(|row| row.name == "eflags")
+        .map(|row| row.text)
+        .unwrap_or_default()
+}
+
 extern "C" fn regs_lines(api: *const ViewApi) {
     let Ok(rows) = list::<Reg>(api, "regs") else {
         return;
     };
+    let show_xmm = get_num(api, "show_xmm") != 0;
     for row in rows {
+        if row.name.starts_with("xmm") && !show_xmm {
+            continue;
+        }
         let body = if row.name == "eflags" || row.text.is_empty() {
             format!("{:x}", row.value)
         } else if row.name.starts_with("xmm") {
@@ -717,14 +805,14 @@ extern "C" fn regs_lines(api: *const ViewApi) {
             text_set(api, "reg_name", &row.name);
             text_set(api, "reg_value", &format!("{:x}", row.value));
         }
-        if row.name == "eflags" && !row.text.is_empty() {
-            FLAGS.with(|c| *c.borrow_mut() = row.text.clone());
-            horizontal(api, flag_bits);
-        }
     }
 }
 
 extern "C" fn flag_bits(api: *const ViewApi) {
+    let open = get_num(api, "show_xmm") != 0;
+    if button(api, if open { "xmm on" } else { "xmm" }) {
+        set_num(api, "show_xmm", u64::from(!open));
+    }
     let text = FLAGS.with(|c| c.borrow().clone());
     for bit in text.split_whitespace() {
         let key = bit.to_ascii_lowercase();
@@ -752,6 +840,19 @@ extern "C" fn hex_lines(api: *const ViewApi) {
         label(api, "address is hex", DIM);
         return;
     };
+    let mode = text_of(api, "hex_mode");
+    if mode == "dis" {
+        let text = command(api, &format!("dump dis {addr:x}"));
+        let text = text.trim();
+        if text.is_empty() {
+            label(api, "no instructions", DIM);
+            return;
+        }
+        for line in text.lines().take(32) {
+            label(api, line, AMBER);
+        }
+        return;
+    }
     let value = query_value(api, &format!("mem {addr:x} 256"));
     if show_err(api, &value) {
         return;
@@ -768,17 +869,28 @@ extern "C" fn hex_lines(api: *const ViewApi) {
         return;
     }
     for (i, chunk) in mem.bytes.chunks(16).enumerate() {
-        let hex: String = chunk.iter().map(|b| format!("{b:02x} ")).collect();
-        let ascii: String = chunk
-            .iter()
-            .map(|b| {
-                if b.is_ascii_graphic() || *b == b' ' {
-                    *b as char
-                } else {
-                    '.'
-                }
-            })
-            .collect();
+        let hex: String = match mode.as_str() {
+            "addr" => chunk.chunks(8).map(|word| {
+                let mut buf = [0u8; 8];
+                buf[..word.len()].copy_from_slice(word);
+                format!("{:016x} ", u64::from_le_bytes(buf))
+            }).collect(),
+            "f32" => chunk.chunks(4).map(|word| {
+                let mut buf = [0u8; 4];
+                buf[..word.len()].copy_from_slice(word);
+                format!("{} ", f32::from_bits(u32::from_le_bytes(buf)))
+            }).collect(),
+            "utf16" => {
+                let units: Vec<u16> = chunk.chunks(2).map(|c| if c.len() == 2 { u16::from_le_bytes([c[0], c[1]]) } else { 0 }).collect();
+                String::from_utf16_lossy(&units)
+            }
+            _ => chunk.iter().map(|b| format!("{b:02x} ")).collect(),
+        };
+        let ascii: String = if mode == "ascii" {
+            chunk.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect()
+        } else {
+            chunk.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect()
+        };
         let addr = mem.base + i as u64 * 16;
         HEX.with(|c| {
             *c.borrow_mut() = Some(HexPaint {
@@ -795,6 +907,11 @@ extern "C" fn hex_lines(api: *const ViewApi) {
 extern "C" fn hex_bar(api: *const ViewApi) {
     label(api, "at", 0);
     text_edit(api, "hex_at", "hex", 150.0);
+    for mode in ["hex", "addr", "ascii", "utf16", "f32", "dis"] {
+        if button(api, mode) {
+            text_set(api, "hex_mode", mode);
+        }
+    }
     label(api, "write", 0);
     text_edit(api, "hex_write", "90 90", 180.0);
     if button(api, "patch") {
@@ -815,7 +932,8 @@ extern "C" fn stack_body(api: *const ViewApi) {
     for row in rows {
         let line = format!("{:016x}  {:016x}  {}", row.addr, row.value, row.symbol);
         if selectable(api, &line, false, 0) & 1 != 0 {
-            text_set(api, "hex_at", &format!("{:x}", row.value));
+            let dest = if row.value != 0 { row.value } else { row.addr };
+            follow_addr(api, dest);
         }
     }
 }
@@ -826,6 +944,18 @@ extern "C" fn log_body(api: *const ViewApi) {
     };
     for line in lines {
         label(api, &line, 0);
+    }
+}
+
+extern "C" fn bp_bar(api: *const ViewApi) {
+    if button(api, "enable all") {
+        command(api, "be *");
+    }
+    if button(api, "disable all") {
+        command(api, "bd *");
+    }
+    if button(api, "remove all") {
+        command(api, "bc *");
     }
 }
 
@@ -895,6 +1025,26 @@ fn take_line(cell: &RefCell<Line>) -> Line {
     std::mem::replace(&mut *cell.borrow_mut(), Line::Empty)
 }
 
+extern "C" fn names_bar(api: *const ViewApi) {
+    text_edit(api, "names_filter", "name", 180.0);
+}
+
+extern "C" fn names_body(api: *const ViewApi) {
+    let Ok(rows) = list::<Name>(api, "names") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no names", DIM);
+        return;
+    }
+    for row in rows {
+        let line = format!("{:016x}  {}  {}", row.addr, row.module, row.name);
+        if selectable(api, &line, false, 0) & 1 != 0 {
+            follow_addr(api, row.addr);
+        }
+    }
+}
+
 extern "C" fn mods_body(api: *const ViewApi) {
     let Ok(rows) = list::<Mod>(api, "modules") else {
         return;
@@ -912,7 +1062,7 @@ extern "C" fn maps_body(api: *const ViewApi) {
         return;
     };
     for r in rows {
-        let line = format!("{:016x}-{:016x} {} {}", r.start, r.end, r.perms, r.path);
+        let line = format!("{} {:016x}-{:016x} {} {}", map_kind(&r.path), r.start, r.end, r.perms, r.path);
         if selectable(api, &line, false, 0) & 1 != 0 {
             text_set(api, "hex_at", &format!("{:x}", r.start));
         }
@@ -929,6 +1079,8 @@ extern "C" fn threads_body(api: *const ViewApi) {
                 tid: t.tid,
                 running: t.running,
                 current: t.current,
+                priority: t.priority,
+                fs_base: t.fs_base,
             }
         });
         horizontal(api, thread_line);
@@ -940,13 +1092,15 @@ extern "C" fn thread_line(api: *const ViewApi) {
         tid,
         running,
         current,
+        priority,
+        fs_base,
     } = LINE.with(|c| take_line(&c))
     else {
         return;
     };
     let mark = if current { "*" } else { " " };
-    let state = if running { "running" } else { "stopped" };
-    label(api, &format!("{mark}{tid} {state}"), 0);
+    let state = if running { "running" } else { "suspended" };
+    label(api, &format!("{mark}{tid} {state} priority {priority} fs {fs_base:#x}"), 0);
     if btn(api, "select", &format!("tid-{tid}")) {
         command(api, &format!("thread {tid}"));
     }
@@ -1076,6 +1230,22 @@ extern "C" fn patch_body(api: *const ViewApi) {
     }
 }
 
+extern "C" fn profile_body(api: *const ViewApi) {
+    let value = query_value(api, "profile");
+    let text = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.is_empty() {
+        label(api, "no profile yet", DIM);
+        return;
+    }
+    for line in text.lines() {
+        if selectable(api, line, false, 0) & 1 != 0 {
+            if let Some(addr) = line.split_whitespace().find_map(parse_hex) {
+                follow_addr(api, addr);
+            }
+        }
+    }
+}
+
 extern "C" fn trace_body(api: *const ViewApi) {
     let Ok(lines) = list::<String>(api, "trace") else {
         return;
@@ -1085,15 +1255,23 @@ extern "C" fn trace_body(api: *const ViewApi) {
     }
 }
 
+fn pane_note(value: &serde_json::Value) -> &str {
+    value
+        .get("note")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("no source for this address")
+}
+
 extern "C" fn source_body(api: *const ViewApi) {
     let value = query_value(api, "source");
     let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
     let Some(rows) = value.get("rows").and_then(|v| v.as_array()) else {
-        label(api, "no source for this address", DIM);
+        label(api, pane_note(&value), DIM);
         return;
     };
     if file.is_empty() || rows.is_empty() {
-        label(api, "no source for this address", DIM);
+        label(api, pane_note(&value), DIM);
         return;
     }
     label(api, file, BLUE);
@@ -1121,14 +1299,18 @@ extern "C" fn graph_body(api: *const ViewApi) {
         if shown.is_empty() {
             continue;
         }
-        let rgb = if shown.starts_with("block ") || shown.starts_with("procedure ") {
-            BLUE
-        } else if shown.trim_start().starts_with("->") || shown.trim_start().starts_with("call ") {
-            GREEN
+        let (indent, rgb) = if let Some(rest) = shown.strip_prefix("block ") {
+            let x = rest.split("pos ").nth(1).and_then(|p| p.split(',').next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            (x / 8, BLUE)
+        } else if shown.trim_start().starts_with("edge ") || shown.trim_start().starts_with("call ") {
+            (2, GREEN)
+        } else if shown.starts_with("procedure ") {
+            (0, BLUE)
         } else {
-            0
+            (1, 0)
         };
-        if selectable(api, shown, false, rgb) & 1 != 0 {
+        let shown = format!("{}{shown}", " ".repeat(indent));
+        if selectable(api, &shown, false, rgb) & 1 != 0 {
             if let Some(addr) = shown.split_whitespace().find_map(parse_hex) {
                 follow_addr(api, addr);
             }
@@ -1208,10 +1390,41 @@ extern "C" fn bottom(api: *const ViewApi) {
     if !output.is_empty() {
         scroll(api, "output", true, 120.0, output_body);
     }
-    if text_edit(api, "cmd", "command. expressions are hex. try help", -1.0) == 1 {
-        let line = text_of(api, "cmd");
-        text_set(api, "cmd", "");
-        command(api, line.trim());
+    match text_edit(api, "cmd", "command. expressions are hex. try help", -1.0) {
+        1 => {
+            let line = text_of(api, "cmd");
+            text_set(api, "cmd", "");
+            command(api, line.trim());
+        }
+        3 => complete_cmd(api),
+        _ => {}
+    }
+}
+
+fn complete_cmd(api: *const ViewApi) {
+    let line = text_of(api, "cmd");
+    let prefix = line.trim();
+    if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+        return;
+    }
+    let reply = command(api, &format!("complete {prefix}"));
+    let reply = reply.trim();
+    if !reply.is_empty() && !reply.contains(' ') && !reply.starts_with("no command") {
+        text_set(api, "cmd", reply);
+    }
+}
+
+fn map_kind(path: &str) -> &'static str {
+    if path == "[stack]" || path.starts_with("[stack:") {
+        "stack"
+    } else if path == "[heap]" {
+        "heap"
+    } else if path.is_empty() {
+        "anonymous"
+    } else if path.starts_with('[') {
+        "other"
+    } else {
+        "image"
     }
 }
 
@@ -1226,7 +1439,30 @@ extern "C" fn output_body(api: *const ViewApi) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::c_void;
+
+    struct FieldSim {
+        tab: i32,
+        cmd: String,
+        ran: Vec<String>,
+        set: String,
+        labels: Vec<String>,
+        hex_mode: String,
+        dump_dis: String,
+    }
+
+    thread_local! {
+        static FIELD: RefCell<FieldSim> = RefCell::new(FieldSim {
+            tab: 0,
+            cmd: String::new(),
+            ran: Vec::new(),
+            set: String::new(),
+            labels: Vec::new(),
+            hex_mode: String::new(),
+            dump_dis: String::new(),
+        });
+    }
 
     static API: ViewApi = ViewApi {
         abi: ABI,
@@ -1248,15 +1484,23 @@ mod tests {
         key_pressed: stub_key,
     };
 
-    extern "C" fn stub_label(_: *mut c_void, _: *const c_char, _: u32) {}
+    extern "C" fn stub_label(_: *mut c_void, text: *const c_char, _: u32) {
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        FIELD.with(|field| field.borrow_mut().labels.push(text));
+    }
     extern "C" fn stub_button(_: *mut c_void, _: *const c_char) -> i32 {
         0
     }
     extern "C" fn stub_selectable(_: *mut c_void, _: *const c_char, _: i32, _: u32) -> i32 {
         0
     }
-    extern "C" fn stub_text(_: *mut c_void, _: *const c_char, _: *const c_char, _: f32) -> i32 {
-        0
+    extern "C" fn stub_text(_: *mut c_void, id: *const c_char, _: *const c_char, _: f32) -> i32 {
+        let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
+        if id == "cmd" {
+            FIELD.with(|field| field.borrow().tab)
+        } else {
+            0
+        }
     }
     extern "C" fn stub_sep(_: *mut c_void) {}
     extern "C" fn stub_horizontal(_: *mut c_void, body: Option<extern "C" fn(*const ViewApi)>) {
@@ -1290,8 +1534,17 @@ mod tests {
         };
         CString::new(json).unwrap().into_raw()
     }
-    extern "C" fn stub_command(_: *mut c_void, _: *const c_char) -> *mut c_char {
-        CString::new("").unwrap().into_raw()
+    extern "C" fn stub_command(_: *mut c_void, line: *const c_char) -> *mut c_char {
+        let line = unsafe { CStr::from_ptr(line) }.to_string_lossy().into_owned();
+        let reply = if line == "complete profi" {
+            "profile".to_string()
+        } else if line.starts_with("dump dis") {
+            FIELD.with(|field| field.borrow().dump_dis.clone())
+        } else {
+            String::new()
+        };
+        FIELD.with(|field| field.borrow_mut().ran.push(line));
+        CString::new(reply).unwrap().into_raw()
     }
     extern "C" fn stub_free(ptr: *mut c_char) {
         if !ptr.is_null() {
@@ -1305,13 +1558,21 @@ mod tests {
         cap: usize,
     ) -> i32 {
         let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
+        let owned = if id == "cmd" {
+            Some(FIELD.with(|field| field.borrow().cmd.clone()))
+        } else if id == "hex_mode" {
+            Some(FIELD.with(|field| field.borrow().hex_mode.clone()))
+        } else {
+            None
+        };
         let value = match id.as_ref() {
             "disasm" | "hex_at" => "401000",
             "scan_type" => "u32",
             "scan_mode" => "eq",
+            "cmd" => "",
             _ => "",
         };
-        let bytes = value.as_bytes();
+        let bytes = owned.as_deref().unwrap_or(value).as_bytes();
         let n = bytes.len().min(cap.saturating_sub(1));
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
@@ -1319,7 +1580,13 @@ mod tests {
         }
         n as i32
     }
-    extern "C" fn stub_text_set(_: *mut c_void, _: *const c_char, _: *const c_char) {}
+    extern "C" fn stub_text_set(_: *mut c_void, id: *const c_char, value: *const c_char) {
+        let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
+        if id == "cmd" {
+            let value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+            FIELD.with(|field| field.borrow_mut().set = value);
+        }
+    }
     extern "C" fn stub_get_num(_: *mut c_void, key: *const c_char) -> u64 {
         let key = unsafe { CStr::from_ptr(key) }.to_string_lossy();
         if key == "follow" { 1 } else { 0 }
@@ -1344,12 +1611,14 @@ mod tests {
             "log",
             "breakpoints",
             "modules",
+            "names",
             "maps",
             "threads",
             "scanner",
             "watches",
             "patches",
             "trace",
+            "profile",
             "graph",
             "source",
             "call stack",
@@ -1359,5 +1628,45 @@ mod tests {
             let c = CString::new(name).unwrap();
             (view.tab)(&API, c.as_ptr());
         }
+    }
+
+    #[test]
+    fn command_field_tab_inserts_profile_and_does_not_run_it() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.tab = 3;
+            sim.cmd = "profi".into();
+            sim.ran.clear();
+            sim.set.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.bottom)(&API);
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert_eq!(sim.set, "profile");
+            assert_eq!(sim.ran, vec!["complete profi".to_string()]);
+        });
+    }
+
+    #[test]
+    fn hex_dis_mode_shows_dump_dis_instructions() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode = "dis".into();
+            sim.dump_dis = "401000  endbr64\n401004  push rbp".into();
+            sim.labels.clear();
+            sim.ran.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("hex").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(sim.ran.iter().any(|line| line.starts_with("dump dis 401000")), "{:?}", sim.ran);
+            assert!(sim.labels.iter().any(|line| line.contains("endbr64")), "{:?}", sim.labels);
+            assert!(sim.labels.iter().any(|line| line.contains("push rbp")), "{:?}", sim.labels);
+            assert!(sim.labels.iter().all(|line| !line.contains("90 90")), "{:?}", sim.labels);
+        });
+        FIELD.with(|field| field.borrow_mut().hex_mode.clear());
     }
 }

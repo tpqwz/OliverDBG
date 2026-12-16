@@ -10,7 +10,7 @@ use crate::scan::{self, Hit, ScanMode, ValueType};
 use crate::session::{SavedBp, Session};
 use crate::symbols::{self, Module};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::raw::{c_char, c_void};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,12 @@ pub enum StopReason {
     Exit { code: i32 },
     Exec,
     NewThread { tid: i32 },
+    NewModule { name: String },
+    Unload { name: String },
+    /// A module constructor from `.init_array`. `addr` is that function.
+    Init { addr: u64 },
+    /// Stopped in the child after `fork`. Later register and memory commands use the child.
+    Fork,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +71,12 @@ pub enum Resume {
     StepOut,
     RunTo(u64),
     Trace(u32),
+    /// Trace, stepping over a call that leaves the current module.
+    TraceOver(u32),
+    /// Step into, one instruction at a time, until the count is done or pause.
+    AnimateIn(u32),
+    /// Step over calls, one instruction at a time, until the count is done or pause.
+    AnimateOver(u32),
     /// Single-step until the source line changes.
     Source,
     /// Step over calls until the source line changes.
@@ -85,6 +97,10 @@ pub struct InsnView {
     pub hits: u32,
     pub proven: bool,
     pub bookmark: bool,
+    /// call, jump, const, breakpoint, patched, or plain.
+    pub class: String,
+    /// back, forward, loop, or empty. The gutter draws this.
+    pub gutter: String,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +126,13 @@ pub struct Frame {
 }
 
 #[derive(Clone, Debug)]
+pub struct NameInfo {
+    pub addr: u64,
+    pub module: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct BpInfo {
     pub addr: u64,
     pub kind: String,
@@ -125,6 +148,9 @@ pub struct ThreadInfo {
     pub tid: i32,
     pub running: bool,
     pub current: bool,
+    pub priority: i64,
+    pub suspended: bool,
+    pub fs_base: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +187,8 @@ struct Bp {
     temporary: bool,
     once: bool,
     hits: u32,
+    /// Log this many hits and keep running. 0 means stop on the hit.
+    cap: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +232,16 @@ struct Patch {
     current: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+struct SField {
+    name: String,
+    offset: u64,
+    /// 1, 2, 4, or 8. Zero when `nested` is set.
+    size: usize,
+    count: usize,
+    nested: Vec<SField>,
+}
+
 struct Inner {
     target: Option<Target>,
     blocking: bool,
@@ -228,7 +266,14 @@ struct Inner {
     freezes: Vec<(u64, Vec<u8>)>,
     patches: Vec<Patch>,
     trace: VecDeque<String>,
+    trace_saved: VecDeque<RegSet>,
     trace_left: u32,
+    trace_over: bool,
+    animate_left: u32,
+    animate_over: bool,
+    trace_cond: Option<String>,
+    trace_text: Option<String>,
+    trace_range: Option<(u64, u64)>,
     trace_regs: Option<RegSet>,
     source_left: u32,
     source_from: String,
@@ -244,12 +289,54 @@ struct Inner {
     funcs: HashSet<u64>,
     proven: HashMap<u64, u8>,
     exec_hits: HashMap<u64, u32>,
+    exec_time: HashMap<u64, u128>,
+    exec_tick: Option<std::time::Instant>,
+    /// Instruction that the current single-step is executing.
+    timing_from: Option<u64>,
     prev_exec: Option<u64>,
     guards: Vec<Guard>,
     pending_bps: Vec<SavedBp>,
     dead: bool,
     launched: Option<(PathBuf, Vec<String>)>,
     bookmarks: HashSet<u64>,
+    sig_act: HashMap<i32, SigAct>,
+    mod_break: bool,
+    known_mods: HashSet<String>,
+    pending_module: Option<String>,
+    pending_unload: Option<String>,
+    /// Software breakpoint on the loader's `_dl_debug_state`. It is not a user breakpoint.
+    loader_brk: Option<u64>,
+    /// Internal breakpoints on `.init_array` functions. Not user breakpoints.
+    init_brks: HashSet<u64>,
+    /// New ELF paths whose constructors are not armed yet.
+    init_wait: Vec<String>,
+    structs: HashMap<String, Vec<SField>>,
+    clip: Vec<u8>,
+    show_bytes: bool,
+    recursive: HashSet<u64>,
+    kept_refs: Vec<u64>,
+    entry_pause: bool,
+    note: String,
+    speed_factor: f64,
+    speed_site: Option<u64>,
+    speed_wait: Option<(u64, u64)>,
+    speed_real: Option<i128>,
+    speed_shown: Option<i128>,
+    table: Vec<CheatEntry>,
+}
+
+struct CheatEntry {
+    name: String,
+    loc: String,
+    ty: String,
+    value: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigAct {
+    Stop,
+    Pass,
+    Ignore,
 }
 
 impl Debugger {
@@ -330,6 +417,9 @@ impl Debugger {
     pub fn is_running(&self) -> bool {
         self.inner.borrow().running
     }
+    pub fn animating(&self) -> bool {
+        self.inner.borrow().animate_left > 0
+    }
     pub fn stop(&self) -> Option<StopInfo> {
         self.inner.borrow().last.clone()
     }
@@ -347,6 +437,9 @@ impl Debugger {
     }
     pub fn maps(&self) -> Vec<Region> {
         self.inner.borrow().maps.clone()
+    }
+    pub fn refresh_maps(&self) -> Result<()> {
+        self.inner.borrow_mut().refresh()
     }
     pub fn threads(&self) -> Vec<ThreadInfo> {
         self.inner.borrow().thread_info()
@@ -388,14 +481,236 @@ impl Debugger {
     pub fn trace_lines(&self) -> Vec<String> {
         self.inner.borrow().trace.iter().cloned().collect()
     }
+    pub fn trace_find(&self, text: &str) -> String {
+        let g = self.inner.borrow();
+        let needle = text.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return "tracefind <text>".into();
+        }
+        let rows: Vec<String> = g
+            .trace
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.to_ascii_lowercase().contains(&needle))
+            .map(|(i, row)| format!("{i}  {row}"))
+            .collect();
+        if rows.is_empty() {
+            "no trace rows".into()
+        } else {
+            rows.join("\n")
+        }
+    }
+    pub fn trace_load(&self, index: usize) -> Result<()> {
+        self.inner.borrow_mut().trace_load(index)
+    }
     pub fn hittrace(&self) -> String {
         self.inner.borrow().hittrace_text()
+    }
+    pub fn profile(&self) -> String {
+        self.inner.borrow().profile_text()
+    }
+    pub fn profile_time(&self) -> String {
+        self.inner.borrow().profile_time_text()
+    }
+    pub fn set_trace_limits(&self, cond: Option<String>, text: Option<String>, range: Option<(u64, u64)>) {
+        let mut g = self.inner.borrow_mut();
+        g.trace_cond = cond;
+        g.trace_text = text;
+        g.trace_range = range;
+    }
+    pub fn trace_save(&self, path: &Path) -> Result<String> {
+        let lines = self.trace_lines();
+        let n = lines.len();
+        std::fs::write(path, lines.join("\n")).map_err(|e| err(format!("trace save: {e}")))?;
+        Ok(format!("wrote {n} lines to {}", path.display()))
+    }
+    /// Step while the instruction pointer is already in the hit trace.
+    /// The stop is an instruction that was not recorded when this call started.
+    pub fn run_until_unhit(&self) -> Result<StopInfo> {
+        let known: HashSet<u64> = self.inner.borrow().exec_hits.keys().copied().collect();
+        for _ in 0..128 {
+            let rip = self.inner.borrow().rip()?;
+            if !known.contains(&rip) {
+                return self.stop().ok_or_else(|| err("no stop"));
+            }
+            self.begin(Resume::StepIn)?;
+            let stop = self.wait()?;
+            if !known.contains(&stop.rip) {
+                return Ok(stop);
+            }
+        }
+        Err(err("no unhit instruction"))
+    }
+    /// Software breakpoint on every instruction that starts in `[addr, addr+len)`.
+    pub fn break_range(&self, addr: u64, len: u64) -> Result<usize> {
+        if len == 0 || len > 256 {
+            return Err(err("range length is 1..=256"));
+        }
+        let end = addr.saturating_add(len);
+        let starts: Vec<u64> = self
+            .disasm(addr, len as usize)?
+            .into_iter()
+            .filter(|row| row.addr >= addr && row.addr < end)
+            .map(|row| row.addr)
+            .collect();
+        if starts.is_empty() {
+            return Err(err("no instruction in range"));
+        }
+        for start in &starts {
+            self.set_soft_bp(*start)?;
+        }
+        Ok(starts.len())
+    }
+    pub fn note(&self) -> String {
+        self.inner.borrow().note.clone()
+    }
+    pub fn set_note(&self, text: &str) {
+        self.inner.borrow_mut().note = text.to_string();
+    }
+    pub fn find_mem(&self, addr: u64, access: bool, cap: u32) -> Result<String> {
+        if !(1..=64).contains(&cap) {
+            return Err(err("cap is 1..=64"));
+        }
+        let len = if addr % 4 == 0 {
+            4
+        } else if addr % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        let kind = if access { Kind::HwAccess } else { Kind::HwWrite };
+        self.inner.borrow_mut().add_hw(addr, kind, len, cap)?;
+        let word = if access { "access" } else { "write" };
+        Ok(format!("{word} {addr:#x} cap {cap}"))
+    }
+    pub fn map_alloc(&self, len: u64) -> Result<u64> {
+        self.inner.borrow_mut().map_alloc(len)
+    }
+    pub fn map_prot(&self, addr: u64, spec: &str) -> Result<()> {
+        self.inner.borrow_mut().map_prot(addr, spec)
+    }
+    pub fn start_thread(&self, start: u64) -> Result<i32> {
+        self.inner.borrow_mut().start_thread(start)
+    }
+    pub fn set_mod_break(&self, on: bool) -> Result<()> {
+        self.inner.borrow_mut().set_mod_break(on)
+    }
+    pub fn set_follow_fork(&self, on: bool) -> Result<()> {
+        self.inner.borrow_mut().tgt()?.set_follow_fork(on);
+        Ok(())
+    }
+    pub fn set_entry_pause(&self, on: bool) {
+        self.inner.borrow_mut().entry_pause = on;
+    }
+    pub fn set_keep_children(&self, on: bool) -> Result<()> {
+        self.inner.borrow_mut().tgt()?.set_keep_children(on);
+        Ok(())
+    }
+    pub fn child_list(&self) -> String {
+        let kids = self.inner.borrow().target.as_ref().map(|t| t.children()).unwrap_or_default();
+        if kids.is_empty() {
+            return "no children".into();
+        }
+        kids.iter()
+            .enumerate()
+            .map(|(i, pid)| format!("child {} {pid}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn select_child(&self, index: usize) -> Result<String> {
+        let mut g = self.inner.borrow_mut();
+        let child = g
+            .target
+            .as_ref()
+            .and_then(|t| t.children().get(index).copied())
+            .ok_or_else(|| err("no child"))?;
+        g.tgt()?.select_child(child)?;
+        g.capture()?;
+        Ok(format!("child {child}"))
+    }
+    pub fn imports_text(&self) -> String {
+        self.inner.borrow().imports_text()
+    }
+    pub fn exports_text(&self) -> String {
+        self.inner.borrow().exports_text()
+    }
+    pub fn dump_map(&self, addr: u64, path: &Path) -> Result<String> {
+        self.inner.borrow().dump_map(addr, path)
+    }
+    pub fn only_thread(&self, tid: i32) -> Result<()> {
+        self.inner.borrow_mut().only_thread(tid)
+    }
+    pub fn set_sig_act(&self, sig: i32, act: &str) -> Result<()> {
+        self.inner.borrow_mut().set_sig_act(sig, act)
+    }
+    pub fn set_trace_cond(&self, cond: Option<String>) {
+        self.inner.borrow_mut().trace_cond = cond;
     }
     pub fn last_decompile(&self) -> String {
         self.inner.borrow().last_dec.clone()
     }
     pub fn last_graph(&self) -> String {
         self.inner.borrow().last_graph.clone()
+    }
+    pub fn define_struct(&self, name: &str, spec: Vec<(String, u64, String)>) -> Result<()> {
+        self.inner.borrow_mut().define_struct(name, spec)
+    }
+    pub fn set_show_bytes(&self, on: bool) {
+        self.inner.borrow_mut().show_bytes = on;
+    }
+    pub fn show_bytes(&self) -> bool {
+        self.inner.borrow().show_bytes
+    }
+    pub fn nop_fill(&self, addr: u64, len: usize) -> Result<usize> {
+        if len == 0 || len > 256 {
+            return Err(err("nop fill length is 1..=256"));
+        }
+        self.write_mem(addr, &vec![0x90; len], true)?;
+        Ok(len)
+    }
+    pub fn byte_copy(&self, addr: u64, len: usize) -> Result<usize> {
+        if len == 0 || len > 4096 {
+            return Err(err("copy length is 1..=4096"));
+        }
+        let bytes = self.read_mem(addr, len)?;
+        self.inner.borrow_mut().clip = bytes;
+        Ok(len)
+    }
+    pub fn byte_paste(&self, addr: u64) -> Result<usize> {
+        let bytes = self.inner.borrow().clip.clone();
+        if bytes.is_empty() {
+            return Err(err("clipboard is empty"));
+        }
+        self.write_mem(addr, &bytes, true)?;
+        Ok(bytes.len())
+    }
+    pub fn byte_fill(&self, addr: u64, len: usize, byte: u8) -> Result<usize> {
+        if len == 0 || len > 4096 {
+            return Err(err("fill length is 1..=4096"));
+        }
+        self.write_mem(addr, &vec![byte; len], true)?;
+        Ok(len)
+    }
+    pub fn show_struct(&self, name: &str, addr: u64) -> Result<String> {
+        self.inner.borrow().show_struct(name, addr)
+    }
+    pub fn hit_decompile(&self, addr: u64) -> Result<String> {
+        self.inner.borrow().hit_decompile(addr)
+    }
+    pub fn limits(&self, addr: u64) -> String {
+        self.inner.borrow().limits(addr)
+    }
+    pub fn call_tree(&self, addr: u64) -> String {
+        self.inner.borrow().call_tree(addr)
+    }
+    pub fn keep_ref(&self, addr: u64) {
+        self.inner.borrow_mut().keep_ref(addr);
+    }
+    pub fn refs_text(&self) -> Result<String> {
+        self.inner.borrow().refs_text()
+    }
+    pub fn signatures(&self) -> Result<String> {
+        self.inner.borrow().signatures()
     }
     pub fn graph(&self, addr: u64) -> Result<String> {
         let text = self.inner.borrow().graph_text(addr)?;
@@ -516,6 +831,9 @@ impl Debugger {
         self.inner.borrow().strings.clone()
     }
 
+    pub fn names(&self, filter: &str) -> Vec<NameInfo> {
+        self.inner.borrow().names(filter)
+    }
     pub fn symbol(&self, name: &str) -> Result<u64> {
         self.inner.borrow().resolve_name(name).ok_or_else(|| err(format!("unknown name {name}")))
     }
@@ -556,16 +874,67 @@ impl Debugger {
     pub fn source_line(&self, addr: u64) -> Option<String> {
         symbols::source_line(&self.inner.borrow().modules, addr)
     }
+    pub fn file_diff_text(&self) -> Result<String> {
+        let diffs = self.inner.borrow().file_diffs()?;
+        if diffs.is_empty() {
+            return Ok("no file differences".into());
+        }
+        Ok(diffs
+            .iter()
+            .map(|d| format!("{:#x}  off {:#x}  file {:02x}  live {:02x}", d.addr, d.file_off, d.file_byte, d.live_byte))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+    pub fn write_patch_file(&self, dest: &std::path::Path) -> Result<usize> {
+        self.inner.borrow().write_patch_file(dest)
+    }
+    pub fn fpu_text(&self) -> String {
+        let g = self.inner.borrow();
+        let Some(regs) = g.regs.as_ref() else {
+            return "no registers".into();
+        };
+        (0..8)
+            .map(|i| {
+                let bytes = regs.st[i]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                let mm = u64::from_le_bytes(regs.st[i][..8].try_into().unwrap());
+                let wide: String = regs.st[i].iter().take(10).map(|b| format!("{b:02x}")).collect();
+                format!("st{i} {bytes}  80bit {wide}  mm{i} {mm:#x}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + &format!("\nfcw {:#x}\nfsw {:#x}\nftw {:#x}", regs.fcw, regs.fsw, regs.ftw)
+    }
     pub fn explain(&self) -> Result<String> {
         self.inner.borrow().explain_text()
     }
     pub fn locals(&self) -> Result<String> {
         self.inner.borrow().locals_text()
     }
+    /// True when `var` in `func` has a DWARF location list rather than one expression.
+    pub fn has_location_list(&self, func: &str, var: &str) -> Result<bool> {
+        self.inner.borrow().has_location_list(func, var)
+    }
+    pub fn heap_text(&self) -> Result<String> {
+        self.inner.borrow().heap_text()
+    }
     pub fn source_pane(&self) -> Option<symbols::SourcePane> {
         let inner = self.inner.borrow();
         let rip = inner.regs.as_ref()?.rip;
         symbols::source_pane(&inner.modules, rip)
+    }
+    pub fn source_note(&self) -> String {
+        let inner = self.inner.borrow();
+        let Some(rip) = inner.regs.as_ref().map(|regs| regs.rip) else {
+            return "no process".into();
+        };
+        if symbols::module_has_lines(&inner.modules, rip) {
+            "no source for this address".into()
+        } else {
+            "this module has no source lines".into()
+        }
     }
     pub fn stack(&self, count: usize) -> Result<Vec<StackWord>> {
         self.inner.borrow().stack(count)
@@ -620,7 +989,7 @@ impl Debugger {
             other => return Err(err(format!("unknown hardware breakpoint kind {other}"))),
         };
         let len = if matches!(kind, Kind::HwExec) { 1 } else { len.max(1) };
-        self.inner.borrow_mut().add_hw(addr, kind, len)
+        self.inner.borrow_mut().add_hw(addr, kind, len, 0)
     }
     /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard.
     pub fn set_memory_bp(&self, addr: u64, access: &str, len: u64) -> Result<String> {
@@ -647,6 +1016,12 @@ impl Debugger {
     }
     pub fn set_bp_enabled(&self, addr: u64, enabled: bool) -> Result<()> {
         self.inner.borrow_mut().set_enabled(addr, enabled)
+    }
+    pub fn set_all_bp_enabled(&self, enabled: bool) -> Result<usize> {
+        self.inner.borrow_mut().set_all_enabled(enabled)
+    }
+    pub fn clear_breakpoints(&self) -> Result<usize> {
+        self.inner.borrow_mut().clear_user_bps()
     }
     pub fn blocking(&self) -> bool {
         self.inner.borrow().blocking
@@ -682,10 +1057,52 @@ impl Debugger {
     pub fn freeze_list(&self) -> Vec<(u64, Vec<u8>)> {
         self.inner.borrow().freezes.clone()
     }
+    pub fn elf_dump(&self) -> Result<String> {
+        let path = self
+            .inner
+            .borrow()
+            .launched
+            .as_ref()
+            .map(|(path, _)| path.clone())
+            .ok_or_else(|| err("no program"))?;
+        symbols::elf_dump(&path)
+    }
+    pub fn mark_proc(&self, addr: u64) -> String {
+        self.inner.borrow_mut().funcs.insert(addr);
+        format!("marked {addr:#x}")
+    }
+    pub fn unmark_proc(&self, addr: u64) -> Result<String> {
+        if self.inner.borrow_mut().funcs.remove(&addr) {
+            Ok(format!("cleared {addr:#x}"))
+        } else {
+            Err(err(format!("no marked procedure at {addr:#x}")))
+        }
+    }
+    pub fn procedures(&self) -> Vec<u64> {
+        let mut addrs: Vec<u64> = self.inner.borrow().funcs.iter().copied().collect();
+        addrs.sort_unstable();
+        addrs
+    }
+    pub fn reanalyze(&self, addr: u64, len: u64) -> Result<String> {
+        self.inner.borrow_mut().reanalyze(addr, len)
+    }
     pub fn assemble_at(&self, addr: u64, text: &str) -> Result<usize> {
-        let bytes = assemble_line(text, addr)?;
-        self.write_mem(addr, &bytes, true)?;
-        Ok(bytes.len())
+        let mut ip = addr;
+        let mut total = 0usize;
+        for part in text.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let bytes = assemble_line(part, ip)?;
+            self.write_mem(ip, &bytes, true)?;
+            ip = ip.saturating_add(bytes.len() as u64);
+            total += bytes.len();
+        }
+        if total == 0 {
+            return Err(err("asm needs an instruction"));
+        }
+        Ok(total)
     }
     pub fn restore_patches(&self) -> Result<usize> {
         self.inner.borrow_mut().restore_patches()
@@ -700,6 +1117,8 @@ impl Debugger {
         self.inner.borrow().find_asm(query)
     }
     pub fn find_seq(&self, query: &str) -> Result<String> {
+        // Stops do not refresh maps, so a search after libc is loaded must read them itself.
+        self.inner.borrow_mut().refresh()?;
         self.inner.borrow().find_seq(query)
     }
     pub fn find_const(&self, query: &str) -> Result<String> {
@@ -725,6 +1144,27 @@ impl Debugger {
     }
     pub fn pointer_scan(&self, addr: u64, depth: u8) -> Result<Vec<(u64, u64)>> {
         self.inner.borrow().pointer_scan(addr, depth)
+    }
+    pub fn pointer_chains(&self, addr: u64, depth: u8) -> Result<Vec<Vec<u64>>> {
+        self.inner.borrow().pointer_chains(addr, depth)
+    }
+    pub fn speed(&self) -> f64 {
+        self.inner.borrow().speed_factor
+    }
+    pub fn set_speed(&self, factor: f64) -> Result<String> {
+        self.inner.borrow_mut().set_speed(factor)
+    }
+    pub fn table_add(&self, name: &str, addr: u64, ty: &str, value: u64) -> Result<String> {
+        self.inner.borrow_mut().table_add(name, addr, ty, value)
+    }
+    pub fn table_save(&self, path: &Path) -> Result<()> {
+        self.inner.borrow().table_save(path)
+    }
+    pub fn table_load(&self, path: &Path) -> Result<usize> {
+        self.inner.borrow_mut().table_load(path)
+    }
+    pub fn table_apply(&self, name: &str) -> Result<u64> {
+        self.inner.borrow_mut().table_apply(name)
     }
     pub fn save_session(&self, path: &Path) -> Result<()> {
         self.inner.borrow().save_session(path)
@@ -929,7 +1369,14 @@ impl Inner {
             freezes: Vec::new(),
             patches: Vec::new(),
             trace: VecDeque::new(),
+            trace_saved: VecDeque::new(),
             trace_left: 0,
+            trace_over: false,
+            animate_left: 0,
+            animate_over: false,
+            trace_cond: None,
+            trace_text: None,
+            trace_range: None,
             trace_regs: None,
             source_left: 0,
             source_from: String::new(),
@@ -945,12 +1392,36 @@ impl Inner {
             funcs: HashSet::new(),
             proven: HashMap::new(),
             exec_hits: HashMap::new(),
+            exec_time: HashMap::new(),
+            exec_tick: None,
+            timing_from: None,
             prev_exec: None,
             guards: Vec::new(),
             pending_bps: Vec::new(),
             dead: false,
             launched: None,
             bookmarks: HashSet::new(),
+            sig_act: HashMap::new(),
+            mod_break: false,
+            known_mods: HashSet::new(),
+            pending_module: None,
+            pending_unload: None,
+            loader_brk: None,
+            init_brks: HashSet::new(),
+            init_wait: Vec::new(),
+            structs: HashMap::new(),
+            clip: Vec::new(),
+            show_bytes: true,
+            recursive: HashSet::new(),
+            kept_refs: Vec::new(),
+            entry_pause: false,
+            note: String::new(),
+            speed_factor: 1.0,
+            speed_site: None,
+            speed_wait: None,
+            speed_real: None,
+            speed_shown: None,
+            table: Vec::new(),
         }
     }
 
@@ -974,7 +1445,31 @@ impl Inner {
         self.target = Some(target);
         self.dead = false;
         self.running = false;
-        self.after_attach(StopReason::Entry)
+        let stop = self.after_attach(StopReason::Entry)?;
+        if self.entry_pause {
+            self.stop_at_main_entry(stop)
+        } else {
+            Ok(stop)
+        }
+    }
+
+    fn stop_at_main_entry(&mut self, stop: StopInfo) -> Result<StopInfo> {
+        let entry = self.main_entry()?;
+        if stop.rip == entry {
+            return Ok(stop);
+        }
+        self.add_soft(entry, None, false, None, false, true)?;
+        self.start_run()?;
+        self.running = true;
+        self.wait_loop()
+    }
+
+    fn main_entry(&self) -> Result<u64> {
+        let module = self.program_module().ok_or_else(|| err("no program module"))?;
+        let path = module.name.clone();
+        let bias = module.bias;
+        let facts = symbols::module_facts(&path).ok_or_else(|| err("no executable entry"))?;
+        Ok(facts.entry.wrapping_add(bias))
     }
 
     fn restart(&mut self) -> Result<StopInfo> {
@@ -986,6 +1481,11 @@ impl Inner {
             return Err(err("pause before restart"));
         }
         let session = self.user_session();
+        let kept_patches: Vec<(String, Vec<u8>)> = self
+            .patches
+            .iter()
+            .map(|patch| (self.loc(patch.addr), patch.current.clone()))
+            .collect();
         if self.target.is_some() {
             self.kill()?;
         }
@@ -1004,6 +1504,12 @@ impl Inner {
             }
         }
         self.apply_bookmarks(&session.bookmarks);
+        self.note = session.note;
+        for (loc, bytes) in &kept_patches {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, loc) {
+                let _ = self.write_bytes(addr, bytes, true);
+            }
+        }
         self.log_line(format!("restarted {}", path.display()));
         Ok(stop)
     }
@@ -1029,7 +1535,12 @@ impl Inner {
         self.freezes.clear();
         self.patches.clear();
         self.trace.clear();
+        self.trace_saved.clear();
         self.trace_left = 0;
+        self.trace_over = false;
+        self.animate_left = 0;
+        self.animate_over = false;
+        self.clear_trace_filter();
         self.trace_regs = None;
         self.source_left = 0;
         self.source_from.clear();
@@ -1043,10 +1554,21 @@ impl Inner {
         self.funcs.clear();
         self.proven.clear();
         self.exec_hits.clear();
+        self.exec_time.clear();
+        self.exec_tick = None;
+        self.timing_from = None;
         self.prev_exec = None;
         self.guards.clear();
         self.pending_bps.clear();
         self.bookmarks.clear();
+        self.speed_factor = 1.0;
+        self.loader_brk = None;
+        self.init_brks.clear();
+        self.init_wait.clear();
+        self.speed_site = None;
+        self.speed_wait = None;
+        self.speed_real = None;
+        self.speed_shown = None;
         self.dead = false;
     }
 
@@ -1060,6 +1582,9 @@ impl Inner {
     fn after_attach(&mut self, reason: StopReason) -> Result<StopInfo> {
         self.capture()?;
         self.refresh()?;
+        if self.mod_break {
+            let _ = self.arm_loader_hook();
+        }
         let rip = self.regs.as_ref().map(|r| r.rip).unwrap_or(0);
         let info = self.make_stop(reason, rip);
         self.last = Some(info.clone());
@@ -1074,6 +1599,50 @@ impl Inner {
         }
         self.maps = maps;
         self.modules = symbols::modules_from_maps(&self.maps);
+        if self.mod_break {
+            let found: Vec<(String, String, u64)> = self
+                .modules
+                .iter()
+                .map(|module| (module.name.clone(), module.short(), module.base))
+                .collect();
+            let mut born = Vec::new();
+            for (name, short, base) in &found {
+                let fresh = !self.known_mods.is_empty() && !self.known_mods.contains(name);
+                // Heap, stack, and the loader cache are mappings, not loaded modules.
+                let elf = self.read_vec(*base, 4).ok().is_some_and(|bytes| elf_bytes(&bytes));
+                if fresh && elf {
+                    if self.pending_module.is_none() {
+                        self.pending_module = Some(short.clone());
+                    }
+                    born.push(name.clone());
+                }
+                self.known_mods.insert(name.clone());
+            }
+            self.init_wait.extend(born);
+            let waiting = std::mem::take(&mut self.init_wait);
+            for path in waiting {
+                if !self.arm_inits(&path) {
+                    self.init_wait.push(path);
+                }
+            }
+            let still: HashSet<String> = found.iter().map(|(name, _, _)| name.clone()).collect();
+            if self.pending_unload.is_none() {
+                for name in &self.known_mods {
+                    if name.starts_with('[') || still.contains(name) {
+                        continue;
+                    }
+                    let short = std::path::Path::new(name)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| name.clone());
+                    if !is_shared_object(&short) {
+                        continue;
+                    }
+                    self.pending_unload = Some(short);
+                    break;
+                }
+            }
+        }
         self.apply_pending();
         Ok(())
     }
@@ -1154,6 +1723,13 @@ impl Inner {
         self.sync_hw()?;
         self.source_left = 0;
         self.source_over = false;
+        if !matches!(how, Resume::AnimateIn(_) | Resume::AnimateOver(_)) {
+            self.animate_left = 0;
+            self.animate_over = false;
+        }
+        if !matches!(how, Resume::Trace(_) | Resume::TraceOver(_)) {
+            self.clear_trace_filter();
+        }
         if matches!(how, Resume::Source | Resume::SourceOver)
             && !symbols::module_has_lines(&self.modules, self.rip()?)
         {
@@ -1169,9 +1745,30 @@ impl Inner {
             Resume::StepOver => self.start_over()?,
             Resume::StepOut => self.start_out()?,
             Resume::Trace(n) => {
+                self.trace.clear();
+                self.trace_saved.clear();
+                self.trace_over = false;
                 self.trace_left = n.max(1);
                 self.trace_regs = self.regs.clone().or_else(|| self.target.as_ref().and_then(|t| t.regs().ok()));
-                self.start_step()?;
+                self.trace_step()?;
+            }
+            Resume::TraceOver(n) => {
+                self.trace.clear();
+                self.trace_saved.clear();
+                self.trace_over = true;
+                self.trace_left = n.max(1);
+                self.trace_regs = self.regs.clone().or_else(|| self.target.as_ref().and_then(|t| t.regs().ok()));
+                self.trace_step()?;
+            }
+            Resume::AnimateIn(n) => {
+                self.animate_over = false;
+                self.animate_left = n.max(1);
+                self.animate_step()?;
+            }
+            Resume::AnimateOver(n) => {
+                self.animate_over = true;
+                self.animate_left = n.max(1);
+                self.animate_step()?;
             }
             Resume::Source => {
                 self.source_from = self.source_key();
@@ -1221,12 +1818,137 @@ impl Inner {
         Ok(())
     }
 
+    fn animate_step(&mut self) -> Result<()> {
+        if self.animate_over {
+            self.start_over()
+        } else {
+            self.start_step()
+        }
+    }
+
+    fn trace_step(&mut self) -> Result<()> {
+        if self.trace_over && self.call_leaves_module(self.rip()?) {
+            self.start_over()
+        } else {
+            self.start_step()
+        }
+    }
+
+    /// A direct call into another module, or into a PLT import, leaves this module.
+    fn call_leaves_module(&self, rip: u64) -> bool {
+        let Ok(insn) = self.decode_one(rip) else {
+            return false;
+        };
+        if insn.flow != Flow::Call {
+            return false;
+        }
+        let Some(target) = insn.target else {
+            return false;
+        };
+        if self.plt_symbol(target).is_some() {
+            return true;
+        }
+        match (self.module_base(rip), self.module_base(target)) {
+            (Some(here), Some(there)) => here != there,
+            _ => true,
+        }
+    }
+
+    fn program_module(&self) -> Option<&symbols::Module> {
+        let main = self.modules.iter().find_map(|module| {
+            module.symbols.iter().find(|sym| sym.name == "main").map(|sym| sym.addr)
+        })?;
+        self.modules.iter().find(|module| module.contains(main))
+    }
+
+    fn file_diffs(&self) -> Result<Vec<symbols::FileDiff>> {
+        let module = self.program_module().ok_or_else(|| err("no program module"))?;
+        let path = std::path::PathBuf::from(&module.name);
+        let bias = module.bias;
+        let start = module.base;
+        let end = module.end;
+        symbols::diff_file(&path, bias, start, end, |addr| {
+            let mut buf = [0u8; 1];
+            self.read_raw(addr, &mut buf).ok()?;
+            Some(buf[0])
+        })
+    }
+
+    fn write_patch_file(&self, dest: &std::path::Path) -> Result<usize> {
+        let module = self.program_module().ok_or_else(|| err("no program module"))?;
+        let src = std::path::PathBuf::from(&module.name);
+        let diffs = self.file_diffs()?;
+        let edits: Vec<(u64, u8)> = diffs.iter().map(|d| (d.file_off, d.live_byte)).collect();
+        let n = edits.len();
+        symbols::write_patched_elf(&src, dest, &edits)?;
+        Ok(n)
+    }
+
+    fn module_base(&self, addr: u64) -> Option<u64> {
+        self.modules.iter().find(|module| module.contains(addr)).map(|module| module.base)
+    }
+
+    fn names(&self, filter: &str) -> Vec<NameInfo> {
+        const CAP: usize = 200;
+        let filter = filter.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+        let home = self.regs.as_ref().and_then(|regs| self.module_base(regs.rip));
+        for module in &self.modules {
+            if filter.is_empty() && Some(module.base) != home {
+                continue;
+            }
+            let short = module.short();
+            for sym in &module.symbols {
+                if sym.name.is_empty() {
+                    continue;
+                }
+                if !filter.is_empty() && !sym.name.to_ascii_lowercase().contains(&filter) {
+                    continue;
+                }
+                rows.push(NameInfo {
+                    addr: sym.addr,
+                    module: short.clone(),
+                    name: sym.name.clone(),
+                });
+            }
+        }
+        for (addr, name) in &self.labels {
+            if name.is_empty() {
+                continue;
+            }
+            if filter.is_empty() {
+                if self.module_base(*addr) != home {
+                    continue;
+                }
+            } else if !name.to_ascii_lowercase().contains(&filter) {
+                continue;
+            }
+            let module = self
+                .modules
+                .iter()
+                .find(|module| module.contains(*addr))
+                .map(|module| module.short())
+                .unwrap_or_default();
+            rows.push(NameInfo {
+                addr: *addr,
+                module,
+                name: name.clone(),
+            });
+        }
+        rows.sort_by(|a, b| a.addr.cmp(&b.addr).then(a.name.cmp(&b.name)));
+        rows.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+        rows.truncate(CAP);
+        rows
+    }
+
     fn start_step(&mut self) -> Result<()> {
         if self.on_soft() {
             let addr = self.rip()?;
             self.disarm(addr)?;
             self.rearm_after_step = Some(addr);
         }
+        self.timing_from = self.rip().ok();
+        self.exec_tick = Some(std::time::Instant::now());
         let tid = self.tgt()?.current();
         self.tgt()?.step_one(tid)?;
         Ok(())
@@ -1304,6 +2026,11 @@ impl Inner {
                 return Ok(stop);
             }
             if !self.running {
+                if self.animate_left > 0 {
+                    self.animate_step()?;
+                    self.running = true;
+                    continue;
+                }
                 return self.last.clone().ok_or_else(|| err("not running"));
             }
             let raw = loop {
@@ -1314,6 +2041,11 @@ impl Inner {
             };
             self.settle(raw.tid)?;
             if let Some(stop) = self.finish_stop(raw)? {
+                if self.animate_left > 0 && matches!(stop.reason, StopReason::Step) {
+                    self.animate_step()?;
+                    self.running = true;
+                    continue;
+                }
                 return Ok(stop);
             }
         }
@@ -1325,8 +2057,11 @@ impl Inner {
             return self.finish_stop(raw);
         }
         if !self.running {
-            if self.trace_left > 0 {
-                self.start_step()?;
+            if self.animate_left > 0 {
+                self.animate_step()?;
+                self.running = true;
+            } else if self.trace_left > 0 {
+                self.trace_step()?;
                 self.running = true;
             }
             return Ok(None);
@@ -1421,6 +2156,21 @@ impl Inner {
                 self.log_line(format!("new thread {} at {rip:#x}", raw.tid));
                 return Ok(Some(info));
             }
+            RawKind::Fork => {
+                self.source_left = 0;
+                self.tgt()?.focus_child(raw.tid)?;
+                self.capture()?;
+                let _ = self.refresh();
+                let rip = self.rip().unwrap_or(0);
+                return self.show(StopReason::Fork, rip);
+            }
+            RawKind::Child(child) => {
+                self.source_left = 0;
+                self.capture()?;
+                let rip = self.rip().unwrap_or(0);
+                self.log_line(format!("child {child}"));
+                return self.show(StopReason::Fork, rip);
+            }
         }
     }
 
@@ -1472,10 +2222,23 @@ impl Inner {
                 }
                 if self.trace_left > 0 {
                     self.trace_left -= 1;
-                    if self.trace_left > 0 {
-                        self.start_step()?;
+                    if self.trace_should_stop() {
+                        self.trace_left = 0;
+                        self.trace_over = false;
+                        self.clear_trace_filter();
+                    } else if self.trace_left > 0 {
+                        self.trace_step()?;
                         self.running = true;
                         return Ok(None);
+                    } else {
+                        self.trace_over = false;
+                        self.clear_trace_filter();
+                    }
+                }
+                if self.animate_left > 0 {
+                    self.animate_left -= 1;
+                    if self.animate_left == 0 {
+                        self.animate_over = false;
                     }
                 }
                 if self.continue_source()? {
@@ -1484,15 +2247,44 @@ impl Inner {
                 return self.show(StopReason::Step, rip);
             }
         }
-        self.pending_signal = Some(sig);
         self.drop_until();
-        self.show(
-            StopReason::Signal { signo: sig, name: sig_name(sig).into() },
-            rip,
-        )
+        match self.sig_act.get(&sig).copied().unwrap_or(SigAct::Stop) {
+            SigAct::Pass => {
+                self.pending_signal = Some(sig);
+                self.start_run()?;
+                self.running = true;
+                Ok(None)
+            }
+            SigAct::Ignore => {
+                self.start_run()?;
+                self.running = true;
+                Ok(None)
+            }
+            SigAct::Stop => {
+                self.pending_signal = Some(sig);
+                self.show(
+                    StopReason::Signal { signo: sig, name: sig_name(sig).into() },
+                    rip,
+                )
+            }
+        }
     }
 
     fn consider(&mut self, addr: u64, _cond_bits: u8) -> Result<Option<StopInfo>> {
+        if self.speed_factor != 1.0 {
+            if self.speed_site == Some(addr) {
+                return self.enter_speed();
+            }
+            if self.speed_wait.as_ref().is_some_and(|(ret, _)| *ret == addr) {
+                return self.leave_speed();
+            }
+        }
+        if self.mod_break && self.loader_brk == Some(addr) {
+            return self.on_loader_hook();
+        }
+        if self.init_brks.contains(&addr) {
+            return self.on_init(addr);
+        }
         let rip = self.rip()?;
         if self.until == Some(addr) {
             let temporary = self
@@ -1501,6 +2293,29 @@ impl Inner {
                 .any(|b| b.temporary && b.addr == addr);
             self.drop_until();
             if temporary {
+                if self.trace_left > 0 {
+                    self.record_trace_row();
+                    self.trace_left -= 1;
+                    if self.trace_should_stop() {
+                        self.trace_left = 0;
+                        self.trace_over = false;
+                        self.clear_trace_filter();
+                    } else if self.trace_left > 0 {
+                        self.trace_step()?;
+                        self.running = true;
+                        return Ok(None);
+                    } else {
+                        self.trace_over = false;
+                        self.clear_trace_filter();
+                    }
+                    return self.show(StopReason::Step, rip);
+                }
+                if self.animate_left > 0 {
+                    self.animate_left -= 1;
+                    if self.animate_left == 0 {
+                        self.animate_over = false;
+                    }
+                }
                 if self.continue_source()? {
                     return Ok(None);
                 }
@@ -1518,8 +2333,18 @@ impl Inner {
             .bps
             .iter()
             .find(|b| b.enabled && b.addr == addr && !b.temporary)
-            .map(|b| (b.condition.clone(), b.log_only, b.log_text.clone(), b.kind.name(), b.once, b.hits));
-        if let Some((condition, log_only, log_text, kind, once, hits)) = condition {
+            .map(|b| {
+                (
+                    b.condition.clone(),
+                    b.log_only,
+                    b.log_text.clone(),
+                    b.kind.name(),
+                    b.once,
+                    b.hits,
+                    b.cap,
+                )
+            });
+        if let Some((condition, log_only, log_text, kind, once, hits, cap)) = condition {
             if let Some(expr) = condition {
                 let pass = self.eval_named(&expr, &[("hits", u64::from(hits))]).unwrap_or(0) != 0;
                 if !pass {
@@ -1532,8 +2357,23 @@ impl Inner {
             if once {
                 self.remove_at(addr)?;
             }
+            if cap > 0 {
+                let rip = self.rip()?;
+                let (at, text) = self.insn_ending_at(rip).unwrap_or((rip, String::new()));
+                let word = if kind.contains("access") { "access" } else { "write" };
+                self.log_line(format!("{word} {addr:#x} by {at:#x} {text}"));
+                if hits < cap {
+                    self.source_left = 0;
+                    self.start_run()?;
+                    self.running = true;
+                    return Ok(None);
+                }
+            }
             if log_only {
-                let text = log_text.unwrap_or_else(|| format!("breakpoint {addr:#x}"));
+                let text = match log_text {
+                    Some(template) => self.expand_log(&template, hits),
+                    None => format!("breakpoint {addr:#x}"),
+                };
                 self.log_line(text);
                 self.source_left = 0;
                 self.start_run()?;
@@ -1546,6 +2386,28 @@ impl Inner {
             );
         }
         self.show(StopReason::Step, rip)
+    }
+
+    /// Replace `{expr}` in a log breakpoint. `hits` is that breakpoint's count.
+    fn expand_log(&self, template: &str, hits: u32) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[start..]);
+                return out;
+            };
+            let expr = after[..end].trim();
+            match self.eval_named(expr, &[("hits", u64::from(hits))]) {
+                Ok(value) => out.push_str(&format!("{value:#x}")),
+                Err(err) => out.push_str(&format!("{{{expr}}} ({err})")),
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Keep going while the source line is unchanged. Returns true when another
@@ -1583,7 +2445,112 @@ impl Inner {
         }
     }
 
+    fn set_mod_break(&mut self, on: bool) -> Result<()> {
+        self.pending_module = None;
+        if !on {
+            self.mod_break = false;
+            self.drop_loader_hook();
+            self.drop_init_hooks();
+            return Ok(());
+        }
+        // Snapshot the modules already mapped so they are not reported as new.
+        self.mod_break = false;
+        let _ = self.refresh();
+        self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+        self.mod_break = true;
+        self.arm_loader_hook()
+    }
+
+    fn loader_hook_addr(&self) -> Option<u64> {
+        self.modules.iter().flat_map(|module| module.symbols.iter()).find_map(|sym| {
+            if sym.name == "_dl_debug_state" || sym.name.starts_with("_dl_debug_state@") {
+                Some(sym.addr)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Break on the dynamic loader's `_dl_debug_state`. The loader calls it
+    /// before and after it changes the link map, which is what stops a running
+    /// target when a library is mapped.
+    fn arm_loader_hook(&mut self) -> Result<()> {
+        let addr = self.loader_hook_addr().ok_or_else(|| err("the dynamic loader has no _dl_debug_state"))?;
+        if self.loader_brk == Some(addr) && self.bps.iter().any(|bp| bp.addr == addr && bp.kind == Kind::Soft) {
+            return Ok(());
+        }
+        self.drop_loader_hook();
+        // temporary: `bc *` does not remove the loader hook, and it is not a user breakpoint.
+        self.add_soft(addr, None, false, None, true, false)?;
+        self.loader_brk = Some(addr);
+        Ok(())
+    }
+
+    fn drop_loader_hook(&mut self) {
+        if let Some(addr) = self.loader_brk.take() {
+            let _ = self.remove_at(addr);
+        }
+    }
+
+    /// Arm internal breakpoints on this module's `.init_array`. Returns true
+    /// when every slot is armed, or when the module has none.
+    fn arm_inits(&mut self, path: &str) -> bool {
+        let Some(bias) = self.modules.iter().find(|module| module.name == path).map(|module| module.bias) else {
+            return false;
+        };
+        let addrs = symbols::init_array_addrs(Path::new(path), bias);
+        if addrs.is_empty() {
+            return true;
+        }
+        let mut pending = false;
+        for addr in addrs {
+            if addr == 0 || self.loader_brk == Some(addr) || self.init_brks.contains(&addr) {
+                continue;
+            }
+            if self.add_soft(addr, None, false, None, true, false).is_err() {
+                pending = true;
+                continue;
+            }
+            self.init_brks.insert(addr);
+        }
+        !pending
+    }
+
+    fn drop_init_hooks(&mut self) {
+        self.init_wait.clear();
+        let addrs: Vec<u64> = self.init_brks.drain().collect();
+        for addr in addrs {
+            let _ = self.remove_at(addr);
+        }
+    }
+
+    fn on_init(&mut self, addr: u64) -> Result<Option<StopInfo>> {
+        self.init_brks.remove(&addr);
+        let _ = self.remove_at(addr);
+        let rip = self.rip().unwrap_or(addr);
+        self.show(StopReason::Init { addr }, rip)
+    }
+
+    fn on_loader_hook(&mut self) -> Result<Option<StopInfo>> {
+        let _ = self.refresh();
+        let rip = self.rip().unwrap_or(0);
+        if let Some(name) = self.pending_unload.take() {
+            return self.show(StopReason::Unload { name }, rip);
+        }
+        if let Some(name) = self.pending_module.take() {
+            return self.show(StopReason::NewModule { name }, rip);
+        }
+        // The loader calls this both before the mapping exists and after it is consistent.
+        self.start_run()?;
+        self.running = true;
+        Ok(None)
+    }
+
     fn show(&mut self, reason: StopReason, rip: u64) -> Result<Option<StopInfo>> {
+        if !matches!(reason, StopReason::Step) {
+            self.animate_left = 0;
+            self.animate_over = false;
+        }
         self.source_left = 0;
         self.source_over = false;
         let _ = self.apply_freezes();
@@ -1614,6 +2581,8 @@ impl Inner {
     }
 
     fn interrupt(&mut self) -> Result<()> {
+        self.animate_left = 0;
+        self.animate_over = false;
         if !self.running {
             return Err(err("process is not running"));
         }
@@ -1642,8 +2611,48 @@ impl Inner {
         }
         if self.trace.len() >= MAX_TRACE {
             self.trace.pop_front();
+            self.trace_saved.pop_front();
+        }
+        let text_ok = self
+            .trace_text
+            .as_ref()
+            .is_none_or(|needle| text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()));
+        let range_ok = self.trace_range.is_none_or(|(start, end)| rip >= start && rip < end);
+        if !text_ok || !range_ok {
+            return;
         }
         self.trace.push_back(format!("{rip:#x}  {text}{delta}"));
+        self.trace_saved.push_back(self.trace_regs.clone().unwrap_or_default());
+    }
+
+    fn trace_load(&mut self, index: usize) -> Result<()> {
+        let saved = self
+            .trace_saved
+            .get(index)
+            .cloned()
+            .ok_or_else(|| err(format!("no trace row {index}")))?;
+        let mut regs = self.regs.clone().ok_or_else(|| err("no registers"))?;
+        regs.rax = saved.rax;
+        regs.rbx = saved.rbx;
+        regs.rcx = saved.rcx;
+        regs.rdx = saved.rdx;
+        regs.rsi = saved.rsi;
+        regs.rdi = saved.rdi;
+        regs.rbp = saved.rbp;
+        regs.rsp = saved.rsp;
+        regs.r8 = saved.r8;
+        regs.r9 = saved.r9;
+        regs.r10 = saved.r10;
+        regs.r11 = saved.r11;
+        regs.r12 = saved.r12;
+        regs.r13 = saved.r13;
+        regs.r14 = saved.r14;
+        regs.r15 = saved.r15;
+        regs.rip = saved.rip;
+        regs.eflags = saved.eflags;
+        self.tgt()?.set_regs(&regs)?;
+        self.regs = Some(regs);
+        Ok(())
     }
 
     fn add_soft(&mut self, addr: u64, condition: Option<String>, log_only: bool, log_text: Option<String>, temporary: bool, once: bool) -> Result<()> {
@@ -1665,6 +2674,7 @@ impl Inner {
             temporary,
             once,
             hits: 0,
+            cap: 0,
         });
         self.arm_soft(addr)?;
         Ok(())
@@ -1761,6 +2771,34 @@ impl Inner {
         Ok(())
     }
 
+    fn user_bp_addrs(&self) -> Vec<u64> {
+        let mut addrs: Vec<u64> = self
+            .bps
+            .iter()
+            .filter(|bp| !bp.temporary)
+            .map(|bp| bp.addr)
+            .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs
+    }
+
+    fn set_all_enabled(&mut self, enabled: bool) -> Result<usize> {
+        let addrs = self.user_bp_addrs();
+        for addr in &addrs {
+            self.set_enabled(*addr, enabled)?;
+        }
+        Ok(addrs.len())
+    }
+
+    fn clear_user_bps(&mut self) -> Result<usize> {
+        let addrs = self.user_bp_addrs();
+        for addr in &addrs {
+            self.remove_at(*addr)?;
+        }
+        Ok(addrs.len())
+    }
+
     fn freezes_set(&mut self, addr: u64, bytes: Vec<u8>) {
         if let Some(slot) = self.freezes.iter_mut().find(|f| f.0 == addr) {
             slot.1 = bytes;
@@ -1776,6 +2814,23 @@ impl Inner {
             self.write_bytes(patch.addr, &patch.original, false)?;
         }
         Ok(n)
+    }
+
+    fn only_thread(&mut self, tid: i32) -> Result<()> {
+        self.tgt()?.cont_only(tid)?;
+        self.log_line(format!("only thread {tid} is running"));
+        Ok(())
+    }
+
+    fn set_sig_act(&mut self, sig: i32, act: &str) -> Result<()> {
+        let act = match act {
+            "stop" => SigAct::Stop,
+            "pass" => SigAct::Pass,
+            "ignore" => SigAct::Ignore,
+            _ => return Err(err("signal <number> stop|pass|ignore")),
+        };
+        self.sig_act.insert(sig, act);
+        Ok(())
     }
 
     fn signal_policy(&mut self, swallow: bool) -> Result<String> {
@@ -1848,6 +2903,20 @@ impl Inner {
     }
 
     fn find_seq(&self, query: &str) -> Result<String> {
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let mut index = 0;
+        let mut last_only = false;
+        let mut upward: Option<u64> = None;
+        if tokens.get(index) == Some(&"last") {
+            last_only = true;
+            index += 1;
+        }
+        if tokens.get(index) == Some(&"up") {
+            let addr = tokens.get(index + 1).ok_or_else(|| err("findseq up <addr> <insn> ; <insn>"))?;
+            upward = Some(self.eval(addr)?);
+            index += 2;
+        }
+        let query = tokens.get(index..).unwrap_or(&[]).join(" ");
         let parts: Vec<String> = query
             .split(';')
             .map(|part| part.trim().to_ascii_lowercase())
@@ -1860,6 +2929,9 @@ impl Inner {
             return Err(err("findseq accepts at most 8 instructions"));
         }
         let mut hits = Vec::new();
+        // `last` and `up` must see every prologue, including those past the 40-line listing.
+        let full = last_only || upward.is_some();
+        let mut chosen: Option<(u64, String)> = None;
         let mut seen = 0usize;
         for region in &self.maps {
             if !region.executable || !region.readable {
@@ -1868,51 +2940,88 @@ impl Inner {
             if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
                 continue;
             }
-            let len = ((region.end - region.start) as usize).min(1024 * 1024);
+            let len = ((region.end - region.start) as usize).min(if full { crate::error::MAX_READ } else { 1024 * 1024 });
             let mut buf = vec![0u8; len];
             if self.read_raw(region.start, &mut buf).is_err() {
                 continue;
             }
-            let mut window = std::collections::VecDeque::new();
-            for insn in disasm::disassemble(&buf, region.start, 100_000, 64) {
+            let cap = if full { buf.len().max(1) } else { 100_000 };
+            for insn in disasm::disassemble(&buf, region.start, cap, 64) {
                 seen += 1;
-                if seen > 200_000 {
+                if !full && seen > 200_000 {
                     break;
                 }
-                let (hay, extra) = self.insn_hay(&insn);
-                window.push_back((insn.addr, insn.text, extra, hay));
-                if window.len() > parts.len() {
-                    window.pop_front();
-                }
-                if window.len() == parts.len()
-                    && window.iter().zip(&parts).all(|((_, _, _, hay), part)| asm_match(hay, part))
-                {
-                    let body = window
-                        .iter()
-                        .map(|(_, text, extra, _)| {
-                            if extra.is_empty() {
-                                text.clone()
-                            } else {
-                                format!("{text}  {extra}")
+                if let Some(row) = self.match_seq(&buf, region.start, &insn, &parts) {
+                    if let Some(addr) = row_addr(&row) {
+                        let take = if last_only {
+                            chosen.as_ref().is_none_or(|(prev, _)| addr > *prev)
+                        } else if let Some(start) = upward {
+                            addr <= start && chosen.as_ref().is_none_or(|(prev, _)| addr > *prev)
+                        } else {
+                            false
+                        };
+                        if last_only || upward.is_some() {
+                            if take {
+                                chosen = Some((addr, row));
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ; ");
-                    hits.push(format!("{:#x}  {body}", window[0].0));
+                            continue;
+                        }
+                    }
+                    hits.push(row);
                     if hits.len() >= 40 {
                         break;
                     }
                 }
             }
-            if hits.len() >= 40 || seen > 200_000 {
+            if !full && (hits.len() >= 40 || seen > 200_000) {
                 break;
             }
+        }
+        if let Some((_, row)) = chosen {
+            hits.clear();
+            hits.push(row);
         }
         if hits.is_empty() {
             Ok(format!("no sequence matches {}", parts.join(" ; ")))
         } else {
             Ok(hits.join("\n"))
         }
+    }
+
+    /// Match `parts` from `first`. Adjacent instructions match as before. If the
+    /// next decode is not the next part, one byte is skipped and decoding tries again.
+    fn match_seq(&self, buf: &[u8], base: u64, first: &disasm::Decoded, parts: &[String]) -> Option<String> {
+        let (hay, extra) = self.insn_hay(first);
+        if !asm_match(&hay, &parts[0]) {
+            return None;
+        }
+        let mut pieces = vec![seq_text(&first.text, &extra)];
+        let mut cursor = first.next;
+        let mut skipped = false;
+        for part in &parts[1..] {
+            let insn = decode_at(buf, base, cursor)?;
+            let (hay, extra) = self.insn_hay(&insn);
+            if asm_match(&hay, part) {
+                pieces.push(seq_text(&insn.text, &extra));
+                cursor = insn.next;
+                continue;
+            }
+            if skipped {
+                return None;
+            }
+            let off = (cursor - base) as usize;
+            let byte = *buf.get(off)?;
+            let insn = decode_at(buf, base, cursor.wrapping_add(1))?;
+            let (hay, extra) = self.insn_hay(&insn);
+            if !asm_match(&hay, part) {
+                return None;
+            }
+            skipped = true;
+            pieces.push(format!("skip {byte:02x}"));
+            pieces.push(seq_text(&insn.text, &extra));
+            cursor = insn.next;
+        }
+        Some(format!("{:#x}  {}", first.addr, pieces.join(" ; ")))
     }
 
     fn find_const(&self, query: &str) -> Result<String> {
@@ -2113,7 +3222,7 @@ impl Inner {
             .collect()
     }
 
-    fn add_hw(&mut self, addr: u64, kind: Kind, len: u64) -> Result<()> {
+    fn add_hw(&mut self, addr: u64, kind: Kind, len: u64, cap: u32) -> Result<()> {
         if self.hw_slots().len() >= 4 && !self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
             return Err(err("only 4 hardware breakpoints fit in DR0-DR3"));
         }
@@ -2131,8 +3240,289 @@ impl Inner {
             temporary: false,
             once: false,
             hits: 0,
+            cap,
         });
         self.sync_hw()
+    }
+
+    fn insn_ending_at(&self, rip: u64) -> Option<(u64, String)> {
+        let back = 15u64.min(rip);
+        if back == 0 {
+            return None;
+        }
+        let start = rip - back;
+        let bytes = self.read_vec(start, back as usize).ok()?;
+        let mut best: Option<(u64, String, usize)> = None;
+        for off in 0..bytes.len() {
+            let addr = start + off as u64;
+            let decoded = disasm::disassemble(&bytes[off..], addr, 1, 64);
+            let Some(insn) = decoded.first() else { continue };
+            if insn.next == rip && insn.len > 0 {
+                let replace = best.as_ref().is_none_or(|(_, _, len)| insn.len > *len);
+                if replace {
+                    best = Some((addr, insn.text.clone(), insn.len));
+                }
+            }
+        }
+        best.map(|(addr, text, _)| (addr, text))
+    }
+
+    fn map_alloc(&mut self, len: u64) -> Result<u64> {
+        let len = (len.max(0x1000).min(1 << 20) + 0xfff) & !0xfff;
+        let prot = 1 | 2;
+        let flags = 0x22u64;
+        let addr = self.tgt()?.remote_syscall(9, [0, len, prot, flags, u64::MAX, 0])?;
+        let _ = self.refresh();
+        Ok(addr)
+    }
+
+    fn map_prot(&mut self, addr: u64, spec: &str) -> Result<()> {
+        let prot = prot_bits(spec)?;
+        let _ = self.refresh();
+        let (page, len) = if let Some(region) = self.maps.iter().find(|r| r.contains(addr)) {
+            (region.start, region.end - region.start)
+        } else {
+            (addr & !0xfff, 0x1000)
+        };
+        self.tgt()?.remote_mprotect(page, len, prot)?;
+        let _ = self.refresh();
+        Ok(())
+    }
+
+    fn start_thread(&mut self, start: u64) -> Result<i32> {
+        let _ = self.refresh();
+        let func = self
+            .modules
+            .iter()
+            .flat_map(|module| module.symbols.iter())
+            .find(|sym| sym.name == "pthread_create" || sym.name.starts_with("pthread_create@"))
+            .map(|sym| sym.addr)
+            .ok_or_else(|| err("pthread_create is not loaded"))?;
+        let page = start & !0xfff;
+        let pad = page + 0x20;
+        if pad == start {
+            return Err(err("leave 0x20 bytes at the start of the page for the call return"));
+        }
+        self.write_bytes(pad, &[0x90], false)?;
+        let saved = self.regs.clone().ok_or_else(|| err("no registers"))?;
+        let before: HashSet<i32> = self.tgt()?.thread_ids().into_iter().collect();
+        self.add_soft(pad, None, false, None, false, false)?;
+        // Function entry wants [rsp] to be the return address and rsp == 8 (mod 16).
+        let mut rsp = saved.rsp.saturating_sub(256) & !0xf;
+        rsp = rsp.saturating_sub(8);
+        self.write_bytes(rsp, &pad.to_le_bytes(), false)?;
+        let mut next = saved.clone();
+        next.rip = func;
+        next.rsp = rsp;
+        next.rdi = page + 0x40;
+        next.rsi = 0;
+        next.rdx = start;
+        next.rcx = 0;
+        next.r8 = 0;
+        next.r9 = 0;
+        self.tgt()?.set_regs(&next)?;
+        self.regs = Some(next);
+        self.start_run()?;
+        self.running = true;
+        let stop = self.wait_loop()?;
+        let result = self.regs.as_ref().map(|regs| regs.rax).unwrap_or(1);
+        self.tgt()?.set_regs(&saved)?;
+        self.regs = Some(saved);
+        let _ = self.remove_at(pad);
+        if stop.rip != pad {
+            return Err(err(format!(
+                "pthread_create stopped at {:#x} {}",
+                stop.rip,
+                reason_text(&stop.reason)
+            )));
+        }
+        if result != 0 {
+            return Err(err(format!("pthread_create returned {result}")));
+        }
+        let new_tid = self
+            .tgt()?
+            .thread_ids()
+            .into_iter()
+            .find(|tid| !before.contains(tid))
+            .ok_or_else(|| err("pthread_create returned 0 but no new thread is listed"))?;
+        self.add_soft(start, None, false, None, false, false)?;
+        self.tgt()?.cont_only(new_tid)?;
+        let mut reached = false;
+        for _ in 0..10000 {
+            if let Some(stop) = self.tgt()?.wait(false)? {
+                if stop.tid == new_tid {
+                    reached = true;
+                    break;
+                }
+            }
+        }
+        self.tgt()?.set_current(new_tid)?;
+        self.capture()?;
+        let rip = self.rip().unwrap_or(0);
+        if rip == start.wrapping_add(1) {
+            let mut regs = self.regs.clone().ok_or_else(|| err("no registers"))?;
+            regs.rip = start;
+            self.tgt()?.set_regs(&regs)?;
+            self.regs = Some(regs);
+        }
+        let _ = self.remove_at(start);
+        self.running = false;
+        if !reached || (rip != start && rip != start.wrapping_add(1)) {
+            return Err(err(format!("new thread stopped at {rip:#x}, not the stub {start:#x}")));
+        }
+        Ok(new_tid)
+    }
+
+    fn set_speed(&mut self, factor: f64) -> Result<String> {
+        if !(0.1..=100.0).contains(&factor) {
+            return Err(err("speed factor is between 0.1 and 100"));
+        }
+        if let Some(site) = self.speed_site.take() {
+            let _ = self.remove_at(site);
+        }
+        self.speed_wait = None;
+        self.speed_real = None;
+        self.speed_shown = None;
+        self.speed_factor = factor;
+        if factor == 1.0 {
+            return Ok("speed 1".into());
+        }
+        let _ = self.refresh();
+        let site = self
+            .modules
+            .iter()
+            .flat_map(|module| module.symbols.iter())
+            .find(|sym| sym.name == "clock_gettime" || sym.name.starts_with("clock_gettime@"))
+            .map(|sym| sym.addr)
+            .ok_or_else(|| err("clock_gettime is not loaded"))?;
+        self.speed_site = Some(site);
+        self.add_soft(site, None, false, None, false, false)?;
+        Ok(format!("speed {factor}"))
+    }
+
+    fn enter_speed(&mut self) -> Result<Option<StopInfo>> {
+        if self.speed_wait.is_some() {
+            self.start_run()?;
+            self.running = true;
+            return Ok(None);
+        }
+        let regs = self.regs.clone().ok_or_else(|| err("no registers"))?;
+        // CLOCK_REALTIME is 0. CLOCK_MONOTONIC is 1. Other clocks stay as the kernel wrote them.
+        if regs.rdi > 1 {
+            self.start_run()?;
+            self.running = true;
+            return Ok(None);
+        }
+        let mut buf = [0u8; 8];
+        self.read_raw(regs.rsp, &mut buf)?;
+        let ret = u64::from_le_bytes(buf);
+        self.speed_wait = Some((ret, regs.rsi));
+        self.add_soft(ret, None, false, None, true, false)?;
+        self.start_run()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    fn leave_speed(&mut self) -> Result<Option<StopInfo>> {
+        let Some((ret, ts)) = self.speed_wait.take() else {
+            self.start_run()?;
+            self.running = true;
+            return Ok(None);
+        };
+        let mut buf = [0u8; 16];
+        if self.read_raw(ts, &mut buf).is_ok() {
+            let sec = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let real = sec as i128 * 1_000_000_000 + nsec as i128;
+            let shown = if let (Some(base_real), Some(base_shown)) = (self.speed_real, self.speed_shown) {
+                let delta = (real - base_real) as f64 * self.speed_factor;
+                base_shown + delta as i128
+            } else {
+                self.speed_real = Some(real);
+                self.speed_shown = Some(real);
+                real
+            };
+            let mut sec = (shown / 1_000_000_000) as i64;
+            let mut nsec = (shown % 1_000_000_000) as i64;
+            if nsec < 0 {
+                sec -= 1;
+                nsec += 1_000_000_000;
+            }
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&sec.to_le_bytes());
+            out[8..].copy_from_slice(&nsec.to_le_bytes());
+            let _ = self.write_raw(ts, &out);
+        }
+        let _ = self.disarm(ret);
+        self.bps.retain(|bp| !(bp.temporary && bp.addr == ret));
+        self.start_run()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    fn table_add(&mut self, name: &str, addr: u64, ty: &str, value: u64) -> Result<String> {
+        let ty = ty.to_ascii_lowercase();
+        if !matches!(ty.as_str(), "u8" | "u16" | "u32" | "u64") {
+            return Err(err("type is u8, u16, u32, or u64"));
+        }
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(err("table name is one word"));
+        }
+        let _ = self.refresh();
+        let loc = self.loc(addr);
+        self.table.retain(|row| row.name != name);
+        self.table.push(CheatEntry { name: name.to_string(), loc: loc.clone(), ty: ty.clone(), value });
+        Ok(format!("{name} {loc} {ty} {value:#x}"))
+    }
+
+    fn table_save(&self, path: &Path) -> Result<()> {
+        let mut text = String::new();
+        for row in &self.table {
+            text.push_str(&format!("{} {} {} {:#x}\n", row.name, row.loc, row.ty, row.value));
+        }
+        std::fs::write(path, text).map_err(|e| err(e.to_string()))
+    }
+
+    fn table_load(&mut self, path: &Path) -> Result<usize> {
+        let text = std::fs::read_to_string(path).map_err(|e| err(e.to_string()))?;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let name = parts.next().ok_or_else(|| err("table line"))?.to_string();
+            let loc = parts.next().ok_or_else(|| err("table line"))?.to_string();
+            let ty = parts.next().ok_or_else(|| err("table line"))?.to_ascii_lowercase();
+            let value = parse_table_value(parts.next().ok_or_else(|| err("table line"))?)?;
+            if !matches!(ty.as_str(), "u8" | "u16" | "u32" | "u64") {
+                return Err(err("type is u8, u16, u32, or u64"));
+            }
+            rows.push(CheatEntry { name, loc, ty, value });
+        }
+        self.table = rows;
+        Ok(self.table.len())
+    }
+
+    fn table_apply(&mut self, name: &str) -> Result<u64> {
+        let Some(row) = self.table.iter().find(|row| row.name == name) else {
+            return Err(err(format!("no table entry {name}")));
+        };
+        let loc = row.loc.clone();
+        let ty = row.ty.clone();
+        let value = row.value;
+        let _ = self.refresh();
+        let addr = symbols::resolve_loc(&self.modules, &loc).ok_or_else(|| err(format!("cannot resolve {loc}")))?;
+        let bytes = match ty.as_str() {
+            "u8" => (value as u8).to_le_bytes().to_vec(),
+            "u16" => (value as u16).to_le_bytes().to_vec(),
+            "u32" => (value as u32).to_le_bytes().to_vec(),
+            "u64" => value.to_le_bytes().to_vec(),
+            _ => return Err(err("type is u8, u16, u32, or u64")),
+        };
+        self.write_bytes(addr, &bytes, true)?;
+        Ok(addr)
     }
 
     fn add_page(&mut self, addr: u64, len: u64, access: bool) -> Result<()> {
@@ -2168,6 +3558,7 @@ impl Inner {
             temporary: false,
             once: false,
             hits: 0,
+            cap: 0,
         });
         let _ = len;
         Ok(())
@@ -2287,6 +3678,13 @@ impl Inner {
     /// when `rip` is the instruction immediately after `prev_exec` (a step or a
     /// trace row). A later breakpoint is not that edge.
     fn note_rip(&mut self, rip: u64, link: bool) {
+        if let Some(start) = self.exec_tick.take() {
+            if let Some(from) = self.timing_from.take() {
+                let spent = start.elapsed().as_nanos();
+                let slot = self.exec_time.entry(from).or_insert(0);
+                *slot = slot.saturating_add(spent);
+            }
+        }
         let Ok(decoded) = self.decode_one(rip) else {
             return;
         };
@@ -2347,6 +3745,30 @@ impl Inner {
         }
         let name = format!("case_{addr:x}");
         self.set_label(addr, &name);
+    }
+
+    fn reanalyze(&mut self, addr: u64, len: u64) -> Result<String> {
+        let len = len.clamp(1, 0x10000);
+        let bytes = self.read_vec(addr, len as usize)?;
+        let end = addr.saturating_add(len);
+        for froms in self.xrefs.values_mut() {
+            froms.retain(|from| *from < addr || *from >= end);
+        }
+        self.xrefs.retain(|_, froms| !froms.is_empty());
+        let decoded = disasm::disassemble(&bytes, addr, 10_000, 64);
+        let mut calls = 0usize;
+        for insn in decoded {
+            if insn.addr >= end {
+                break;
+            }
+            let Some(target) = insn.target else { continue };
+            if insn.flow == Flow::Call {
+                self.funcs.insert(target);
+                calls += 1;
+            }
+            self.add_xref(target, insn.addr);
+        }
+        Ok(format!("reanalyzed {addr:#x} {len:#x} calls {calls}"))
     }
 
     fn add_xref(&mut self, target: u64, from: u64) {
@@ -2411,22 +3833,24 @@ impl Inner {
     }
 
     fn decompile_target(&self, query: &str) -> Result<(String, String)> {
-        if let Some(addr) = parse_user_hex(query) {
+        let (path, key) = if let Some(addr) = parse_user_hex(query) {
             let module = self
                 .modules
                 .iter()
                 .find(|m| m.contains(addr))
                 .ok_or_else(|| err("address is not in a module"))?;
-            let key = format!("{}\n{query}", module.name);
-            return Ok((module.name.clone(), key));
+            (module.name.clone(), format!("{}\n{query}", module.name))
+        } else if let Some(module) = self.modules.iter().find(|module| module.symbols.iter().any(|sym| sym.name == query)) {
+            (module.name.clone(), format!("{}\n{query}", module.name))
+        } else {
+            return Err(err(format!("no symbol {query}")));
+        };
+        if self.patches.is_empty() {
+            return Ok((path, key));
         }
-        for module in &self.modules {
-            if module.symbols.iter().any(|sym| sym.name == query) {
-                let key = format!("{}\n{query}", module.name);
-                return Ok((module.name.clone(), key));
-            }
-        }
-        Err(err(format!("no symbol {query}")))
+        let tmp = std::env::temp_dir().join(format!("oliverdbg-live-dec-{}.elf", std::process::id()));
+        self.write_patch_file(&tmp)?;
+        Ok((tmp.display().to_string(), format!("{key}\npatched-{}", self.patches.len())))
     }
 
     fn ghidra_query(&self, query: &str) -> Result<String> {
@@ -2454,6 +3878,55 @@ impl Inner {
             return Some(addr);
         }
         self.modules.iter().find_map(|m| m.symbols.iter().find(|s| s.name == query).map(|s| s.addr))
+    }
+
+    fn clear_trace_filter(&mut self) {
+        self.trace_cond = None;
+        self.trace_text = None;
+        self.trace_range = None;
+    }
+
+    fn trace_should_stop(&self) -> bool {
+        let Some(expr) = self.trace_cond.as_deref() else {
+            return false;
+        };
+        !expr.is_empty() && self.eval(expr).unwrap_or(0) != 0
+    }
+
+    fn profile_text(&self) -> String {
+        if self.exec_hits.is_empty() {
+            return "no profile yet. step or run to record executed instructions".into();
+        }
+        let mut rows: Vec<(u64, u32)> = self.exec_hits.iter().map(|(addr, n)| (*addr, *n)).collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows.truncate(40);
+        rows.iter()
+            .map(|(addr, n)| {
+                let name = self.name_of(*addr);
+                if name.is_empty() {
+                    format!("{addr:#x}  {n}")
+                } else {
+                    format!("{addr:#x}  {n}  {name}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn profile_time_text(&self) -> String {
+        if self.exec_time.is_empty() {
+            return "no profile yet. step or run to record executed instructions".into();
+        }
+        let mut rows: Vec<(u64, u128)> = self.exec_time.iter().map(|(addr, time)| (*addr, *time)).collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows.truncate(40);
+        rows.iter()
+            .map(|(addr, time)| {
+                let text = self.decode_one(*addr).map(|insn| insn.text).unwrap_or_default();
+                format!("{addr:#x}  {time}  {text}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn hittrace_text(&self) -> String {
@@ -2503,7 +3976,47 @@ impl Inner {
                         }
                         comment.push_str(&note);
                     }
+                    if matches!(d.flow, Flow::Cond | Flow::Branch) {
+                        if !comment.is_empty() {
+                            comment.push(' ');
+                        }
+                        let dir = if target < d.addr { "back" } else { "forward" };
+                        comment.push_str(&format!("arrow {dir} {target:#x}"));
+                    }
+                    if d.flow == Flow::Cond && target < d.addr {
+                        if !comment.is_empty() {
+                            comment.push(' ');
+                        }
+                        comment.push_str(&format!("loop {target:#x}-{:#x}", d.next));
+                    }
+                } else if d.flow == Flow::Call {
+                    if comment.is_empty() {
+                        comment = "Arg1 Arg2".into();
+                    }
                 }
+                if let Some(name) = self.constant_symbol(&d.text) {
+                    if !comment.is_empty() {
+                        comment.push(' ');
+                    }
+                    comment.push_str(&format!("offset {name}"));
+                }
+                if d.text.to_ascii_lowercase().starts_with("ret ") {
+                    let imm = d.text.split_whitespace().nth(1).unwrap_or("");
+                    if !imm.is_empty() && imm.chars().all(|c| c.is_ascii_hexdigit()) {
+                        comment = format!("RETN {imm}");
+                    }
+                }
+                let patched = self.patches.iter().any(|patch| {
+                    d.addr < patch.addr.saturating_add(patch.current.len() as u64) && d.addr.saturating_add(d.bytes.len() as u64) > patch.addr
+                });
+                let class = insn_class(d.flow, &d.text, self.bps.iter().any(|b| b.enabled && b.addr == d.addr), patched);
+                let gutter = if d.flow == Flow::Cond && d.target.is_some_and(|t| t < d.addr) {
+                    "loop"
+                } else if matches!(d.flow, Flow::Cond | Flow::Branch) {
+                    if d.target.is_some_and(|t| t < d.addr) { "back" } else { "forward" }
+                } else {
+                    ""
+                };
                 let source = symbols::source_line(&self.modules, d.addr).unwrap_or_default();
                 InsnView {
                     addr: d.addr,
@@ -2518,6 +4031,8 @@ impl Inner {
                     hits: self.exec_hits.get(&d.addr).copied().unwrap_or(0),
                     proven: self.proven.contains_key(&d.addr),
                     bookmark: self.bookmarks.contains(&d.addr),
+                    class: class.into(),
+                    gutter: gutter.into(),
                 }
             })
             .collect())
@@ -2786,11 +4301,100 @@ impl Inner {
         )
         .ok_or_else(|| err("no instruction"))?;
         if let Some(called) = text.strip_prefix("calls ") {
-            if let Some(proto) = crate::apilib::prototype(called) {
+            let name = called.split_whitespace().next().unwrap_or(called);
+            if let Some(proto) = crate::apilib::prototype(name) {
                 text = format!("calls {proto}");
             }
         }
+        if let Some(args) = self.call_arg_text() {
+            text.push(' ');
+            text.push_str(&args);
+        }
         Ok(text)
+    }
+
+    /// Argument values at a `call`, from the System V registers and the stack slots above them.
+    fn call_arg_text(&self) -> Option<String> {
+        let regs = self.regs.as_ref()?;
+        let insn = self.decode_one(regs.rip).ok()?;
+        if insn.flow != Flow::Call {
+            return None;
+        }
+        let target = insn.target?;
+        let count = self.callee_arity(target);
+        if count == 0 {
+            return None;
+        }
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut parts = Vec::new();
+        for index in 0..count.min(8) {
+            if index < 6 {
+                let name = NAMES[index];
+                let value = regs.get(name).unwrap_or(0);
+                parts.push(format!("{name}={value:#x}"));
+            } else {
+                let addr = regs.rsp.wrapping_add((index - 6) as u64 * 8);
+                let value = self.read_u64(addr).unwrap_or(0);
+                let label = if index == 6 { "[rsp]".to_string() } else { format!("[rsp+{:#x}]", (index - 6) * 8) };
+                parts.push(format!("{label}={value:#x}"));
+            }
+        }
+        Some(parts.join(" "))
+    }
+
+    fn callee_arity(&self, target: u64) -> usize {
+        let Some(module) = self.modules.iter().find(|module| module.contains(target)) else {
+            return 0;
+        };
+        if module.name.starts_with('[') {
+            return 0;
+        }
+        let pc = target.wrapping_sub(module.bias);
+        let Ok(data) = std::fs::read(&module.name) else { return 0 };
+        let Ok(obj) = object::File::parse(&*data) else { return 0 };
+        dwarf_arity(&obj, pc)
+    }
+
+    fn has_location_list(&self, func: &str, var: &str) -> Result<bool> {
+        let addr = symbols::find_name(&self.modules, func).ok_or_else(|| err(format!("no {func}")))?;
+        let module = self.modules.iter().find(|module| module.contains(addr)).ok_or_else(|| err("no module"))?;
+        let data = std::fs::read(&module.name).map_err(|e| err(e.to_string()))?;
+        let obj = object::File::parse(&*data).map_err(|e| err(e.to_string()))?;
+        Ok(dwarf_location_is_list(&obj, func, var))
+    }
+
+    /// Chunks in the glibc main heap. The size is the usable length, which is the
+    /// chunk's size word minus that word itself. The low three flag bits are not part of the length.
+    fn heap_text(&self) -> Result<String> {
+        let maps = self.target.as_ref().ok_or_else(|| err("no process"))?.maps()?;
+        let mut out = String::new();
+        let mut count = 0usize;
+        for region in &maps {
+            if region.path != "[heap]" {
+                continue;
+            }
+            let mut chunk = region.start;
+            while chunk.saturating_add(0x20) <= region.end && count < 400 {
+                let Ok(word) = self.read_u64(chunk.saturating_add(8)) else { break };
+                if word & 2 != 0 {
+                    break;
+                }
+                let size = word & !7;
+                if size < 0x20 || size % 16 != 0 || chunk.saturating_add(size) > region.end {
+                    break;
+                }
+                let user = chunk.saturating_add(16);
+                let usable = size - 8;
+                out.push_str(&format!("chunk {user:#x} size {usable:#x}\n"));
+                count += 1;
+                chunk = chunk.saturating_add(size);
+            }
+        }
+        if out.is_empty() {
+            Ok("no heap".into())
+        } else {
+            Ok(out)
+        }
     }
 
     fn locals_text(&self) -> Result<String> {
@@ -2807,7 +4411,7 @@ impl Inner {
         let pc = regs.rip.wrapping_sub(module.bias);
         let data = std::fs::read(&module.name).map_err(|e| err(e.to_string()))?;
         let obj = object::File::parse(&*data).map_err(|e| err(e.to_string()))?;
-        let names = dwarf_locals(&obj, pc, cfa, regs.rip, regs.rsp, regs.rbp, |addr, n| {
+        let names = dwarf_locals(&obj, pc, cfa, regs, |addr, n| {
             self.read_vec(addr, n).ok()
         });
         if names.is_empty() {
@@ -2907,6 +4511,56 @@ impl Inner {
         end
     }
 
+    /// Addresses a block must start at: the function entry and every branch target
+    /// inside it. A later block walk stops before the next one of these.
+    fn block_leaders(&self, start: u64, end: u64) -> HashSet<u64> {
+        let mut leaders = HashSet::new();
+        leaders.insert(start);
+        let mut queue = vec![start];
+        let mut seen = HashSet::new();
+        while let Some(addr) = queue.pop() {
+            if !seen.insert(addr) || addr < start || addr >= end {
+                continue;
+            }
+            let mut cursor = addr;
+            for _ in 0..48 {
+                let Ok(insn) = self.decode_one(cursor) else { break };
+                let note = |target: u64, leaders: &mut HashSet<u64>, queue: &mut Vec<u64>| {
+                    if (start..end).contains(&target) && leaders.insert(target) {
+                        queue.push(target);
+                    }
+                };
+                for extra in self.edges_from(cursor) {
+                    note(extra, &mut leaders, &mut queue);
+                }
+                let stop = match insn.flow {
+                    Flow::Cond => {
+                        note(insn.next, &mut leaders, &mut queue);
+                        if let Some(target) = insn.target {
+                            note(target, &mut leaders, &mut queue);
+                        }
+                        true
+                    }
+                    Flow::Branch => {
+                        if let Some(target) = insn.target {
+                            note(target, &mut leaders, &mut queue);
+                        }
+                        true
+                    }
+                    Flow::Return => true,
+                    _ => {
+                        cursor = insn.next;
+                        false
+                    }
+                };
+                if stop || cursor >= end {
+                    break;
+                }
+            }
+        }
+        leaders
+    }
+
     fn edges_from(&self, addr: u64) -> Vec<u64> {
         let mut out = Vec::new();
         for (target, froms) in &self.xrefs {
@@ -2926,14 +4580,116 @@ impl Inner {
         }
     }
 
+    fn define_struct(&mut self, name: &str, spec: Vec<(String, u64, String)>) -> Result<()> {
+        if spec.len() < 2 {
+            return Err(err("a structure needs two fields"));
+        }
+        let mut fields = Vec::new();
+        for (field, offset, kind) in spec {
+            fields.push(self.parse_field(&field, offset, &kind)?);
+        }
+        self.structs.insert(name.to_string(), fields);
+        Ok(())
+    }
+
+    fn parse_field(&self, name: &str, offset: u64, kind: &str) -> Result<SField> {
+        if let Some(other) = kind.strip_prefix('@') {
+            let nested = self.structs.get(other).cloned().ok_or_else(|| err(format!("no structure {other}")))?;
+            return Ok(SField { name: name.to_string(), offset, size: 0, count: 1, nested });
+        }
+        let (size_text, count) = if let Some((size, count)) = kind.split_once('*') {
+            let count: usize = count.parse().map_err(|_| err("array count"))?;
+            if count == 0 || count > 64 {
+                return Err(err("array count is 1..=64"));
+            }
+            (size, count)
+        } else {
+            (kind, 1)
+        };
+        let size: usize = size_text.parse().map_err(|_| err("field size is 1, 2, 4, or 8"))?;
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err(err("field size is 1, 2, 4, or 8"));
+        }
+        Ok(SField { name: name.to_string(), offset, size, count, nested: Vec::new() })
+    }
+
+    fn show_struct(&self, name: &str, addr: u64) -> Result<String> {
+        let fields = self.structs.get(name).ok_or_else(|| err(format!("no structure {name}")))?;
+        let span = fields
+            .iter()
+            .map(|field| field.offset as usize + field_span(field))
+            .max()
+            .unwrap_or(0);
+        if span == 0 || span > 4096 {
+            return Err(err("structure is empty"));
+        }
+        let mem = self.read_vec(addr, span)?;
+        format_struct(fields, &mem)
+    }
+
+    fn hit_decompile(&self, addr: u64) -> Result<String> {
+        let start = self.function_start(addr);
+        let end = self.function_end(start);
+        let mut cursor = start;
+        let mut arms: Option<(u64, u64)> = None;
+        for _ in 0..80 {
+            if cursor >= end {
+                break;
+            }
+            let Ok(insn) = self.decode_one(cursor) else { break };
+            if arms.is_none() && insn.flow == Flow::Cond {
+                if let Some(target) = insn.target {
+                    let fall = insn.next;
+                    if (start..end).contains(&target) && (start..end).contains(&fall) && target != fall {
+                        arms = Some((fall, target));
+                    }
+                }
+            }
+            if matches!(insn.flow, Flow::Return | Flow::Branch) && insn.target.is_none() {
+                break;
+            }
+            cursor = if matches!(insn.flow, Flow::Branch) {
+                break;
+            } else {
+                insn.next
+            };
+        }
+        let Some((fall, target)) = arms else {
+            return Err(err("no conditional with two successors in this function"));
+        };
+        let any = self.exec_hits.keys().any(|rip| *rip >= start && *rip < end);
+        if !any {
+            return Ok("no hit trace".into());
+        }
+        let leaders = self.block_leaders(start, end);
+        let mut order: Vec<u64> = leaders.into_iter().filter(|rip| *rip >= start && *rip < end).collect();
+        order.sort_unstable();
+        let ran = |arm: u64| {
+            let next = order.iter().copied().find(|leader| *leader > arm).unwrap_or(end);
+            self.exec_hits.keys().any(|rip| *rip >= arm && *rip < next)
+        };
+        let mut lines = Vec::new();
+        for arm in [fall, target] {
+            if ran(arm) {
+                lines.push(format!("executed {arm:#x}"));
+            }
+        }
+        if lines.is_empty() {
+            Ok("no hit trace".into())
+        } else {
+            Ok(lines.join("\n"))
+        }
+    }
+
     fn graph_text(&self, addr: u64) -> Result<String> {
         let start = self.function_start(addr);
         let end = self.function_end(start);
-        let mut queue = vec![start];
-        let mut seen = HashSet::new();
+        let leaders = self.block_leaders(start, end);
+        let mut order: Vec<u64> = leaders.iter().copied().collect();
+        order.sort_unstable();
         let mut blocks = Vec::new();
-        while let Some(leader) = queue.pop() {
-            if !seen.insert(leader) || leader < start || leader >= end || blocks.len() >= 48 {
+        for leader in order {
+            if leader < start || leader >= end || blocks.len() >= 48 {
                 continue;
             }
             let mut lines = Vec::new();
@@ -2944,81 +4700,150 @@ impl Inner {
                 let Ok(insn) = self.decode_one(cursor) else { break };
                 lines.push(format!("{cursor:#x}  {}", insn.text));
                 for extra in self.edges_from(cursor) {
-                    if !succ.contains(&extra) {
+                    if (start..end).contains(&extra) && !succ.contains(&extra) {
                         succ.push(extra);
                     }
                 }
-                match insn.flow {
+                let stop = match insn.flow {
                     Flow::Cond => {
-                        if !succ.contains(&insn.next) {
+                        if (start..end).contains(&insn.next) && !succ.contains(&insn.next) {
                             succ.push(insn.next);
                         }
                         if let Some(target) = insn.target {
-                            if !succ.contains(&target) {
+                            if (start..end).contains(&target) && !succ.contains(&target) {
                                 succ.push(target);
                             }
                         }
-                        break;
+                        true
                     }
                     Flow::Branch | Flow::Return => {
                         if let Some(target) = insn.target {
-                            if !succ.contains(&target) {
+                            if (start..end).contains(&target) && !succ.contains(&target) {
                                 succ.push(target);
                             }
                         }
-                        break;
+                        true
                     }
                     Flow::Call => {
                         if let Some(target) = insn.target {
                             calls.push(target);
                         }
                         cursor = insn.next;
+                        false
                     }
-                    _ => cursor = insn.next,
+                    _ => {
+                        cursor = insn.next;
+                        false
+                    }
+                };
+                if stop || cursor >= end {
+                    break;
                 }
-                if cursor >= end {
+                // The next address starts its own block. This instruction stays here once.
+                if leaders.contains(&cursor) {
+                    if !succ.contains(&cursor) {
+                        succ.push(cursor);
+                    }
                     break;
                 }
             }
-            for next in &succ {
-                if *next >= start && *next < end {
-                    queue.push(*next);
-                }
+            if !lines.is_empty() {
+                blocks.push((leader, lines, succ, calls));
             }
-            blocks.push((leader, lines, succ, calls));
         }
         blocks.sort_by_key(|(leader, _, _, _)| *leader);
+        let laid = layout_blocks(&blocks.iter().map(|(leader, _, succ, _)| (*leader, succ.clone())).collect::<Vec<_>>());
         let mut out = format!("procedure {}\n", self.show_addr(start));
         if blocks.is_empty() {
             out.push_str("no blocks\n");
             return Ok(out);
         }
-        for (leader, lines, succ, calls) in blocks {
-            out.push_str(&format!("block {leader:#x}\n"));
+        for (leader, lines, succ, calls) in &blocks {
+            let (x, y) = laid.get(leader).copied().unwrap_or((0, 0));
+            out.push_str(&format!("block {leader:#x} pos {x},{y}\n"));
             for line in lines {
                 out.push_str(&line);
                 out.push('\n');
             }
             for call in calls {
-                out.push_str(&format!("  call {}\n", self.show_addr(call)));
+                out.push_str(&format!("  call {}\n", self.show_addr(*call)));
             }
             for next in succ {
-                out.push_str(&format!("  -> {}\n", self.show_addr(next)));
+                out.push_str(&format!("  edge {leader:#x} -> {next:#x}\n"));
             }
         }
         Ok(out)
     }
 
+    fn imports_text(&self) -> String {
+        let Some(module) = self.program_module() else {
+            return "no module".into();
+        };
+        let mut names: Vec<&str> = module.imports.values().map(String::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            "no imports".into()
+        } else {
+            names.join("\n")
+        }
+    }
+
+    fn exports_text(&self) -> String {
+        let Some(module) = self.program_module() else {
+            return "no module".into();
+        };
+        let imported: HashSet<&str> = module.imports.values().map(String::as_str).collect();
+        let mut names: Vec<&symbols::Sym> = module
+            .symbols
+            .iter()
+            .filter(|sym| !sym.name.is_empty() && !sym.name.contains('.') && !imported.contains(sym.name.as_str()))
+            .collect();
+        names.sort_by(|a, b| a.name.cmp(&b.name).then(a.addr.cmp(&b.addr)));
+        names.dedup_by(|a, b| a.name == b.name);
+        if names.is_empty() {
+            return "no exports".into();
+        }
+        names
+            .iter()
+            .map(|sym| format!("{} {:#x}", sym.name, sym.addr))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn dump_map(&self, addr: u64, path: &Path) -> Result<String> {
+        let region = self
+            .maps
+            .iter()
+            .find(|region| region.contains(addr))
+            .ok_or_else(|| err("address is not mapped"))?;
+        let len = (region.end - region.start) as usize;
+        if len == 0 || len > crate::error::MAX_READ {
+            return Err(err("mapping is too large to dump"));
+        }
+        let start = region.start;
+        let bytes = self.read_vec(start, len)?;
+        std::fs::write(path, &bytes).map_err(|e| err(format!("map dump: {e}")))?;
+        Ok(format!("wrote {len} bytes from {start:#x}"))
+    }
+
     fn thread_info(&self) -> Vec<ThreadInfo> {
         let Some(target) = self.target.as_ref() else { return Vec::new() };
         let current = target.current();
+        let pid = target.pid();
         target
             .thread_ids()
             .into_iter()
-            .map(|tid| ThreadInfo {
-                tid,
-                running: target.is_running(tid),
-                current: tid == current,
+            .map(|tid| {
+                let running = target.is_running(tid);
+                ThreadInfo {
+                    tid,
+                    running,
+                    current: tid == current,
+                    priority: task_priority(pid, tid),
+                    suspended: !running,
+                    fs_base: target.fs_base(tid).unwrap_or(0),
+                }
             })
             .collect()
     }
@@ -3194,6 +5019,37 @@ impl Inner {
         Ok(out)
     }
 
+    /// Each chain is outermost pointer first and ends at `target`.
+    /// `[grip, hold, slot, box]` means `[grip] == hold`, `[hold] == slot`, `[slot] == box`.
+    fn pointer_chains(&self, target: u64, depth: u8) -> Result<Vec<Vec<u64>>> {
+        let depth = depth.clamp(1, 6);
+        let mut level = vec![vec![target]];
+        for _ in 0..depth {
+            let mut next = Vec::new();
+            for chain in &level {
+                let head = chain[0];
+                for slot in self.find_qwords(head)?.into_iter().take(8) {
+                    let mut longer = Vec::with_capacity(chain.len() + 1);
+                    longer.push(slot);
+                    longer.extend_from_slice(chain);
+                    next.push(longer);
+                    if next.len() >= 32 {
+                        break;
+                    }
+                }
+                if next.len() >= 32 {
+                    break;
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        let want = depth as usize + 1;
+        Ok(level.into_iter().filter(|chain| chain.len() == want).collect())
+    }
+
     fn find_qwords(&self, target: u64) -> Result<Vec<u64>> {
         let mut found = Vec::new();
         let needle = target.to_le_bytes();
@@ -3227,6 +5083,7 @@ impl Inner {
         self.xrefs.clear();
         self.funcs.clear();
         self.strings.clear();
+        self.recursive.clear();
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut insns = 0usize;
         let mut switch_cases = 0usize;
@@ -3243,6 +5100,9 @@ impl Inner {
                     self.add_xref(target, insn.addr);
                     if insn.flow == Flow::Call {
                         self.funcs.insert(target);
+                        if self.function_start(insn.addr) == self.function_start(target) {
+                            self.recursive.insert(self.function_start(target));
+                        }
                     }
                 }
                 if insns >= 200_000 {
@@ -3308,12 +5168,163 @@ impl Inner {
                 }
             }
         }
+        let recursive = self
+            .recursive
+            .iter()
+            .map(|addr| self.name_of(*addr))
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         Ok(format!(
-            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases",
+            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, recursive {recursive}",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
         ))
+    }
+
+    fn limits(&self, addr: u64) -> String {
+        let start = self.function_start(addr);
+        let end = self.function_end(start);
+        format!("{start:#x} {end:#x}")
+    }
+
+    fn call_tree(&self, addr: u64) -> String {
+        let mut out = String::new();
+        let mut seen = HashSet::new();
+        self.walk_calls(self.function_start(addr), 0, &mut seen, &mut out);
+        if out.is_empty() {
+            "no calls".into()
+        } else {
+            out
+        }
+    }
+
+    fn walk_calls(&self, addr: u64, depth: usize, seen: &mut HashSet<u64>, out: &mut String) {
+        if depth > 6 || !seen.insert(addr) {
+            return;
+        }
+        let name = self.name_of(addr);
+        out.push_str(&format!("{:indent$}{name} {addr:#x}\n", "", indent = depth * 2));
+        let end = self.function_end(addr);
+        let mut cursor = addr;
+        let mut calls = Vec::new();
+        for _ in 0..96 {
+            if cursor >= end {
+                break;
+            }
+            let Ok(insn) = self.decode_one(cursor) else { break };
+            if insn.flow == Flow::Call {
+                if let Some(target) = insn.target {
+                    calls.push(self.function_start(target));
+                }
+            }
+            if matches!(insn.flow, Flow::Return | Flow::Branch) {
+                break;
+            }
+            cursor = insn.next;
+        }
+        for target in calls {
+            self.walk_calls(target, depth + 1, seen, out);
+        }
+    }
+
+    fn keep_ref(&mut self, addr: u64) {
+        if !self.kept_refs.contains(&addr) {
+            self.kept_refs.push(addr);
+        }
+    }
+
+    fn refs_text(&self) -> Result<String> {
+        if self.kept_refs.is_empty() {
+            return Ok("no references".into());
+        }
+        let mut out = String::new();
+        for addr in &self.kept_refs {
+            if let Some(froms) = self.xrefs.get(addr) {
+                for from in froms {
+                    out.push_str(&format!("code {from:#x} -> {addr:#x}\n"));
+                }
+            }
+            let mut needles = vec![addr.to_le_bytes()];
+            if let Some(module) = self.modules.iter().find(|module| module.contains(*addr)) {
+                let offset = addr.wrapping_sub(module.bias);
+                if offset != *addr {
+                    needles.push(offset.to_le_bytes());
+                }
+            }
+            for needle in needles {
+                for hit in self.search_mem(&needle, 16)? {
+                    if hit != *addr {
+                        out.push_str(&format!("const {hit:#x} -> {addr:#x}\n"));
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            Ok("no references".into())
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn signatures(&self) -> Result<String> {
+        let mut out = String::new();
+        for (name, bytes) in SIGNATURES {
+            for addr in self.search_mem(bytes, 16)? {
+                out.push_str(&format!("{name} {addr:#x}\n"));
+            }
+        }
+        if out.is_empty() {
+            Ok("no signature".into())
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn constant_symbol(&self, text: &str) -> Option<String> {
+        let lower = text.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_hexdigit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let end = i;
+                if i < bytes.len() && bytes[i] == b'h' {
+                    i += 1;
+                }
+                let hex = &lower[start..end];
+                if hex.len() >= 3 {
+                    if let Ok(value) = u64::from_str_radix(hex, 16) {
+                        if let Some(name) = self.exact_symbol(value).or_else(|| self.symbol_by_offset(value)) {
+                            return Some(name);
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
+    fn exact_symbol(&self, addr: u64) -> Option<String> {
+        self.modules.iter().find_map(|module| {
+            module.symbols.iter().find(|sym| sym.addr == addr && !sym.name.is_empty()).map(|sym| sym.name.clone())
+        })
+    }
+
+    fn symbol_by_offset(&self, offset: u64) -> Option<String> {
+        self.modules.iter().find_map(|module| {
+            module
+                .symbols
+                .iter()
+                .find(|sym| !sym.name.is_empty() && sym.addr.wrapping_sub(module.bias) == offset)
+                .map(|sym| sym.name.clone())
+        })
     }
 
     fn apply_freezes(&mut self) -> Result<()> {
@@ -3358,6 +5369,7 @@ impl Inner {
             breakpoints,
             watches: self.watches.clone(),
             bookmarks,
+            note: self.note.clone(),
         }
     }
 
@@ -3391,6 +5403,7 @@ impl Inner {
             }
         }
         self.apply_bookmarks(&session.bookmarks);
+        self.note = session.note;
         self.apply_pending();
         self.log_line(format!("session loaded from {}", path.display()));
         Ok(())
@@ -3408,9 +5421,9 @@ impl Inner {
                 "soft" => self
                     .add_soft(addr, bp.condition.clone(), bp.log_only, bp.log_text.clone(), false, bp.once)
                     .is_ok(),
-                "hw exec" => self.add_hw(addr, Kind::HwExec, bp.len.max(1)).is_ok(),
-                "hw write" => self.add_hw(addr, Kind::HwWrite, bp.len.max(1)).is_ok(),
-                "hw access" => self.add_hw(addr, Kind::HwAccess, bp.len.max(1)).is_ok(),
+                "hw exec" => self.add_hw(addr, Kind::HwExec, bp.len.max(1), 0).is_ok(),
+                "hw write" => self.add_hw(addr, Kind::HwWrite, bp.len.max(1), 0).is_ok(),
+                "hw access" => self.add_hw(addr, Kind::HwAccess, bp.len.max(1), 0).is_ok(),
                 "page write" => self.add_page(addr, bp.len.max(1), false).is_ok(),
                 "page access" => self.add_page(addr, bp.len.max(1), true).is_ok(),
                 _ => false,
@@ -3421,6 +5434,27 @@ impl Inner {
         }
         self.pending_bps = keep;
     }
+}
+
+fn seq_text(text: &str, extra: &str) -> String {
+    if extra.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}  {extra}")
+    }
+}
+
+fn decode_at(buf: &[u8], base: u64, addr: u64) -> Option<disasm::Decoded> {
+    let off = addr.checked_sub(base)? as usize;
+    if off >= buf.len() {
+        return None;
+    }
+    disasm::disassemble(&buf[off..], addr, 1, 64).into_iter().next()
+}
+
+fn row_addr(row: &str) -> Option<u64> {
+    let token = row.split_whitespace().next()?;
+    u64::from_str_radix(token.trim_start_matches("0x"), 16).ok()
 }
 
 fn asm_match(hay: &str, query: &str) -> bool {
@@ -3434,7 +5468,21 @@ fn asm_match(hay: &str, query: &str) -> bool {
     if word != mnem {
         return false;
     }
-    rest.is_empty() || hay.contains(rest)
+    if rest.is_empty() || rest == "?" {
+        return true;
+    }
+    let Some(hay_rest) = hay.split_once(char::is_whitespace).map(|(_, rest)| rest.trim()) else {
+        return false;
+    };
+    if !rest.contains(',') && !rest.split_whitespace().any(|part| part == "?") {
+        return hay.contains(rest);
+    }
+    let query_ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let hay_ops: Vec<&str> = hay_rest.split(',').map(str::trim).collect();
+    if query_ops.len() != hay_ops.len() {
+        return false;
+    }
+    query_ops.iter().zip(hay_ops).all(|(want, have)| *want == "?" || have.contains(want))
 }
 
 fn reg_delta(prev: &RegSet, now: &RegSet) -> String {
@@ -3496,9 +5544,7 @@ fn dwarf_locals(
     obj: &object::File,
     pc: u64,
     cfa: u64,
-    rip: u64,
-    rsp: u64,
-    rbp: u64,
+    regs: &RegSet,
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> Vec<String> {
     use gimli::{AttributeValue, EndianSlice, LittleEndian, SectionId};
@@ -3578,10 +5624,10 @@ fn dwarf_locals(
             let Ok(name) = dwarf.attr_string(&unit, name_attr.value()) else { continue };
             let Ok(name) = name.to_string() else { continue };
             let name = name.to_string();
-            let Ok(Some(AttributeValue::Exprloc(expr))) = entry.attr_value(gimli::DW_AT_location) else {
+            let Ok(Some(loc_attr)) = entry.attr_value(gimli::DW_AT_location) else {
                 continue;
             };
-            let Some(value) = eval_local(&expr, unit.encoding(), cfa, rip, rsp, rbp, &read, type_len(&unit, entry)) else {
+            let Some(value) = local_value(&dwarf, &unit, loc_attr, pc, cfa, regs, &read, type_len(&unit, entry)) else {
                 continue;
             };
             found.push(format!("{name} = {value:#x}"));
@@ -3614,13 +5660,33 @@ fn type_len(unit: &gimli::Unit<gimli::EndianSlice<gimli::LittleEndian>>, entry: 
     8
 }
 
+fn local_value(
+    dwarf: &gimli::Dwarf<gimli::EndianSlice<gimli::LittleEndian>>,
+    unit: &gimli::Unit<gimli::EndianSlice<gimli::LittleEndian>>,
+    loc_attr: gimli::AttributeValue<gimli::EndianSlice<gimli::LittleEndian>>,
+    pc: u64,
+    cfa: u64,
+    regs: &RegSet,
+    read: &impl Fn(u64, usize) -> Option<Vec<u8>>,
+    len: usize,
+) -> Option<u64> {
+    if let gimli::AttributeValue::Exprloc(expr) = loc_attr {
+        return eval_local(&expr, unit.encoding(), cfa, regs, read, len);
+    }
+    let mut locs = dwarf.attr_locations(unit, loc_attr).ok()??;
+    while let Ok(Some(piece)) = locs.next() {
+        if pc >= piece.range.begin && pc < piece.range.end {
+            return eval_local(&piece.data, unit.encoding(), cfa, regs, read, len);
+        }
+    }
+    None
+}
+
 fn eval_local(
     expr: &gimli::Expression<gimli::EndianSlice<gimli::LittleEndian>>,
     encoding: gimli::Encoding,
     cfa: u64,
-    rip: u64,
-    rsp: u64,
-    rbp: u64,
+    regs: &RegSet,
     read: &impl Fn(u64, usize) -> Option<Vec<u8>>,
     len: usize,
 ) -> Option<u64> {
@@ -3632,7 +5698,7 @@ fn eval_local(
             gimli::EvaluationResult::RequiresFrameBase => ev.resume_with_frame_base(cfa).ok()?,
             gimli::EvaluationResult::RequiresCallFrameCfa => ev.resume_with_call_frame_cfa(cfa).ok()?,
             gimli::EvaluationResult::RequiresRegister { register, .. } => {
-                let value = dwarf_reg(register.0, rip, rsp, rbp)?;
+                let value = reg_value(register.0, regs)?;
                 ev.resume_with_register(gimli::Value::Generic(value)).ok()?
             }
             _ => return None,
@@ -3641,7 +5707,7 @@ fn eval_local(
     let piece = ev.result().into_iter().next()?;
     let addr = match piece.location {
         gimli::Location::Address { address } => address,
-        gimli::Location::Register { register } => return dwarf_reg(register.0, rip, rsp, rbp),
+        gimli::Location::Register { register } => return reg_value(register.0, regs),
         gimli::Location::Value { value } => {
             return match value {
                 gimli::Value::Generic(v) => Some(v),
@@ -3659,6 +5725,176 @@ fn eval_local(
     let n = bytes.len().min(8);
     tmp[..n].copy_from_slice(&bytes[..n]);
     Some(u64::from_le_bytes(tmp))
+}
+
+fn reg_value(reg: u16, regs: &RegSet) -> Option<u64> {
+    Some(match reg {
+        0 => regs.rax,
+        1 => regs.rdx,
+        2 => regs.rcx,
+        3 => regs.rbx,
+        4 => regs.rsi,
+        5 => regs.rdi,
+        6 => regs.rbp,
+        7 => regs.rsp,
+        8 => regs.r8,
+        9 => regs.r9,
+        10 => regs.r10,
+        11 => regs.r11,
+        12 => regs.r12,
+        13 => regs.r13,
+        14 => regs.r14,
+        15 => regs.r15,
+        16 => regs.rip,
+        _ => return None,
+    })
+}
+
+struct DwarfFile {
+    owned: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl DwarfFile {
+    fn load(obj: &object::File) -> Self {
+        use object::{Object, ObjectSection};
+        let mut owned = Vec::new();
+        for name in [
+            ".debug_abbrev",
+            ".debug_addr",
+            ".debug_aranges",
+            ".debug_info",
+            ".debug_line",
+            ".debug_line_str",
+            ".debug_loc",
+            ".debug_loclists",
+            ".debug_ranges",
+            ".debug_rnglists",
+            ".debug_str",
+            ".debug_str_offsets",
+            ".debug_types",
+        ] {
+            let bytes = obj
+                .section_by_name(name)
+                .and_then(|section| section.uncompressed_data().ok())
+                .map(|bytes| bytes.into_owned())
+                .unwrap_or_default();
+            owned.push((name, bytes));
+        }
+        Self { owned }
+    }
+
+    fn with<T>(&self, body: impl FnOnce(&gimli::Dwarf<gimli::EndianSlice<'_, gimli::LittleEndian>>) -> T) -> Option<T> {
+        use gimli::{EndianSlice, LittleEndian, SectionId};
+        let slice = |name: &str| -> EndianSlice<'_, LittleEndian> {
+            let bytes = self.owned.iter().find(|(n, _)| *n == name).map(|(_, b)| b.as_slice()).unwrap_or(b"");
+            EndianSlice::new(bytes, LittleEndian)
+        };
+        let dwarf = gimli::Dwarf::load(|id: SectionId| -> std::result::Result<_, gimli::Error> {
+            Ok(slice(id.name()))
+        }).ok()?;
+        Some(body(&dwarf))
+    }
+}
+
+fn dwarf_arity(obj: &object::File, pc: u64) -> usize {
+    use gimli::AttributeValue;
+    let file = DwarfFile::load(obj);
+    let Some(count) = file.with(|dwarf| {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else { continue };
+        let mut entries = unit.entries();
+        let mut depth = 0isize;
+        let mut func_depth = None;
+        let mut count = 0usize;
+        while let Ok(Some((delta, entry))) = entries.next_dfs() {
+            depth += delta;
+            if func_depth.is_none() {
+                if entry.tag() != gimli::DW_TAG_subprogram {
+                    continue;
+                }
+                let low = match entry.attr_value(gimli::DW_AT_low_pc) {
+                    Ok(Some(AttributeValue::Addr(addr))) => addr,
+                    _ => continue,
+                };
+                let high = match entry.attr_value(gimli::DW_AT_high_pc) {
+                    Ok(Some(AttributeValue::Addr(addr))) => addr,
+                    Ok(Some(AttributeValue::Udata(n))) => low.wrapping_add(n),
+                    _ => continue,
+                };
+                if pc < low || pc >= high {
+                    continue;
+                }
+                func_depth = Some(depth);
+                continue;
+            }
+            if depth <= func_depth.unwrap_or(0) {
+                return count;
+            }
+            if depth == func_depth.unwrap_or(0) + 1 && entry.tag() == gimli::DW_TAG_formal_parameter {
+                count += 1;
+            }
+        }
+        if func_depth.is_some() {
+            return count;
+        }
+    }
+    0
+    }) else {
+        return 0;
+    };
+    count
+}
+
+fn dwarf_location_is_list(obj: &object::File, func: &str, var: &str) -> bool {
+    use gimli::AttributeValue;
+    let file = DwarfFile::load(obj);
+    file.with(|dwarf| {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else { continue };
+        let mut entries = unit.entries();
+        let mut depth = 0isize;
+        let mut func_depth = None;
+        while let Ok(Some((delta, entry))) = entries.next_dfs() {
+            depth += delta;
+            if func_depth.is_none() {
+                if entry.tag() != gimli::DW_TAG_subprogram {
+                    continue;
+                }
+                let Ok(Some(name_attr)) = entry.attr(gimli::DW_AT_name) else { continue };
+                let Ok(name) = dwarf.attr_string(&unit, name_attr.value()) else { continue };
+                let Ok(name) = name.to_string() else { continue };
+                if name != func {
+                    continue;
+                }
+                func_depth = Some(depth);
+                continue;
+            }
+            if depth <= func_depth.unwrap_or(0) {
+                break;
+            }
+            if depth != func_depth.unwrap_or(0) + 1 {
+                continue;
+            }
+            if entry.tag() != gimli::DW_TAG_formal_parameter && entry.tag() != gimli::DW_TAG_variable {
+                continue;
+            }
+            let Ok(Some(name_attr)) = entry.attr(gimli::DW_AT_name) else { continue };
+            let Ok(name) = dwarf.attr_string(&unit, name_attr.value()) else { continue };
+            let Ok(name) = name.to_string() else { continue };
+            if name != var {
+                continue;
+            }
+            let Ok(Some(loc)) = entry.attr_value(gimli::DW_AT_location) else { continue };
+            if matches!(loc, AttributeValue::Exprloc(_)) {
+                return false;
+            }
+            return dwarf.attr_locations_offset(&unit, loc).ok().flatten().is_some();
+        }
+    }
+    false
+    }).unwrap_or(false)
 }
 
 fn dwarf_reg(reg: u16, rip: u64, rsp: u64, rbp: u64) -> Option<u64> {
@@ -3685,6 +5921,138 @@ fn recover_reg(
     }
 }
 
+fn parse_table_value(text: &str) -> Result<u64> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("0n") {
+        return rest.parse::<u64>().map_err(|_| err("table value"));
+    }
+    let hex = text.trim_start_matches("0x");
+    u64::from_str_radix(hex, 16).map_err(|_| err("table value"))
+}
+
+fn prot_bits(spec: &str) -> Result<i32> {
+    let spec = spec.trim().to_ascii_lowercase();
+    if spec.is_empty() {
+        return Err(err("prot is rwx"));
+    }
+    if spec.bytes().all(|b| b.is_ascii_digit()) {
+        return spec.parse::<i32>().map_err(|_| err("prot is rwx"));
+    }
+    let mut prot = 0;
+    for c in spec.chars() {
+        match c {
+            'r' => prot |= 1,
+            'w' => prot |= 2,
+            'x' => prot |= 4,
+            '-' => {}
+            _ => return Err(err("prot is rwx")),
+        }
+    }
+    Ok(prot)
+}
+
+fn is_shared_object(name: &str) -> bool {
+    let Some((_, tail)) = name.split_once(".so") else {
+        return false;
+    };
+    tail.is_empty() || (tail.starts_with('.') && tail[1..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn elf_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == *b"\x7fELF"
+}
+
+fn insn_class(flow: Flow, text: &str, is_bp: bool, patched: bool) -> &'static str {
+    if is_bp {
+        "breakpoint"
+    } else if patched {
+        "patched"
+    } else if flow == Flow::Call {
+        "call"
+    } else if matches!(flow, Flow::Cond | Flow::Branch) {
+        "jump"
+    } else if text_has_immediate(text) {
+        "const"
+    } else {
+        "plain"
+    }
+}
+
+fn text_has_immediate(text: &str) -> bool {
+    text.split(|c: char| c == ',' || c == ' ')
+        .any(|part| {
+            let part = part.trim();
+            let hex = part.strip_suffix('h').unwrap_or(part);
+            hex.len() >= 2 && hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c.is_ascii_digit())
+        })
+}
+
+fn format_struct(fields: &[SField], mem: &[u8]) -> Result<String> {
+    let mut out = String::new();
+    walk_fields(fields, mem, 0, "", &mut out)?;
+    Ok(out)
+}
+
+fn field_span(field: &SField) -> usize {
+    if !field.nested.is_empty() {
+        nested_size(&field.nested) * field.count.max(1)
+    } else {
+        field.size * field.count.max(1)
+    }
+}
+
+fn nested_size(fields: &[SField]) -> usize {
+    fields.iter().map(|field| field.offset as usize + field_span(field)).max().unwrap_or(0)
+}
+
+fn walk_fields(fields: &[SField], mem: &[u8], base: usize, prefix: &str, out: &mut String) -> Result<()> {
+    for field in fields {
+        let name = if prefix.is_empty() { field.name.clone() } else { format!("{prefix}.{}", field.name) };
+        if !field.nested.is_empty() {
+            let stride = nested_size(&field.nested);
+            for i in 0..field.count.max(1) {
+                let label = if field.count > 1 { format!("{name}[{i}]") } else { name.clone() };
+                let at = base + field.offset as usize + i * stride;
+                walk_fields(&field.nested, mem, at, &label, out)?;
+            }
+            continue;
+        }
+        for i in 0..field.count.max(1) {
+            let start = base + field.offset as usize + i * field.size;
+            let end = start + field.size;
+            if end > mem.len() {
+                return Err(err(format!("{name} is past the readable bytes")));
+            }
+            let mut tmp = [0u8; 8];
+            tmp[..field.size].copy_from_slice(&mem[start..end]);
+            let value = u64::from_le_bytes(tmp);
+            let label = if field.count > 1 { format!("{name}[{i}]") } else { name.clone() };
+            out.push_str(&format!("{label} {value:#x}\n"));
+        }
+    }
+    Ok(())
+}
+
+fn layout_blocks(blocks: &[(u64, Vec<u64>)]) -> HashMap<u64, (i32, i32)> {
+    let mut column: HashMap<u64, i32> = HashMap::new();
+    for (addr, succ) in blocks {
+        let mut forward: Vec<u64> = succ.iter().copied().filter(|target| *target > *addr).collect();
+        forward.sort_unstable();
+        forward.dedup();
+        if forward.len() >= 2 {
+            column.insert(forward[0], 0);
+            column.insert(forward[1], 48);
+        }
+    }
+    let mut out = HashMap::new();
+    for (index, (addr, succ)) in blocks.iter().enumerate() {
+        let backward = succ.iter().any(|target| *target <= *addr);
+        let x = column.get(addr).copied().unwrap_or(if backward { 0 } else { 24 });
+        out.insert(*addr, (x, index as i32 * 16));
+    }
+    out
+}
+
 fn reason_text(reason: &StopReason) -> String {
     match reason {
         StopReason::Entry => "entry".into(),
@@ -3695,6 +6063,10 @@ fn reason_text(reason: &StopReason) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::NewModule { name } => format!("new module {name}"),
+        StopReason::Unload { name } => format!("unmapped {name}"),
+        StopReason::Init { addr } => format!("init_array {addr:#x}"),
+        StopReason::Fork => "fork child".into(),
     }
 }
 
@@ -3723,6 +6095,8 @@ const XMM_NAMES: [&str; 16] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
     "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
 ];
+
+const SIGNATURES: &[(&str, &[u8])] = &[("dec_ecx", &[0xff, 0xc9])];
 
 const CORE_CAPS: &[(&str, &str)] = &[
     ("step.in", "core"),
@@ -3760,13 +6134,105 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("pointer.scan", "core"),
     ("session", "core"),
     ("plugin.abi", "core"),
-    ("assemble.full", "open"),
-    ("graph.layout", "open"),
-    ("speedhack", "open"),
+    ("assemble.full", "core"),
+    ("graph.layout", "core"),
+    ("speedhack", "core"),
     ("dwarf.lines", "core"),
-    ("script.lua", "open"),
+    ("script.lua", "core"),
     ("seh", "open"),
     ("handles", "open"),
     ("backend.windows", "open"),
     ("backend.macos", "open"),
 ];
+
+fn task_priority(pid: i32, tid: i32) -> i64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return 0;
+    };
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return 0;
+    };
+    rest.split_whitespace().nth(15).and_then(|word| word.parse().ok()).unwrap_or(0)
+}
+
+/// Addresses present in only one of the two trace texts. Each line is `only <addr>`.
+pub fn compare_trace_text(left: &str, right: &str) -> String {
+    let a = trace_addresses(left);
+    let b = trace_addresses(right);
+    let mut lines = Vec::new();
+    for addr in a.difference(&b) {
+        lines.push(format!("only {addr:#x}"));
+    }
+    for addr in b.difference(&a) {
+        lines.push(format!("only {addr:#x}"));
+    }
+    lines.sort();
+    if lines.is_empty() {
+        "traces match".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn trace_addresses(text: &str) -> BTreeSet<u64> {
+    let mut found = BTreeSet::new();
+    for line in text.lines() {
+        let Some(tok) = line.split_whitespace().next() else { continue };
+        let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+        if let Ok(addr) = u64::from_str_radix(hex, 16) {
+            found.insert(addr);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn two_forward_successors_use_different_columns() {
+        let blocks = vec![
+            (0x100, vec![0x110, 0x120]),
+            (0x110, vec![0x130]),
+            (0x120, vec![0x130]),
+            (0x130, vec![]),
+        ];
+        let laid = layout_blocks(&blocks);
+        assert_ne!(laid[&0x110].0, laid[&0x120].0);
+        let mut seen = HashSet::new();
+        for (addr, succ) in &blocks {
+            assert!(seen.insert(laid[addr]), "shared position");
+            for target in succ {
+                assert!(laid.contains_key(target), "edge {target:#x} is not a block");
+            }
+        }
+    }
+
+    #[test]
+    fn structure_fields_match_the_bytes_at_their_offsets() {
+        let fields = vec![
+            SField { name: "body".into(), offset: 0, size: 0, count: 1, nested: vec![
+                SField { name: "lo".into(), offset: 0, size: 4, count: 1, nested: Vec::new() },
+                SField { name: "hi".into(), offset: 4, size: 4, count: 1, nested: Vec::new() },
+            ]},
+            SField { name: "arr".into(), offset: 8, size: 1, count: 2, nested: Vec::new() },
+        ];
+        let mem = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x01, 0x02];
+        let text = format_struct(&fields, &mem).unwrap();
+        assert!(text.contains("body.lo 0x44332211"), "{text}");
+        assert!(text.contains("body.hi 0x88776655"), "{text}");
+        assert!(text.contains("arr[0] 0x1"), "{text}");
+        assert!(text.contains("arr[1] 0x2"), "{text}");
+    }
+
+    #[test]
+    fn trace_compare_names_an_address_in_only_one_side() {
+        let left = "0x1000  mov eax, 1\n0x1004  ret\n";
+        let right = "0x1000  mov eax, 1\n0x2000  nop\n";
+        let diff = compare_trace_text(left, right);
+        assert!(diff.contains("only 0x1004"), "{diff}");
+        assert!(diff.contains("only 0x2000"), "{diff}");
+        assert!(!diff.contains("0x1000"), "{diff}");
+    }
+}

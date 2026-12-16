@@ -24,6 +24,8 @@ pub struct Session {
     pub watches: Vec<String>,
     #[serde(default)]
     pub bookmarks: Vec<String>,
+    #[serde(default)]
+    pub note: String,
 }
 
 impl Session {
@@ -39,5 +41,24 @@ impl Session {
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(|e| err(e.to_string()))?;
         std::fs::write(path, text).map_err(|e| err(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_without_a_note_loads_empty() {
+        let path = std::env::temp_dir().join(format!("oliverdbg-old-session-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"version":1,"labels":[],"comments":[],"breakpoints":[],"watches":[]}"#,
+        )
+        .unwrap();
+        let session = Session::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(session.note, "");
+        assert!(session.bookmarks.is_empty());
     }
 }

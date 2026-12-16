@@ -78,3 +78,147 @@ __attribute__((noinline)) int trick(int x) {
         : "eax", "cc");
     return x;
 }
+
+/* A backward conditional branch. `used` keeps it without shifting main's lines. */
+__attribute__((noinline, used)) void spin_back(void) {
+    __asm__ volatile(
+        "1:\n\t"
+        "dec %%ecx\n\t"
+        "jne 1b\n\t"
+        ::: "ecx", "cc");
+}
+
+void *dlopen(const char *name, int flags);
+int dlclose(void *handle);
+__attribute__((noinline, used)) void load_extra(void) {
+    dlopen("libm.so.6", 2);
+}
+__attribute__((noinline, used)) void cycle_extra(void) {
+    void *handle = dlopen("libm.so.6", 2);
+    dlclose(handle);
+}
+
+#ifndef CTOR_SO
+#define CTOR_SO "ctor.so"
+#endif
+__attribute__((noinline, used)) void load_ctor(void) {
+    dlopen(CTOR_SO, 2);
+}
+
+/* The fork syscall itself. libc fork is clone and would not be this stop. */
+__attribute__((noinline, used)) void do_fork(void) {
+    __asm__ volatile(
+        "mov $57, %%eax\n\t"
+        "syscall\n\t"
+        ::: "rax", "rcx", "r11", "memory");
+    for (;;)
+        pause();
+}
+
+void *malloc(unsigned long n);
+void *memset(void *s, int c, unsigned long n);
+unsigned char *volatile kept;
+
+__attribute__((noinline, used)) void hold_alloc(void) {
+    kept = malloc(1000);
+    memset(kept, 0x5a, 1000);
+}
+
+__attribute__((noinline, used)) unsigned long take7(
+    unsigned long a, unsigned long b, unsigned long c, unsigned long d,
+    unsigned long e, unsigned long f, unsigned long g) {
+    return a + b + c + d + e + f + g;
+}
+
+__attribute__((noinline, used)) unsigned long pass7(void) {
+    return take7(1, 2, 3, 4, 5, 6, 7);
+}
+
+/* Two different homes for x, so DWARF emits a location list. */
+__attribute__((noinline, used, optimize("O1"))) int loclist(int n) {
+    int x = n + 5;
+    if (n > 0) {
+        x += 2;
+        __asm__ volatile("" : "+r"(x));
+    } else {
+        x += 9;
+        __asm__ volatile("" : "+m"(x));
+    }
+    return x;
+}
+
+uint32_t **volatile hold;
+uint32_t ***volatile grip;
+
+__attribute__((noinline, used)) void link_box(void) {
+    hold = (uint32_t **)&slot;
+    grip = (uint32_t ***)&hold;
+}
+
+__attribute__((noinline, used)) void nap(void) {
+    usleep(20000);
+}
+
+/* Two forward successors. -O0 keeps the compare and the branch. */
+__attribute__((noinline, used)) int recur(int n) {
+    if (n <= 0)
+        return 0;
+    return n + recur(n - 1);
+}
+
+__attribute__((noinline, used)) void use_hit(void) {
+    __asm__ volatile("movabs $hit, %%rax" ::: "rax");
+}
+
+/* Relative byte jump table: not the dword or qword forms. */
+__attribute__((noinline, used)) int swbyte(unsigned n) {
+    __asm__ volatile(
+        "cmp $2, %%edi\n\t"
+        "ja 1f\n\t"
+        "lea 2f(%%rip), %%rdx\n\t"
+        "movzbl (%%rdx,%%rdi,1), %%eax\n\t"
+        "add %%rdx, %%rax\n\t"
+        "jmp *%%rax\n\t"
+        "1:\n\t"
+        "ret\n\t"
+        "2:\n\t"
+        ".byte 0, 1, 2\n\t"
+        ::: "rax", "rdx", "memory");
+    return (int)n;
+}
+
+__attribute__((noinline, used)) int pick(int n) {
+    int v;
+    if (n > 0)
+        v = 11;
+    else
+        v = 22;
+    return v;
+}
+
+__attribute__((noinline, used)) long long take_clock(void) {
+    struct timespec tick;
+    clock_gettime(CLOCK_MONOTONIC, &tick);
+    return (long long)tick.tv_sec * 1000000000LL + tick.tv_nsec;
+}
+
+/* Two raw forks. Each child stops in the pause loop. The parent pauses last. */
+__attribute__((noinline, used)) void two_forks(void) {
+    __asm__ volatile(
+        "mov $57, %%eax\n\t"
+        "syscall\n\t"
+        "test %%rax, %%rax\n\t"
+        "jz 1f\n\t"
+        "mov $57, %%eax\n\t"
+        "syscall\n\t"
+        "test %%rax, %%rax\n\t"
+        "jz 1f\n\t"
+        "2:\n\t"
+        "pause\n\t"
+        "jmp 2b\n\t"
+        "1:\n\t"
+        "3:\n\t"
+        "pause\n\t"
+        "jmp 3b\n\t"
+        ::: "rax", "rcx", "r11", "cc", "memory");
+}

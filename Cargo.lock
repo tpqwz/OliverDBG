@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "oliverdbg"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "addr2line",
  "eframe",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "oliverdbg-view"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "serde",
  "serde_json",

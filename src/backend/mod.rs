@@ -29,4 +29,8 @@ pub enum RawKind {
     Exited(i32),
     Signaled(i32),
     NewThread,
+    /// `PTRACE_EVENT_FORK`. `tid` is the new child.
+    Fork,
+    /// Fork collected under the parent. `tid` is the parent and the value is the child.
+    Child(i32),
 }

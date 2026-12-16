@@ -623,6 +623,7 @@ fn key_code(name: &str) -> Option<egui::Key> {
     Some(match name {
         "F2" => egui::Key::F2,
         "F4" => egui::Key::F4,
+        "F6" => egui::Key::F6,
         "F7" => egui::Key::F7,
         "F8" => egui::Key::F8,
         "F9" => egui::Key::F9,
@@ -746,8 +747,13 @@ extern "C" fn host_text_edit(
     );
     let changed = resp.changed();
     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let tab = id == "cmd"
+        && resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
     app.texts.insert(id, buf);
-    if enter {
+    if tab {
+        3
+    } else if enter {
         1
     } else if changed {
         2
@@ -856,8 +862,8 @@ extern "C" fn host_set_num(user: *mut std::ffi::c_void, key: *const c_char, valu
 }
 
 extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 {
-    let _ = user;
-    let Some(key) = key_code(cstr(name)) else {
+    let physical = oliverdbg::windowset::bound_key(cstr(name), &app(user).prefs);
+    let Some(key) = key_code(&physical) else {
         return 0;
     };
     let ptr = CTX_PTR.with(|c| c.get());
@@ -879,12 +885,14 @@ enum Tab {
     Log,
     Breakpoints,
     Modules,
+    Names,
     Maps,
     Threads,
     Scanner,
     Watches,
     Patches,
     Trace,
+    Profile,
     Graph,
     Decomp,
     CallStack,
@@ -902,12 +910,14 @@ impl Tab {
             Tab::Log => "log",
             Tab::Breakpoints => "breakpoints",
             Tab::Modules => "modules",
+            Tab::Names => "names",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
             Tab::Scanner => "scanner",
             Tab::Watches => "watches",
             Tab::Patches => "patches",
             Tab::Trace => "trace",
+            Tab::Profile => "profile",
             Tab::Graph => "graph",
             Tab::Decomp => "decompile",
             Tab::CallStack => "call stack",
@@ -925,8 +935,9 @@ pub fn run(args: Vec<String>) {
         &format!("OliverDBG {}", env!("CARGO_PKG_VERSION")),
         native,
         Box::new(move |cc| {
-            style(cc);
-            Ok(Box::new(App::new(args)))
+            let prefs = oliverdbg::windowset::read(&oliverdbg::windowset::default_path());
+            apply_style(&cc.egui_ctx, &prefs);
+            Ok(Box::new(App::new(args, prefs)))
         }),
     );
     if let Err(e) = result {
@@ -935,15 +946,83 @@ pub fn run(args: Vec<String>) {
     }
 }
 
-fn style(cc: &eframe::CreationContext<'_>) {
+fn tab_from_name(name: &str) -> Option<Tab> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "disasm" => Tab::Disasm,
+        "source" => Tab::Source,
+        "registers" => Tab::Regs,
+        "hex" => Tab::Hex,
+        "stack" => Tab::Stack,
+        "log" => Tab::Log,
+        "breakpoints" => Tab::Breakpoints,
+        "modules" => Tab::Modules,
+        "names" => Tab::Names,
+        "maps" => Tab::Maps,
+        "threads" => Tab::Threads,
+        "scanner" => Tab::Scanner,
+        "watches" => Tab::Watches,
+        "patches" => Tab::Patches,
+        "trace" => Tab::Trace,
+        "profile" => Tab::Profile,
+        "graph" => Tab::Graph,
+        "decompile" => Tab::Decomp,
+        "callstack" => Tab::CallStack,
+        "caps" => Tab::Caps,
+        _ => return None,
+    })
+}
+
+fn build_dock(prefs: &oliverdbg::windowset::WindowSet) -> DockState<Tab> {
+    let custom: Vec<Tab> = prefs.dock.iter().filter_map(|name| tab_from_name(name)).collect();
+    if custom.is_empty() {
+        default_dock()
+    } else {
+        DockState::new(custom)
+    }
+}
+
+fn default_dock() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Disasm, Tab::Source]);
+    let [left, right] = dock.main_surface_mut().split_right(
+        NodeIndex::root(),
+        0.60,
+        vec![Tab::Regs, Tab::CallStack, Tab::Caps],
+    );
+    let _ = dock
+        .main_surface_mut()
+        .split_below(left, 0.55, vec![Tab::Hex, Tab::Stack, Tab::Log]);
+    let _ = dock.main_surface_mut().split_below(
+        right,
+        0.48,
+        vec![
+            Tab::Watches,
+            Tab::Graph,
+            Tab::Decomp,
+            Tab::Trace,
+            Tab::Profile,
+            Tab::Breakpoints,
+            Tab::Scanner,
+            Tab::Modules,
+            Tab::Names,
+            Tab::Maps,
+            Tab::Threads,
+            Tab::Patches,
+        ],
+    );
+    dock
+}
+
+fn apply_style(ctx: &egui::Context, prefs: &oliverdbg::windowset::WindowSet) {
+    let rgb = prefs.address_rgb;
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(22, 22, 22);
+    visuals.panel_fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     visuals.extreme_bg_color = Color32::from_rgb(16, 16, 16);
-    visuals.window_fill = Color32::from_rgb(22, 22, 22);
+    visuals.window_fill = visuals.panel_fill;
     visuals.override_text_color = Some(Color32::from_rgb(210, 210, 204));
-    cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
-    cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.override_font_id = Some(egui::FontId::monospace(13.0));
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
+    let size = prefs.font_size;
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.override_font_id = Some(egui::FontId::monospace(size));
     });
 }
 
@@ -961,35 +1040,15 @@ struct App {
     proc_dialog: Option<ProcDialog>,
     dec_job: Option<DecJob>,
     disasm_trail: oliverdbg::history::Trail,
+    cmd_history: Vec<String>,
+    cmd_browse: Option<usize>,
+    cmd_draft: String,
+    prefs: oliverdbg::windowset::WindowSet,
 }
 
 impl App {
-    fn new(args: Vec<String>) -> Self {
-        let mut dock = DockState::new(vec![Tab::Disasm, Tab::Source]);
-        let [disasm, _] = dock.main_surface_mut().split_right(
-            NodeIndex::root(),
-            0.74,
-            vec![Tab::Regs, Tab::CallStack, Tab::Caps],
-        );
-        let [_, bottom] =
-            dock.main_surface_mut()
-                .split_below(disasm, 0.58, vec![Tab::Hex, Tab::Stack, Tab::Log]);
-        let _ = dock.main_surface_mut().split_right(
-            bottom,
-            0.55,
-            vec![
-                Tab::Breakpoints,
-                Tab::Scanner,
-                Tab::Watches,
-                Tab::Modules,
-                Tab::Maps,
-                Tab::Threads,
-                Tab::Patches,
-                Tab::Decomp,
-                Tab::Trace,
-                Tab::Graph,
-            ],
-        );
+    fn new(args: Vec<String>, prefs: oliverdbg::windowset::WindowSet) -> Self {
+        let dock = build_dock(&prefs);
         let (loader, view_note) = ViewLoader::open();
         let mut texts = HashMap::new();
         texts.insert("scan_type".into(), "u32".into());
@@ -1010,6 +1069,10 @@ impl App {
             proc_dialog: None,
             dec_job: None,
             disasm_trail: oliverdbg::history::Trail::default(),
+            cmd_history: Vec::new(),
+            cmd_browse: None,
+            cmd_draft: String::new(),
+            prefs,
         };
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
@@ -1021,6 +1084,14 @@ impl App {
             app.run_cmd(&line);
         }
         app
+    }
+
+    fn reload_prefs(&mut self) {
+        let prefs = oliverdbg::windowset::read(&oliverdbg::windowset::default_path());
+        if prefs.dock != self.prefs.dock {
+            self.dock = build_dock(&prefs);
+        }
+        self.prefs = prefs;
     }
 
     fn set_disasm(&mut self, next: String, record: bool) {
@@ -1084,6 +1155,13 @@ impl App {
         if line.is_empty() {
             return String::new();
         }
+        if self.cmd_history.last().map(String::as_str) != Some(line) {
+            self.cmd_history.push(line.to_string());
+            if self.cmd_history.len() > 64 {
+                self.cmd_history.remove(0);
+            }
+        }
+        self.cmd_browse = None;
         if line == "dialog open" {
             self.file_dialog = Some(FileDialog::start(self.start_dir()));
             self.proc_dialog = None;
@@ -1109,6 +1187,7 @@ impl App {
         }
         match self.dbg.command(line) {
             Ok(text) => {
+                self.reload_prefs();
                 if text == "quit" {
                     self.quit = true;
                 }
@@ -1165,6 +1244,8 @@ impl App {
                             "hits": row.hits,
                             "proven": row.proven,
                             "bookmark": row.bookmark,
+                            "class": row.class,
+                            "gutter": row.gutter,
                         }))
                         .collect::<Vec<_>>()),
                     Err(e) => err(e.to_string()),
@@ -1199,6 +1280,7 @@ impl App {
             },
             "log" => serde_json::json!(tail_vec(self.dbg.log(), 400)),
             "trace" => serde_json::json!(tail_vec(self.dbg.trace_lines(), 300)),
+            "profile" => serde_json::json!({"text": self.dbg.profile()}),
             "bps" => serde_json::json!(self
                 .dbg
                 .breakpoints()
@@ -1212,6 +1294,19 @@ impl App {
                     "source": bp.source,
                 }))
                 .collect::<Vec<_>>()),
+            "names" => {
+                let filter = self.texts.get("names_filter").map(|s| s.as_str()).unwrap_or("");
+                serde_json::json!(self
+                    .dbg
+                    .names(filter)
+                    .iter()
+                    .map(|row| serde_json::json!({
+                        "addr": row.addr,
+                        "module": row.module,
+                        "name": row.name,
+                    }))
+                    .collect::<Vec<_>>())
+            }
             "modules" => serde_json::json!(self
                 .dbg
                 .modules()
@@ -1232,7 +1327,7 @@ impl App {
                 .dbg
                 .threads()
                 .iter()
-                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current}))
+                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "suspended": t.suspended, "fs_base": t.fs_base}))
                 .collect::<Vec<_>>()),
             "hits" => {
                 let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
@@ -1282,7 +1377,11 @@ impl App {
                         "current": row.current,
                     })).collect::<Vec<_>>(),
                 }),
-                None => serde_json::json!({"file": "", "rows": []}),
+                None => serde_json::json!({
+                    "file": "",
+                    "rows": [],
+                    "note": self.dbg.source_note(),
+                }),
             },
             "caps" => serde_json::json!(self
                 .dbg
@@ -1361,6 +1460,36 @@ impl App {
         }
     }
 
+    fn browse_commands(&mut self, ctx: &egui::Context) {
+        let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+        let down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+        if up && !self.cmd_history.is_empty() {
+            if self.cmd_browse.is_none() {
+                self.cmd_draft = self.texts.get("cmd").cloned().unwrap_or_default();
+                self.cmd_browse = Some(self.cmd_history.len() - 1);
+            } else if let Some(i) = self.cmd_browse {
+                if i > 0 {
+                    self.cmd_browse = Some(i - 1);
+                }
+            }
+            if let Some(i) = self.cmd_browse {
+                let line = self.cmd_history[i].clone();
+                self.texts.insert("cmd".into(), line);
+            }
+        } else if down {
+            if let Some(i) = self.cmd_browse {
+                if i + 1 >= self.cmd_history.len() {
+                    self.cmd_browse = None;
+                    self.texts.insert("cmd".into(), std::mem::take(&mut self.cmd_draft));
+                } else {
+                    self.cmd_browse = Some(i + 1);
+                    let line = self.cmd_history[i + 1].clone();
+                    self.texts.insert("cmd".into(), line);
+                }
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.take_decompile();
         let decompiling = self.dec_job.is_some();
@@ -1372,7 +1501,9 @@ impl App {
             }
             let _ = self.dbg.apply_freezes();
         }
-        let wait = if self.dbg.is_running() || self.loader.busy() || self.dec_job.is_some() {
+        let wait = if self.dbg.animating() {
+            80
+        } else if self.dbg.is_running() || self.loader.busy() || self.dec_job.is_some() {
             30
         } else {
             300
@@ -1394,6 +1525,7 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let Some(f) = self.loader.table.as_ref().map(|t| t.toolbar) else {
             ui.label(RichText::new(&self.view_note).monospace());
             return;
@@ -1460,6 +1592,10 @@ fn format_stop(stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::NewModule { name } => format!("new module {name}"),
+        StopReason::Unload { name } => format!("unmapped {name}"),
+        StopReason::Init { addr } => format!("init_array {addr:#x}"),
+        StopReason::Fork => "fork child".into(),
     };
     format!(
         "pid {} tid {} rip {:#x} {why}",
@@ -1726,12 +1862,19 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.reload_prefs();
+        apply_style(ctx, &self.prefs);
         if let Some(note) = self.loader.tick() {
             self.view_note = note;
         }
         self.poll(ctx);
+        let focused = ctx.memory(|m| m.has_focus(field_id("cmd")));
+        self.nums.insert("cmd_focus".into(), u64::from(focused));
+        if focused {
+            self.browse_commands(ctx);
+        }
         let _ctx = CtxGuard::set(ctx);
-        if !ctx.memory(|m| m.has_focus(field_id("cmd"))) {
+        if !focused {
             self.call_keys();
         }
         if self.quit {

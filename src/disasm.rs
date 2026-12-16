@@ -10,9 +10,10 @@ pub struct Switch {
     pub default_target: Option<u64>,
 }
 
-/// Jump tables. Two shapes:
-/// a relative dword table (`lea`, `movsxd` scale 4, `add`, `jmp reg`), and
-/// an absolute qword table (`jmp qword ptr [index*8+table]`).
+/// Jump tables. Three shapes:
+/// a relative dword table (`lea`, `movsxd` scale 4, `add`, `jmp reg`),
+/// an absolute qword table (`jmp qword ptr [index*8+table]`), and
+/// a relative byte table (`lea`, `movzx` scale 1, `add`, `jmp reg`).
 /// `read` fills the buffer from that address and returns false if it cannot.
 pub fn switches(bytes: &[u8], base: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> Vec<Switch> {
     let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
@@ -26,7 +27,7 @@ pub fn switches(bytes: &[u8], base: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) 
         }
         if instr.mnemonic() == Mnemonic::Jmp {
             let found = if instr.op_kind(0) == OpKind::Register {
-                match_switch(&recent, &instr, read)
+                match_switch(&recent, &instr, read).or_else(|| match_byte_switch(&recent, &instr, read))
             } else if instr.op_kind(0) == OpKind::Memory {
                 match_abs_switch(&recent, &instr, read)
             } else {
@@ -149,6 +150,61 @@ fn match_abs_switch(
         cases,
         default_target,
     })
+}
+
+/// `movzx` of a byte at `[base+index]`, added to the table, then `jmp reg`.
+fn match_byte_switch(
+    recent: &VecDeque<Instruction>,
+    jmp: &Instruction,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<Switch> {
+    let dest = jmp.op_register(0).full_register();
+    let add = recent.iter().rev().find(|insn| {
+        insn.mnemonic() == Mnemonic::Add
+            && insn.op_kind(0) == OpKind::Register
+            && insn.op_kind(1) == OpKind::Register
+            && insn.op_register(0).full_register() == dest
+    })?;
+    let base_reg = add.op_register(1).full_register();
+    let movzx = recent.iter().rev().find(|insn| {
+        insn.mnemonic() == Mnemonic::Movzx
+            && insn.op_register(0).full_register() == dest
+            && insn.op_kind(1) == OpKind::Memory
+            && insn.memory_index_scale() == 1
+            && insn.memory_base().full_register() == base_reg
+    })?;
+    let index = movzx.memory_index().full_register();
+    let lea = recent.iter().rev().find(|insn| {
+        insn.mnemonic() == Mnemonic::Lea
+            && insn.op_register(0).full_register() == base_reg
+            && insn.memory_base() == Register::RIP
+    })?;
+    let table = lea.ip_rel_memory_address();
+    let cmp = recent.iter().rev().find(|insn| {
+        insn.mnemonic() == Mnemonic::Cmp
+            && insn.op_kind(0) == OpKind::Register
+            && insn.op_register(0).full_register() == index
+            && is_immediate(insn.op_kind(1))
+    })?;
+    let bound = cmp.immediate(1);
+    if bound > 64 {
+        return None;
+    }
+    let mut cases = Vec::with_capacity(bound as usize + 1);
+    for slot in 0..=bound {
+        let mut buf = [0u8; 1];
+        if !read(table.wrapping_add(slot), &mut buf) {
+            return None;
+        }
+        cases.push(table.wrapping_add(buf[0] as u64));
+    }
+    let default_target = recent
+        .iter()
+        .rev()
+        .find(|insn| insn.mnemonic() == Mnemonic::Ja)
+        .map(|insn| insn.near_branch_target())
+        .filter(|target| *target != 0);
+    Some(Switch { at: jmp.ip(), cases, default_target })
 }
 
 fn abs_table(jmp: &Instruction, recent: &VecDeque<Instruction>) -> Option<u64> {
@@ -515,6 +571,40 @@ pub fn constants(bytes: &[u8], ip: u64) -> Vec<u64> {
     out
 }
 
+pub struct LoopSpan {
+    pub at: u64,
+    pub target: u64,
+    /// First address the branch can return to.
+    pub start: u64,
+    /// Address after the branch instruction.
+    pub end: u64,
+}
+
+/// Backward conditional branches. The span runs from the target through the branch.
+pub fn backward_loops(bytes: &[u8], ip: u64) -> Vec<LoopSpan> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    let mut instr = Instruction::default();
+    let mut out = Vec::new();
+    while decoder.can_decode() && out.len() < 64 {
+        decoder.decode_out(&mut instr);
+        if instr.is_invalid() {
+            break;
+        }
+        if instr.flow_control() == FlowControl::ConditionalBranch {
+            let target = instr.near_branch_target();
+            if target != 0 && target < instr.ip() {
+                out.push(LoopSpan {
+                    at: instr.ip(),
+                    target,
+                    start: target,
+                    end: instr.next_ip(),
+                });
+            }
+        }
+    }
+    out
+}
+
 pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Decoded> {
     let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
@@ -570,6 +660,46 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backward_jne_reports_the_span_through_the_branch() {
+        // dec ecx; jne dec
+        let bytes = [0xff, 0xc9, 0x75, 0xfc];
+        let found = backward_loops(&bytes, 0x1000);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].at, 0x1002);
+        assert_eq!(found[0].target, 0x1000);
+        assert_eq!(found[0].start, 0x1000);
+        assert_eq!(found[0].end, 0x1004);
+    }
+
+    #[test]
+    fn intel_text_of_the_forms_main_uses() {
+        fn show(bytes: &[u8]) -> String {
+            disassemble(bytes, 0x1000, 1, 64)
+                .first()
+                .map(|row| row.text.clone())
+                .unwrap_or_default()
+        }
+        assert_eq!(show(&[0xf3, 0x0f, 0x1e, 0xfa]), "endbr64");
+        assert_eq!(show(&[0x48, 0x83, 0xec, 0x10]), "sub rsp,10h");
+        assert_eq!(show(&[0x31, 0xc0]), "xor eax,eax");
+        assert_eq!(show(&[0xb9, 0x00, 0x00, 0x00, 0x00]), "mov ecx,0");
+        assert_eq!(show(&[0x90]), "nop");
+        assert_eq!(show(&[0x55]), "push rbp");
+        assert_eq!(show(&[0x48, 0x89, 0xe5]), "mov rbp,rsp");
+        assert_eq!(show(&[0x48, 0x8d, 0x45, 0xf0]), "lea rax,[rbp-10h]");
+        assert_eq!(
+            show(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00]),
+            "mov rax,fs:[28h]"
+        );
+        assert_eq!(show(&[0xbf, 0x20, 0x4e, 0x00, 0x00]), "mov edi,4E20h");
+        assert_eq!(show(&[0xe9, 0x00, 0x00, 0x00, 0x00]), "jmp 0000000000001005h");
+        assert_eq!(show(&[0x48, 0x89, 0x45, 0xf8]), "mov [rbp-8],rax");
+        assert_eq!(show(&[0xe8, 0x00, 0x00, 0x00, 0x00]), "call 0000000000001005h");
+        assert_eq!(show(&[0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00]), "lea rax,[1007h]");
+        assert_eq!(show(&[0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00]), "mov [1007h],rax");
+    }
+
     use super::*;
 
     #[test]
@@ -657,6 +787,28 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].at, 0x1007);
         assert_eq!(found[0].cases, vec![0x1100, 0x1200, 0x1300]);
+        assert_eq!(found[0].default_target, Some(0x1015));
+    }
+
+    #[test]
+    fn byte_offset_jump_table_lists_each_case() {
+        // cmp edi, 2; ja +0x10; lea rdx, [rip+0xf]; movzx eax, [rdx+rdi];
+        // add rax, rdx; jmp rax
+        let code: &[u8] = &[
+            0x83, 0xff, 0x02, 0x77, 0x10, 0x48, 0x8d, 0x15, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0xb6, 0x04, 0x3a,
+            0x48, 0x01, 0xd0, 0xff, 0xe0,
+        ];
+        let table = 0x101bu64;
+        let offs = [0u8, 2, 4];
+        let found = switches(code, 0x1000, &|addr, buf| {
+            let slot = addr.wrapping_sub(table) as usize;
+            let Some(off) = offs.get(slot) else { return false };
+            buf[0] = *off;
+            true
+        });
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].at, 0x1013);
+        assert_eq!(found[0].cases, vec![table, table + 2, table + 4]);
         assert_eq!(found[0].default_target, Some(0x1015));
     }
 }

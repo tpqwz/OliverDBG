@@ -26,6 +26,11 @@ pub struct Target {
     notes: Vec<String>,
     kill_on_drop: bool,
     break_on_thread: bool,
+    follow_fork: bool,
+    keep_children: bool,
+    children: Vec<i32>,
+    /// Thread-group ids still traced after `pid` switches to a fork child.
+    extra: Vec<i32>,
 }
 
 impl Target {
@@ -116,6 +121,10 @@ impl Target {
             notes: Vec::new(),
             kill_on_drop: true,
             break_on_thread: false,
+            follow_fork: false,
+            keep_children: false,
+            children: Vec::new(),
+            extra: Vec::new(),
         })
     }
 
@@ -169,6 +178,71 @@ impl Target {
     }
     pub fn set_break_on_thread(&mut self, enabled: bool) {
         self.break_on_thread = enabled;
+    }
+
+    pub fn set_follow_fork(&mut self, enabled: bool) {
+        self.follow_fork = enabled;
+    }
+
+    pub fn set_keep_children(&mut self, enabled: bool) {
+        self.keep_children = enabled;
+    }
+
+    pub fn children(&self) -> Vec<i32> {
+        self.children.clone()
+    }
+
+    /// Point register and memory commands at a collected fork child.
+    /// The parent pid stays the target and stays traced.
+    pub fn select_child(&mut self, child: i32) -> Result<()> {
+        if !self.children.contains(&child) {
+            return Err(err(format!("no child {child}")));
+        }
+        let mem_path = CString::new(format!("/proc/{child}/mem")).unwrap();
+        // SAFETY: the path is a NUL-terminated string we just built.
+        let mem = unsafe { libc::open(mem_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if mem < 0 {
+            return Err(err(format!(
+                "open /proc/{child}/mem: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if self.mem >= 0 {
+            unsafe { libc::close(self.mem) };
+        }
+        self.mem = mem;
+        self.threads.insert(child, false);
+        self.current = child;
+        Ok(())
+    }
+
+    /// Point memory and register operations at a fork child. The parent stays
+    /// traced and stopped, and is killed with the child when this target drops.
+    pub fn focus_child(&mut self, child: i32) -> Result<()> {
+        if !self.threads.contains_key(&child) {
+            return Err(err(format!("no child {child}")));
+        }
+        let mem_path = CString::new(format!("/proc/{child}/mem")).unwrap();
+        // SAFETY: the path is a NUL-terminated string we just built.
+        let mem = unsafe { libc::open(mem_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if mem < 0 {
+            return Err(err(format!(
+                "open /proc/{child}/mem: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if self.mem >= 0 {
+            unsafe { libc::close(self.mem) };
+        }
+        self.mem = mem;
+        if self.pid != child && !self.extra.contains(&self.pid) {
+            self.extra.push(self.pid);
+        }
+        self.threads.retain(|&tid, _| tid == child);
+        self.pid = child;
+        self.current = child;
+        self.threads.insert(child, false);
+        Ok(())
     }
 
     pub fn break_on_thread(&self) -> bool {
@@ -248,10 +322,23 @@ impl Target {
         Ok(())
     }
 
+    /// Thread-pointer base of one stopped thread. Does not change `current`.
+    pub fn fs_base(&self, tid: i32) -> Result<u64> {
+        let raw = ptrace::getregs(Pid::from_raw(tid)).map_err(|e| err(format!("getregs {tid}: {e}")))?;
+        Ok(raw.fs_base)
+    }
+
     pub fn regs(&self) -> Result<RegSet> {
         let raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
         let mut regs = from_libc(&raw);
         regs.xmm = read_xmm(self.current)?;
+        regs.st = read_st(self.current)?;
+        if let Ok((fcw, fsw, ftw)) = read_fpu_env(self.current) {
+            regs.fcw = fcw;
+            regs.fsw = fsw;
+            regs.ftw = ftw;
+            regs.fpu_ok = true;
+        }
         Ok(regs)
     }
 
@@ -277,6 +364,10 @@ impl Target {
         raw.eflags = regs.eflags;
         ptrace::setregs(Pid::from_raw(self.current), raw).map_err(|e| err(format!("setregs: {e}")))?;
         write_xmm(self.current, &regs.xmm)?;
+        write_st(self.current, &regs.st)?;
+        if regs.fpu_ok {
+            write_fpu_env(self.current, regs.fcw, regs.fsw, regs.ftw)?;
+        }
         Ok(())
     }
 
@@ -284,6 +375,13 @@ impl Target {
         let text = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
             .map_err(|e| err(format!("maps: {e}")))?;
         Ok(text.lines().filter_map(parse_map_line).collect())
+    }
+
+    pub fn cont_only(&mut self, tid: i32) -> Result<()> {
+        if !self.threads.contains_key(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        self.cont_tid(tid, None)
     }
 
     pub fn cont_all(&mut self, sig: Option<i32>) -> Result<()> {
@@ -420,6 +518,24 @@ impl Target {
             let new = ptrace::getevent(Pid::from_raw(tid)).map_err(|e| err(e.to_string()))? as i32;
             self.threads.insert(new, false);
             let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
+            if ev == libc::PTRACE_EVENT_FORK && self.follow_fork {
+                // The child is stopped already. Collect that stop before reading it.
+                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
+                self.notes.push(format!("fork child {new} from {tid}"));
+                return Ok(Some(RawStop { tid: new, kind: RawKind::Fork }));
+            }
+            if ev == libc::PTRACE_EVENT_FORK && self.keep_children {
+                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
+                self.threads.remove(&new);
+                if !self.children.contains(&new) {
+                    self.children.push(new);
+                }
+                if !self.extra.contains(&new) {
+                    self.extra.push(new);
+                }
+                self.notes.push(format!("child {new}"));
+                return Ok(Some(RawStop { tid, kind: RawKind::Child(new) }));
+            }
             self.sync_hw_tid(new)?;
             self.notes.push(format!("thread {new} created by {tid}"));
             if self.break_on_thread {
@@ -546,6 +662,44 @@ impl Target {
         Ok(())
     }
 
+    pub fn remote_syscall(&mut self, nr: u64, args: [u64; 6]) -> Result<u64> {
+        let gadget = self.syscall_gadget()?;
+        let saved = self.regs()?;
+        let mut next = saved.clone();
+        next.rip = gadget;
+        next.rax = nr;
+        next.rdi = args[0];
+        next.rsi = args[1];
+        next.rdx = args[2];
+        next.r10 = args[3];
+        next.r8 = args[4];
+        next.r9 = args[5];
+        self.set_regs(&next)?;
+        self.clear_dr6(self.current)?;
+        let mut completed = false;
+        let mut result = u64::MAX;
+        for _ in 0..6 {
+            self.step_one(self.current)?;
+            let _ = self.wait(false)?;
+            let now = self.regs()?;
+            if now.rip != gadget {
+                result = now.rax;
+                completed = true;
+                break;
+            }
+        }
+        self.set_regs(&saved)?;
+        self.clear_dr6(self.current)?;
+        if !completed {
+            return Err(err("remote syscall did not finish"));
+        }
+        let signed = result as i64;
+        if signed < 0 && signed > -4096 {
+            return Err(err(format!("syscall {nr} failed ({signed})")));
+        }
+        Ok(result)
+    }
+
     fn syscall_gadget(&mut self) -> Result<u64> {
         if let Some(g) = self.gadget {
             return Ok(g);
@@ -597,8 +751,17 @@ impl Drop for Target {
             self.mem = -1;
         }
         if self.kill_on_drop {
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
-            let _ = waitpid(Pid::from_raw(self.pid), Some(WaitPidFlag::__WALL));
+            let mut pids = vec![self.pid];
+            pids.extend(self.extra.iter().copied());
+            pids.sort_unstable();
+            pids.dedup();
+            for pid in pids {
+                if pid <= 0 {
+                    continue;
+                }
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                let _ = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::__WALL));
+            }
             self.kill_on_drop = false;
         }
     }
@@ -642,7 +805,79 @@ fn from_libc(r: &libc::user_regs_struct) -> RegSet {
         fs_base: r.fs_base,
         gs_base: r.gs_base,
         xmm: [[0u8; 16]; 16],
+        st: [[0u8; 16]; 8],
+        fpu_ok: false,
+        fcw: 0,
+        fsw: 0,
+        ftw: 0,
     }
+}
+
+fn read_st(tid: i32) -> Result<[[u8; 16]; 8]> {
+    let fp = read_fpregs(tid)?;
+    let mut out = [[0u8; 16]; 8];
+    for reg in 0..8 {
+        for word in 0..4 {
+            let value = fp.st_space[reg * 4 + word].to_le_bytes();
+            out[reg][word * 4..word * 4 + 4].copy_from_slice(&value);
+        }
+    }
+    Ok(out)
+}
+
+fn write_st(tid: i32, st: &[[u8; 16]; 8]) -> Result<()> {
+    let mut fp = read_fpregs(tid)?;
+    for reg in 0..8 {
+        for word in 0..4 {
+            let bytes = &st[reg][word * 4..word * 4 + 4];
+            fp.st_space[reg * 4 + word] = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+    }
+    write_fpregs(tid, &fp)
+}
+
+fn read_fpu_env(tid: i32) -> Result<(u16, u16, u16)> {
+    let fp = read_fpregs(tid)?;
+    Ok((fp.cwd, fp.swd, fp.ftw))
+}
+
+fn write_fpu_env(tid: i32, fcw: u16, fsw: u16, ftw: u16) -> Result<()> {
+    let mut fp = read_fpregs(tid)?;
+    fp.cwd = fcw;
+    fp.swd = fsw;
+    fp.ftw = ftw;
+    write_fpregs(tid, &fp)
+}
+
+fn read_fpregs(tid: i32) -> Result<libc::user_fpregs_struct> {
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETFPREGS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            &mut fp as *mut libc::user_fpregs_struct,
+        )
+    };
+    if rc != 0 {
+        return Err(err(format!("getfpregs: {}", std::io::Error::last_os_error())));
+    }
+    Ok(fp)
+}
+
+fn write_fpregs(tid: i32, fp: &libc::user_fpregs_struct) -> Result<()> {
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETFPREGS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            fp as *const libc::user_fpregs_struct as *mut libc::c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(err(format!("setfpregs: {}", std::io::Error::last_os_error())));
+    }
+    Ok(())
 }
 
 fn read_xmm(tid: i32) -> Result<[[u8; 16]; 16]> {

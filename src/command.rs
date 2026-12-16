@@ -1,4 +1,4 @@
-use crate::debugger::{Debugger, Resume, StopInfo, StopReason};
+use crate::debugger::{compare_trace_text, Debugger, Resume, StopInfo, StopReason};
 use crate::error::{err, Result};
 use crate::pattern::Pattern;
 use crate::scan::{self, ScanMode, ValueType};
@@ -47,6 +47,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok("pause requested".into())
         }
         "step" | "si" | "t" | "sti" => resume(dbg, Resume::StepIn),
+        "ai" | "animate" => resume(dbg, Resume::AnimateIn(animate_count(&args)?)),
+        "ao" => resume(dbg, Resume::AnimateOver(animate_count(&args)?)),
         "srcstep" | "ss" => resume(dbg, Resume::Source),
         "srcnext" | "sn" => resume(dbg, Resume::SourceOver),
         "stepover" | "so" | "p" | "sto" => resume(dbg, Resume::StepOver),
@@ -65,22 +67,38 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "bpm" | "whatwrite" => cmd_bpm(dbg, &cmd, &args[1..]),
         "bplog" => cmd_bplog(dbg, line),
         "bc" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
+            let arg = need(&args, 1)?;
+            if arg == "*" {
+                let n = dbg.clear_breakpoints()?;
+                return Ok(format!("cleared {n}"));
+            }
+            let addr = dbg.eval(arg)?;
             dbg.remove_bp_at(addr)?;
             Ok(format!("cleared {addr:#x}"))
         }
         "bl" => Ok(fmt_bps(dbg)),
         "bd" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
+            let arg = need(&args, 1)?;
+            if arg == "*" {
+                let n = dbg.set_all_bp_enabled(false)?;
+                return Ok(format!("disabled {n}"));
+            }
+            let addr = dbg.eval(arg)?;
             dbg.set_bp_enabled(addr, false)?;
             Ok(format!("disabled {addr:#x}"))
         }
         "be" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
+            let arg = need(&args, 1)?;
+            if arg == "*" {
+                let n = dbg.set_all_bp_enabled(true)?;
+                return Ok(format!("enabled {n}"));
+            }
+            let addr = dbg.eval(arg)?;
             dbg.set_bp_enabled(addr, true)?;
             Ok(format!("enabled {addr:#x}"))
         }
         "regs" | "r" => fmt_regs(dbg),
+        "fpu" => Ok(dbg.fpu_text()),
         "flag" => {
             let name = need(&args, 1)?;
             dbg.toggle_flag(name)
@@ -92,8 +110,12 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok(format!("{name} = {value:#x}"))
         }
         "u" | "disasm" => cmd_disasm(dbg, &args[1..]),
+        "listing" => cmd_listing(dbg, &args[1..]),
         "explain" => dbg.explain(),
         "db" => cmd_db(dbg, &args[1..]),
+        "dump" => cmd_dump(dbg, &args[1..]),
+        "elf" => dbg.elf_dump(),
+        "heap" => dbg.heap_text(),
         "eb" => cmd_eb(dbg, &args[1..]),
         "stack" | "d" => {
             let n = opt_usize(&args, 1, 16)?;
@@ -102,18 +124,129 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "callstack" | "k" => fmt_callstack(dbg),
         "locals" => dbg.locals(),
         "modules" | "lm" => Ok(fmt_modules(dbg)),
-        "maps" => Ok(fmt_maps(dbg)),
+        "imports" => Ok(dbg.imports_text()),
+        "exports" => Ok(dbg.exports_text()),
+        "maps" => {
+            let _ = dbg.refresh_maps();
+            Ok(fmt_maps(dbg))
+        }
+        "mapdump" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let path = need(&args, 2)?;
+            dbg.dump_map(addr, Path::new(path))
+        }
         "threads" => Ok(fmt_threads(dbg)),
+        "entrypause" => {
+            let on = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err(err("entrypause on|off")),
+            };
+            dbg.set_entry_pause(on);
+            Ok(if on { "entrypause on".into() } else { "entrypause off".into() })
+        }
+        "children" => match args.get(1).map(String::as_str) {
+            Some("on") => {
+                dbg.set_keep_children(true)?;
+                Ok("children on".into())
+            }
+            Some("off") => {
+                dbg.set_keep_children(false)?;
+                Ok("children off".into())
+            }
+            None => Ok(dbg.child_list()),
+            _ => Err(err("children [on|off]")),
+        },
+        "child" => {
+            let index = need(&args, 1)?.parse::<usize>().map_err(|_| err("child index is not an integer"))?;
+            if index == 0 {
+                return Err(err("child index starts at 1"));
+            }
+            dbg.select_child(index - 1)
+        }
+        "lua" => {
+            let path = need(&args, 1)?;
+            let source = std::fs::read_to_string(path).map_err(|e| err(format!("lua: {e}")))?;
+            crate::lua::run(&source, |line| execute(dbg, line))
+        }
         "threadbreak" => cmd_threadbreak(dbg, &args[1..]),
         "thread" => {
             let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
             dbg.select_thread(tid)?;
             Ok(format!("thread {tid}"))
         }
+        "only" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.only_thread(tid)?;
+            Ok(format!("only {tid}"))
+        }
+        "modbreak" => {
+            let off = args.get(1).is_some_and(|s| s == "off");
+            dbg.set_mod_break(!off)?;
+            Ok(if off { "modbreak off".into() } else { "modbreak on".into() })
+        }
+        "forkfollow" => {
+            let off = args.get(1).is_some_and(|s| s == "off");
+            dbg.set_follow_fork(!off)?;
+            Ok(if off { "forkfollow off".into() } else { "forkfollow on".into() })
+        }
+        "font" | "color" | "shortcut" | "dock" => {
+            let path = crate::windowset::default_path();
+            let mut prefs = crate::windowset::read(&path);
+            let msg = crate::windowset::apply(&mut prefs, line)?;
+            crate::windowset::store(&path, &prefs)?;
+            Ok(msg)
+        }
+        "note" => {
+            if args.len() == 1 {
+                Ok(dbg.note())
+            } else {
+                let text = after_words(line, 1);
+                dbg.set_note(text.trim());
+                Ok(text.trim().to_string())
+            }
+        }
+        "findwrite" | "findaccess" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let cap = if args.len() > 2 {
+                args[2].parse::<u32>().map_err(|_| err("cap is 1..=64"))?
+            } else {
+                8
+            };
+            dbg.find_mem(addr, args[0] == "findaccess", cap)
+        }
+        "mapalloc" => {
+            let len = dbg.eval(need(&args, 1)?)?;
+            let addr = dbg.map_alloc(len)?;
+            Ok(format!("{addr:#x}"))
+        }
+        "mapprot" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let spec = need(&args, 2)?;
+            dbg.map_prot(addr, spec)?;
+            Ok(format!("prot {addr:#x} {spec}"))
+        }
+        "threadstart" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let tid = dbg.start_thread(addr)?;
+            Ok(format!("thread {tid}"))
+        }
         "sym" => {
             let name = need(&args, 1)?;
             let addr = dbg.symbol(name)?;
             Ok(format!("{name} = {addr:#x}"))
+        }
+        "names" => {
+            let filter = after_words(line, 1);
+            let rows = dbg.names(filter.trim());
+            if rows.is_empty() {
+                return Ok("no names".into());
+            }
+            Ok(rows
+                .iter()
+                .map(|row| format!("{:#x}  {}  {}", row.addr, row.module, row.name))
+                .collect::<Vec<_>>()
+                .join("\n"))
         }
         "bm" | "bookmark" => {
             if args.len() == 1 {
@@ -154,11 +287,62 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.remove_watch(expr.trim())?;
             Ok(format!("removed watch {}", expr.trim()))
         }
-        "trace" => {
-            let n = need(&args, 1)?.parse::<u32>().map_err(|_| err("trace count is not an integer"))?;
-            resume(dbg, Resume::Trace(n))
+        "trace" => cmd_trace(dbg, line, &args),
+        "unhit" => {
+            let stop = dbg.run_until_unhit()?;
+            Ok(fmt_stop(dbg, &stop))
         }
+        "bprange" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let len = dbg.eval(need(&args, 2)?)?;
+            let n = dbg.break_range(addr, len)?;
+            Ok(format!("{n} breakpoints from {addr:#x}"))
+        }
+        "tracefind" => Ok(dbg.trace_find(&after_words(line, 1))),
+        "traceload" => {
+            let index = need(&args, 1)?.parse::<usize>().map_err(|_| err("trace row is not an integer"))?;
+            dbg.trace_load(index)?;
+            Ok(format!("loaded trace row {index}"))
+        },
         "hittrace" => Ok(dbg.hittrace()),
+        "hitdec" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            dbg.hit_decompile(addr)
+        }
+        "complete" => Ok(complete(args.get(1).map(String::as_str).unwrap_or(""))),
+        "struct" => cmd_struct(dbg, &args[1..]),
+        "decode" => cmd_decode(dbg, &args[1..]),
+        "limits" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            Ok(dbg.limits(addr))
+        }
+        "calltree" => {
+            let addr = if args.len() < 2 {
+                dbg.stop().map(|s| s.rip).ok_or_else(|| err("calltree <expr>"))?
+            } else {
+                dbg.eval(&args[1])?
+            };
+            Ok(dbg.call_tree(addr))
+        }
+        "refs" => {
+            if args.get(1).is_some_and(|s| s == "keep") {
+                let addr = dbg.eval(need(&args, 2)?)?;
+                dbg.keep_ref(addr);
+                Ok(format!("kept {addr:#x}"))
+            } else {
+                dbg.refs_text()
+            }
+        }
+        "sig" => dbg.signatures(),
+        "profile" => {
+            if args.get(1).is_some_and(|word| word == "time") {
+                Ok(dbg.profile_time())
+            } else if args.len() == 1 {
+                Ok(dbg.profile())
+            } else {
+                Err(err("profile [time]"))
+            }
+        }
         "graph" => {
             let rest = after_words(line, 1);
             let addr = if rest.trim().is_empty() {
@@ -184,6 +368,27 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             }
         }
         "analyze" => dbg.analyze(),
+        "mark" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            Ok(dbg.mark_proc(addr))
+        }
+        "unmark" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            dbg.unmark_proc(addr)
+        }
+        "procs" => {
+            let rows = dbg.procedures();
+            if rows.is_empty() {
+                Ok("no procedures".into())
+            } else {
+                Ok(rows.iter().map(|addr| format!("{addr:#x}")).collect::<Vec<_>>().join("\n"))
+            }
+        }
+        "reanalyze" => {
+            let addr = dbg.eval(need(&args, 1)?)?;
+            let len = opt_u64(&args, 2, 0x40)?;
+            dbg.reanalyze(addr, len)
+        }
         "scan" => cmd_scan(dbg, &args[1..], true),
         "nextscan" => cmd_scan(dbg, &args[1..], false),
         "scanlist" => Ok(fmt_hits(dbg)),
@@ -202,28 +407,46 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "ptr" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             let depth = opt_u8(&args, 2, 1)?;
-            let rows = dbg.pointer_scan(addr, depth)?;
+            let rows = dbg.pointer_chains(addr, depth)?;
             if rows.is_empty() {
                 Ok(format!("no pointers to {addr:#x}"))
             } else {
                 Ok(rows
                     .iter()
                     .take(40)
-                    .map(|(p, slot)| format!("{p:#x} -> {slot:#x}"))
+                    .map(|chain| {
+                        chain.iter().map(|addr| format!("{addr:#x}")).collect::<Vec<_>>().join(" -> ")
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"))
             }
         }
-        "asm" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
-            let text = after_words(line, 2);
-            if text.trim().is_empty() {
-                return Err(err("asm needs an instruction"));
+        "speed" => {
+            if args.len() == 1 {
+                Ok(format!("{}", dbg.speed()))
+            } else {
+                let factor = args[1].parse::<f64>().map_err(|_| err("speed <factor>, decimal"))?;
+                dbg.set_speed(factor)
             }
-            let n = dbg.assemble_at(addr, text.trim())?;
-            Ok(format!("assembled {n} bytes at {addr:#x}"))
+        }
+        "table" => cmd_table(dbg, line, &args[1..]),
+        "asm" => cmd_asm(dbg, line, &args[1..]),
+        "column" => {
+            let which = need(&args, 1)?;
+            let on = args.get(2).is_none_or(|s| s != "off");
+            if which != "bytes" {
+                return Err(err("column bytes on|off"));
+            }
+            dbg.set_show_bytes(on);
+            Ok(if on { "column bytes on".into() } else { "column bytes off".into() })
         }
         "patches" => Ok(fmt_patches(dbg)),
+        "filediff" => dbg.file_diff_text(),
+        "patchfile" => {
+            let path = need(&args, 1)?;
+            let n = dbg.write_patch_file(std::path::Path::new(path))?;
+            Ok(format!("wrote {n} bytes to {path}"))
+        },
         "restore" => {
             let n = dbg.restore_patches()?;
             Ok(format!("restored {n} patches"))
@@ -251,26 +474,233 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             .map(|(name, state)| format!("{state}\t{name}"))
             .collect::<Vec<_>>()
             .join("\n")),
-        "log" => Ok(dbg.log().join("\n")),
+        "log" => {
+            if args.get(1).is_some_and(|s| s == "save") {
+                let path = need(&args, 2)?;
+                let lines = dbg.log();
+                let n = lines.len();
+                std::fs::write(path, lines.join("\n")).map_err(|e| err(format!("log save: {e}")))?;
+                Ok(format!("wrote {n} lines to {path}"))
+            } else if args.len() == 1 {
+                Ok(dbg.log().join("\n"))
+            } else {
+                Err(err("log [save <path>]"))
+            }
+        }
         "eval" => {
             let expr = after_words(line, 1);
             let v = dbg.eval(expr.trim())?;
             Ok(format!("{v:#x}"))
         }
         "signal" => {
-            let which = need(&args, 1)?.to_ascii_lowercase();
-            match which.as_str() {
+            let which = need(&args, 1)?;
+            if let Ok(sig) = which.parse::<i32>() {
+                dbg.set_sig_act(sig, &need(&args, 2)?.to_ascii_lowercase())?;
+                return Ok(format!("signal {sig} {}", args[2].to_ascii_lowercase()));
+            }
+            match which.to_ascii_lowercase().as_str() {
                 "swallow" => dbg.signal_policy(true),
                 "pass" => dbg.signal_policy(false),
-                _ => Err(err("signal swallow|pass")),
+                _ => Err(err("signal swallow|pass | signal <number> stop|pass|ignore")),
             }
         }
-        other => Err(err(format!("unknown command {other}. try help"))),
+        other => resolve_prefix(dbg, line, other),
     }
+}
+
+fn cmd_trace(dbg: &Debugger, line: &str, args: &[String]) -> Result<String> {
+    match args.get(1).map(String::as_str) {
+        Some("save") => {
+            let path = need(args, 2)?;
+            return dbg.trace_save(Path::new(path));
+        }
+        Some("diff") => {
+            let left = std::fs::read_to_string(need(args, 2)?).map_err(|e| err(format!("trace diff: {e}")))?;
+            let right = if args.len() > 3 {
+                std::fs::read_to_string(&args[3]).map_err(|e| err(format!("trace diff: {e}")))?
+            } else {
+                dbg.trace_lines().join("\n")
+            };
+            return Ok(compare_trace_text(&left, &right));
+        }
+        _ => {}
+    }
+    let over = args.get(1).is_some_and(|s| s == "over");
+    let count_at = if over { 2 } else { 1 };
+    let n = need(args, count_at)?
+        .parse::<u32>()
+        .map_err(|_| err("trace count is not an integer"))?;
+    let rest = after_words(line, count_at + 1);
+    let (cond, text, range) = parse_trace_tail(dbg, rest.trim())?;
+    dbg.set_trace_limits(cond, text, range);
+    if over {
+        resume(dbg, Resume::TraceOver(n))
+    } else {
+        resume(dbg, Resume::Trace(n))
+    }
+}
+
+fn parse_trace_tail(dbg: &Debugger, rest: &str) -> Result<(Option<String>, Option<String>, Option<(u64, u64)>)> {
+    const USAGE: &str = "trace [over] <count> [if <expr> | text <words> | range <start> <end>]";
+    if rest.is_empty() {
+        return Ok((None, None, None));
+    }
+    if let Some(expr) = clause(rest, "if") {
+        if expr.is_empty() {
+            return Err(err("trace condition is empty"));
+        }
+        return Ok((Some(expr.to_string()), None, None));
+    }
+    if let Some(body) = clause(rest, "text") {
+        if body.is_empty() {
+            return Err(err("trace text is empty"));
+        }
+        return Ok((None, Some(body.to_string()), None));
+    }
+    if let Some(body) = clause(rest, "range") {
+        let mut parts = body.split_whitespace();
+        let start_tok = parts.next().ok_or_else(|| err("trace range needs a start and an end"))?;
+        let end_tok = parts.next().ok_or_else(|| err("trace range needs a start and an end"))?;
+        if parts.next().is_some() {
+            return Err(err("trace range takes a start and an end"));
+        }
+        let start = dbg.eval(start_tok)?;
+        let end = dbg.eval(end_tok)?;
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        return Ok((None, None, Some((start, end))));
+    }
+    Err(err(USAGE))
+}
+
+/// The words after `word` when `rest` starts with that word and a space.
+fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
+    let body = rest.strip_prefix(word)?;
+    if body.starts_with(|c: char| !c.is_whitespace()) {
+        return None;
+    }
+    Some(body.trim())
+}
+
+const COMMANDS: &[&str] = &[
+    "help", "quit", "q", "exit", "launch", "open", "attach", "detach", "kill", "restart", "run", "g",
+    "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
+    "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "runto", "rt", "bp", "bpo", "bph",
+    "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
+    "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "imports", "exports", "maps", "mapdump", "column",
+    "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
+    "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
+    "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
+    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig",
+];
+
+/// Unique command-field completion. Ambiguous and unknown prefixes stay unreplaced.
+pub fn complete_field(text: &str) -> Option<String> {
+    let prefix = text.trim();
+    if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+        return None;
+    }
+    let reply = complete(prefix);
+    if reply.starts_with("no command") || reply.contains(' ') {
+        None
+    } else {
+        Some(reply)
+    }
+}
+
+pub fn complete(prefix: &str) -> String {
+    let mut hits: Vec<&str> = COMMANDS.iter().copied().filter(|name| name.starts_with(prefix)).collect();
+    hits.sort_unstable();
+    hits.dedup();
+    match hits.as_slice() {
+        [] => format!("no command {prefix}"),
+        [one] => (*one).to_string(),
+        many => many.join(" "),
+    }
+}
+
+fn cmd_decode(dbg: &Debugger, args: &[String]) -> Result<String> {
+    let addr = dbg.eval(args.first().ok_or_else(|| err("decode <addr> ptr|str|struct <name>"))?)?;
+    match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("ptr") | Some("pointer") => {
+            let bytes = dbg.read_mem(addr, 8)?;
+            let value = u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
+            Ok(format!("pointer {value:#x}"))
+        }
+        Some("str") | Some("string") => {
+            let bytes = dbg.read_mem(addr, 64)?;
+            let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+            let text = String::from_utf8_lossy(&bytes[..end]);
+            Ok(format!("string {text}"))
+        }
+        Some("struct") => {
+            let name = args.get(2).ok_or_else(|| err("decode <addr> struct <name>"))?;
+            dbg.show_struct(name, addr)
+        }
+        _ => Err(err("decode <addr> ptr|str|struct <name>")),
+    }
+}
+
+fn cmd_struct(dbg: &Debugger, args: &[String]) -> Result<String> {
+    if args.first().map(String::as_str) == Some("define") {
+        let name = args.get(1).ok_or_else(|| err("struct define <name> <field> <off> <size> ..."))?;
+        let rest = &args[2..];
+        if rest.len() < 6 || rest.len() % 3 != 0 {
+            return Err(err("struct define <name> <field> <off> <size> <field> <off> <size>"));
+        }
+        let mut fields = Vec::new();
+        for chunk in rest.chunks(3) {
+            let offset = parse_dec_or_hex(&chunk[1])?;
+            fields.push((chunk[0].clone(), offset, chunk[2].clone()));
+        }
+        dbg.define_struct(name, fields)?;
+        return Ok(format!("struct {name}"));
+    }
+    let name = args.first().ok_or_else(|| err("struct <name> <addr>"))?;
+    let addr = dbg.eval(args.get(1).ok_or_else(|| err("struct <name> <addr>"))?)?;
+    dbg.show_struct(name, addr)
+}
+
+fn parse_dec_or_hex(text: &str) -> Result<u64> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| err("not a number"))
+    } else {
+        text.parse::<u64>().map_err(|_| err("not a number"))
+    }
+}
+
+fn resolve_prefix(dbg: &Debugger, line: &str, cmd: &str) -> Result<String> {
+    let mut hits: Vec<&str> = COMMANDS.iter().copied().filter(|name| name.starts_with(cmd)).collect();
+    hits.sort_unstable();
+    hits.dedup();
+    match hits.as_slice() {
+        [] => Err(err(format!("unknown command {cmd}. try help"))),
+        [one] => {
+            let rest = after_words(line, 1);
+            let rewritten = if rest.trim().is_empty() {
+                (*one).to_string()
+            } else {
+                format!("{one} {}", rest.trim())
+            };
+            execute(dbg, &rewritten)
+        }
+        many => Err(err(format!("ambiguous: {}", many.join(", ")))),
+    }
+}
+
+fn animate_count(args: &[String]) -> Result<u32> {
+    let n = match args.get(1) {
+        Some(text) => text.parse::<u32>().map_err(|_| err("animate count is not an integer"))?,
+        None => 100,
+    };
+    Ok(n.clamp(1, 10_000))
 }
 
 fn resume(dbg: &Debugger, how: Resume) -> Result<String> {
     dbg.begin(how)?;
+    if dbg.blocking() && dbg.animating() {
+        return Ok(fmt_stop(dbg, &dbg.wait()?));
+    }
     if let Some(stop) = dbg.poll()? {
         return Ok(fmt_stop(dbg, &stop));
     }
@@ -333,6 +763,57 @@ fn cmd_bpm(dbg: &Debugger, cmd: &str, args: &[String]) -> Result<String> {
     dbg.set_memory_bp(addr, access, len)
 }
 
+fn cmd_asm(dbg: &Debugger, line: &str, args: &[String]) -> Result<String> {
+    let verb = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    match verb.as_str() {
+        "nops" => {
+            let addr = dbg.eval(args.get(1).ok_or_else(|| err("asm nops <addr> <len>"))?)?;
+            let len = parse_dec_or_hex(args.get(2).ok_or_else(|| err("asm nops <addr> <len>"))?)? as usize;
+            let n = dbg.nop_fill(addr, len)?;
+            Ok(format!("nops {n} at {addr:#x}"))
+        }
+        "copy" => {
+            let addr = dbg.eval(args.get(1).ok_or_else(|| err("asm copy <addr> <len>"))?)?;
+            let len = parse_dec_or_hex(args.get(2).ok_or_else(|| err("asm copy <addr> <len>"))?)? as usize;
+            let n = dbg.byte_copy(addr, len)?;
+            Ok(format!("copied {n}"))
+        }
+        "paste" => {
+            let addr = dbg.eval(args.get(1).ok_or_else(|| err("asm paste <addr>"))?)?;
+            let n = dbg.byte_paste(addr)?;
+            Ok(format!("pasted {n} at {addr:#x}"))
+        }
+        "fill" => {
+            let addr = dbg.eval(args.get(1).ok_or_else(|| err("asm fill <addr> <len> <byte>"))?)?;
+            let len = parse_dec_or_hex(args.get(2).ok_or_else(|| err("asm fill <addr> <len> <byte>"))?)? as usize;
+            let byte = parse_dec_or_hex(args.get(3).ok_or_else(|| err("asm fill <addr> <len> <byte>"))?)? as u8;
+            let n = dbg.byte_fill(addr, len, byte)?;
+            Ok(format!("filled {n} at {addr:#x}"))
+        }
+        _ => {
+            let addr = dbg.eval(args.first().ok_or_else(|| err("asm <addr> <instruction>"))?)?;
+            let text = after_words(line, 2);
+            if text.trim().is_empty() {
+                return Err(err("asm needs an instruction"));
+            }
+            let n = dbg.assemble_at(addr, text.trim())?;
+            Ok(format!("assembled {n} bytes at {addr:#x}"))
+        }
+    }
+}
+
+fn cmd_listing(dbg: &Debugger, args: &[String]) -> Result<String> {
+    let verb = args.first().ok_or_else(|| err("listing save <path> [addr]"))?;
+    if !verb.eq_ignore_ascii_case("save") {
+        return Err(err("listing save <path> [addr]"));
+    }
+    let path = Path::new(args.get(1).ok_or_else(|| err("listing save <path> [addr]"))?);
+    let addr_args: Vec<String> = args.get(2).cloned().into_iter().collect();
+    let text = cmd_disasm(dbg, &addr_args)?;
+    std::fs::write(path, &text).map_err(|e| err(e.to_string()))?;
+    Ok(format!("saved listing {}", path.display()))
+}
+
 fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
     let addr = if let Some(tok) = args.first() {
         dbg.eval(tok)?
@@ -351,12 +832,86 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
         } else {
             format!("  {}", row.source)
         };
+        let gutter = match row.gutter.as_str() {
+            "back" => "<",
+            "forward" => ">",
+            "loop" => "L",
+            _ => " ",
+        };
+        let bytes = if dbg.show_bytes() { format!("{:<22} ", row.bytes) } else { String::new() };
+        let hits = if row.hits > 0 {
+            format!(" hits {}", row.hits)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{mark}{:016x}  {:<22} {} {}{source}\n",
-            row.addr, row.bytes, row.text, row.comment
+            "{mark}{gutter}{:016x} [{:<11}] {bytes}{} {}{hits}{source}\n",
+            row.addr, row.class, row.text, row.comment
         ));
     }
     Ok(out)
+}
+
+fn cmd_dump(dbg: &Debugger, args: &[String]) -> Result<String> {
+    let kind = args.first().map(|s| s.to_ascii_lowercase()).ok_or_else(|| err("dump f32|f64|utf16|dis <addr>"))?;
+    let addr = dbg.eval(args.get(1).ok_or_else(|| err("dump f32|f64|utf16|dis <addr>"))?)?;
+    match kind.as_str() {
+        "f32" => {
+            let n = opt_usize(args, 2, 1)?.clamp(1, 64);
+            let bytes = dbg.read_mem(addr, n * 4)?;
+            let mut out = String::new();
+            for (i, chunk) in bytes.chunks(4).enumerate() {
+                let bits = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+                out.push_str(&format!("{:016x}  {}\n", addr + i as u64 * 4, f32::from_bits(bits)));
+            }
+            Ok(out)
+        }
+        "f64" => {
+            let n = opt_usize(args, 2, 1)?.clamp(1, 64);
+            let bytes = dbg.read_mem(addr, n * 8)?;
+            let mut out = String::new();
+            for (i, chunk) in bytes.chunks(8).enumerate() {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(chunk);
+                out.push_str(&format!("{:016x}  {}\n", addr + i as u64 * 8, f64::from_bits(u64::from_le_bytes(buf))));
+            }
+            Ok(out)
+        }
+        "utf16" => {
+            let n = opt_usize(args, 2, 16)?.clamp(1, 256);
+            let bytes = dbg.read_mem(addr, n * 2)?;
+            let mut units = Vec::new();
+            for chunk in bytes.chunks(2) {
+                if chunk.len() < 2 {
+                    break;
+                }
+                let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if unit == 0 {
+                    break;
+                }
+                units.push(unit);
+            }
+            Ok(String::from_utf16_lossy(&units))
+        }
+        "dis" => cmd_disasm(dbg, &args[1..]),
+        "ascii" => {
+            let n = opt_usize(args, 2, 16)?.clamp(1, 256);
+            let bytes = dbg.read_mem(addr, n)?;
+            Ok(bytes.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect())
+        }
+        "addr" => {
+            let n = opt_usize(args, 2, 2)?.clamp(1, 32);
+            let bytes = dbg.read_mem(addr, n * 8)?;
+            let mut out = String::new();
+            for (i, chunk) in bytes.chunks(8).enumerate() {
+                let mut buf = [0u8; 8];
+                buf[..chunk.len()].copy_from_slice(chunk);
+                out.push_str(&format!("{:016x}  {:#x}\n", addr + i as u64 * 8, u64::from_le_bytes(buf)));
+            }
+            Ok(out)
+        }
+        _ => Err(err("dump f32|f64|utf16|dis|ascii|addr <addr>")),
+    }
 }
 
 fn cmd_db(dbg: &Debugger, args: &[String]) -> Result<String> {
@@ -446,6 +1001,35 @@ fn scan_samples_ty(ty: ValueType, value: Option<&String>, hi: Option<&String>) -
     Ok((sample, hi))
 }
 
+fn cmd_table(dbg: &Debugger, _line: &str, args: &[String]) -> Result<String> {
+    let verb = args.first().ok_or_else(|| err("table add <name> <addr> <type> <value> | save|load <path> | apply <name>"))?;
+    match verb.to_ascii_lowercase().as_str() {
+        "add" => {
+            let name = need(args, 1)?;
+            let addr = dbg.eval(need(args, 2)?)?;
+            let ty = need(args, 3)?;
+            let value = dbg.eval(need(args, 4)?)?;
+            dbg.table_add(name, addr, ty, value)
+        }
+        "save" => {
+            let path = Path::new(need(args, 1)?);
+            dbg.table_save(path)?;
+            Ok(format!("saved {}", path.display()))
+        }
+        "load" => {
+            let path = Path::new(need(args, 1)?);
+            let n = dbg.table_load(path)?;
+            Ok(format!("loaded {n}"))
+        }
+        "apply" => {
+            let name = need(args, 1)?;
+            let addr = dbg.table_apply(name)?;
+            Ok(format!("applied {name} at {addr:#x}"))
+        }
+        _ => Err(err("table add|save|load|apply")),
+    }
+}
+
 fn cmd_session(dbg: &Debugger, args: &[String]) -> Result<String> {
     let verb = args.first().ok_or_else(|| err("session save|load <path>"))?;
     let path = Path::new(args.get(1).ok_or_else(|| err("session save|load <path>"))?);
@@ -472,6 +1056,10 @@ fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::NewModule { name } => format!("new module {name}"),
+        StopReason::Unload { name } => format!("unmapped {name}"),
+        StopReason::Init { addr } => format!("init_array {addr:#x}"),
+        StopReason::Fork => "fork child".into(),
     };
     let mut text = format!("pid {} tid {} rip {:#x} {why}", stop.pid, stop.tid, stop.rip);
     if let Some(line) = dbg.source_line(stop.rip) {
@@ -533,7 +1121,18 @@ fn fmt_bps(dbg: &Debugger) -> String {
 fn fmt_modules(dbg: &Debugger) -> String {
     let mut out = String::new();
     for m in dbg.modules() {
-        out.push_str(&format!("{:016x}-{:016x}  {}\n", m.base, m.end, m.short()));
+        let facts = crate::symbols::module_facts(&m.name);
+        let (entry, format, version) = match facts {
+            Some(facts) => (facts.entry.wrapping_add(m.bias), facts.format, facts.version),
+            None => (0, "none", "none".into()),
+        };
+        let size = m.end.saturating_sub(m.base);
+        out.push_str(&format!(
+            "{:016x}-{:016x}  entry {entry:#x}  size {size:#x}  {format}  version {version}  {}\n",
+            m.base,
+            m.end,
+            m.short()
+        ));
     }
     if out.is_empty() {
         "no modules".into()
@@ -545,7 +1144,14 @@ fn fmt_modules(dbg: &Debugger) -> String {
 fn fmt_maps(dbg: &Debugger) -> String {
     let mut out = String::new();
     for r in dbg.maps() {
-        out.push_str(&format!("{:016x}-{:016x} {} {}\n", r.start, r.end, r.perms, r.path));
+        out.push_str(&format!(
+            "{} {:016x}-{:016x} {} {}\n",
+            r.kind(),
+            r.start,
+            r.end,
+            r.perms,
+            r.path
+        ));
     }
     out
 }
@@ -569,8 +1175,11 @@ fn fmt_threads(dbg: &Debugger) -> String {
     let mut out = String::new();
     for t in dbg.threads() {
         let mark = if t.current { "*" } else { " " };
-        let state = if t.running { "running" } else { "stopped" };
-        out.push_str(&format!("{mark}{} {state}\n", t.tid));
+        let state = if t.suspended { "suspended" } else { "running" };
+        out.push_str(&format!(
+            "{mark}{} {state} priority {} fs {:#x}\n",
+            t.tid, t.priority, t.fs_base
+        ));
     }
     out
 }
@@ -725,29 +1334,63 @@ bpo <expr>                 one-shot breakpoint. it fires once and is removed
 bph <expr>                 hardware execute breakpoint
 bpm <expr> w|rw|x [size]   memory breakpoint. size 1/2/4/8 aligned uses DR
 whatwrite <expr> [size]    hardware write watch
-bplog <expr> [text]        log and continue
-bc | bd | be <expr>        clear, disable, enable
+bplog <expr> [text]        log and continue. {expr} is evaluated, including hits
+bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it
 flag <name>                toggle CF PF AF ZF SF TF IF DF OF
+fpu                        ST0–ST7 and the MMX view of those registers
 u [expr] [count]           disassemble. file:line when DWARF has it
 back | fwd                 earlier or later disassembly address. the window keeps 64
 bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
 explain                    what the instruction at the pointer does
 db <expr> [len]            hex dump
+dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
+elf                        ELF sections and relocations of the program file
+heap                       glibc heap chunks: user pointer and usable size
 eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
+imports | exports        imported PLT names, and defined symbols of the program
+mapdump <expr> <path>      write that mapping. the file matches a read of it
+entrypause on|off          launch stops at the main executable entry
+children [on|off]          keep fork children stopped and list them
+child <n>                  registers and memory then use that child
+lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
+only <tid>                 continue one thread. the others stay stopped
+modbreak [on|off]          stop when a new ELF is mapped, a constructor runs, or one is unmapped
+forkfollow [on|off]        follow the child after fork. registers and memory then use it
+font <size>                window font size, 8 to 32. loaded on the next start
+color <rrggbb>             window panel color. loaded on the next start
+shortcut step <key>        key that steps. F7 is the default. loaded on the next start
+dock <tab> [tab...]        tab order. loaded on the next start
+note [text]                session note. saved and loaded with the session
+mapalloc <len>             anonymous mapping, readable and writable
+mapprot <addr> <rwx>       set that mapping's protection
+threadstart <addr>         start a thread at that address
+findwrite <expr> [cap]     log the writer and continue, then stop at the cap
+findaccess <expr> [cap]    log the access and continue, then stop at the cap
 sym <name> | label <expr> <name> | comment <expr> <text>
+names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
-trace <count>              single-step and record a hit trace
+trace [over] <count>       steps. if <expr>, text <words>, or range <a> <b>
+trace save|diff <path>     write the trace, or name an address only one side has
+tracefind <text>           trace rows whose address or text contains that
+traceload <row>            copy that row's general registers back. memory stays
+unhit                      step until an instruction the hit trace has not recorded
+profile [time]             most hits first, or most time when time is asked
+bprange <expr> <len>       breakpoint on every instruction in that many bytes
+ai [count] | ao [count]    animate into or over. pause stops it. default 100
 hittrace                   executed instructions and hit counts
+hitdec <expr>              which conditional arm the hit trace executed
+complete <prefix>          the command that prefix names, or the matches. does not run it
+struct define <name> ...   fields at an offset and a size, then struct <name> <addr>
 graph [expr]               procedure graph from here or the current instruction
 dec <symbol|addr>          decompile that function with Ghidra
 findasm <mnemonic> [text]  every instruction with that mnemonic
-findseq <insn> ; <insn>    consecutive instructions. at most 8
+findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them
 findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import
 find <text>
@@ -755,13 +1398,15 @@ xref <expr> | analyze
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
 nextscan <mode> [value] [hi] | scanlist
 freeze <expr> [len] | unfreeze <expr> | freezes
-ptr <expr> [depth]
+ptr <expr> [depth]        pointer chains. depth 1..=6. a chain still reads the value
+speed <factor>             decimal. 1 leaves the process clock alone
+table add|save|load|apply  named module-relative entries and a value type
 asm <expr> <instruction>
-patches | restore
+patches | filediff | patchfile <path> | restore
 session save|load <path>
-plugin load <path> | plugins | caps | log
+plugin load <path> | plugins | caps | log [save <path>]
 eval <expr>                expression, hex by default, 0n for decimal
-signal swallow|pass
+signal <n> stop|pass|ignore   or signal swallow|pass for the one just raised
 help | quit
 ";
 
@@ -783,5 +1428,17 @@ mod tests {
     #[test]
     fn comment_keeps_the_rest() {
         assert_eq!(after_words("comment rip hello there", 2), "hello there");
+    }
+
+    #[test]
+    fn complete_returns_one_name_or_lists_matches() {
+        assert_eq!(complete("profi"), "profile");
+        assert_eq!(complete_field("profi").as_deref(), Some("profile"));
+        assert!(complete_field("b").is_none());
+        let many = complete("b");
+        assert!(many.split_whitespace().any(|name| name == "bp"), "{many}");
+        assert!(many.split_whitespace().count() > 1, "{many}");
+        assert!(complete("zzzz").starts_with("no command"));
+        assert!(!complete("zzzz").contains("profile"));
     }
 }

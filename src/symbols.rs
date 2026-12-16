@@ -1,5 +1,6 @@
+use crate::error::{err, Result};
 use crate::model::Region;
-use object::{Object, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -53,6 +54,50 @@ impl Module {
     }
 }
 
+pub struct ModuleFacts {
+    /// File virtual address of the executable entry.
+    pub entry: u64,
+    /// `dwarf`, `debuglink`, or `none`.
+    pub format: &'static str,
+    /// Text from `.comment`, or `none` when that section has no string.
+    pub version: String,
+}
+
+pub fn module_facts(path: &str) -> Option<ModuleFacts> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let obj = object::File::parse(&*data).ok()?;
+    let format = if obj.section_by_name(".debug_info").is_some() || obj.section_by_name(".debug_line").is_some() {
+        "dwarf"
+    } else if obj.section_by_name(".gnu_debuglink").is_some() {
+        "debuglink"
+    } else {
+        "none"
+    };
+    Some(ModuleFacts {
+        entry: obj.entry(),
+        format,
+        version: comment_version(&obj),
+    })
+}
+
+fn comment_version(obj: &object::File<'_>) -> String {
+    let Some(section) = obj.section_by_name(".comment") else {
+        return "none".into();
+    };
+    let Ok(data) = section.data() else {
+        return "none".into();
+    };
+    let text = String::from_utf8_lossy(data);
+    text.split('\0')
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.to_string())
+        .unwrap_or_else(|| "none".into())
+}
+
 pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
     let mut order: Vec<String> = Vec::new();
     for r in regions {
@@ -102,8 +147,39 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
         return (Vec::new(), HashMap::new(), Vec::new(), 0);
     }
     let bias = bias(&obj, group);
+    let mut syms = syms_of(&obj, bias);
+    let mut lines = load_lines(path, bias);
+    if let Some(debug_path) = debuglink_file(path, &obj) {
+        if let Ok(extra) = std::fs::read(&debug_path) {
+            if extra.len() <= 64 * 1024 * 1024 {
+                if let Ok(debug) = object::File::parse(&*extra) {
+                    let from_debug = syms_of(&debug, bias);
+                    if !from_debug.is_empty() {
+                        syms = from_debug;
+                    }
+                    let debug_lines = load_lines(&debug_path.to_string_lossy(), bias);
+                    if !debug_lines.is_empty() {
+                        lines = debug_lines;
+                    }
+                }
+            }
+        }
+    }
+    syms.sort_by_key(|s| s.addr);
+    syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+    (syms, jump_slots(&obj, bias), lines, bias)
+}
+
+fn syms_of(obj: &object::File<'_>, bias: u64) -> Vec<Sym> {
     let mut syms = Vec::new();
-    for sym in obj.symbols() {
+    // A stripped libc has exports only in the dynamic table. A debug file has the static names.
+    push_syms(&mut syms, obj.symbols(), bias);
+    push_syms(&mut syms, obj.dynamic_symbols(), bias);
+    syms
+}
+
+fn push_syms<'a>(syms: &mut Vec<Sym>, table: impl Iterator<Item = object::Symbol<'a, 'a>>, bias: u64) {
+    for sym in table {
         if sym.is_undefined() {
             continue;
         }
@@ -124,9 +200,43 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
             size: sym.size(),
         });
     }
-    syms.sort_by_key(|s| s.addr);
-    syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-    (syms, jump_slots(&obj, bias), load_lines(path, bias), bias)
+}
+
+fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBuf> {
+    let (name, crc) = obj.gnu_debuglink().ok().flatten()?;
+    let name = std::str::from_utf8(name).ok()?;
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let parent = Path::new(path).parent()?;
+    let candidates = [
+        parent.join(name),
+        parent.join(".debug").join(name),
+        Path::new("/usr/lib/debug")
+            .join(path.trim_start_matches('/'))
+            .with_file_name(name),
+    ];
+    for candidate in candidates {
+        let Ok(data) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if data.len() <= 64 * 1024 * 1024 && gnu_crc32(&data) == crc {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn gnu_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 fn load_lines(path: &str, bias: u64) -> Vec<SourceLine> {
@@ -428,6 +538,68 @@ pub fn symbolize(mods: &[Module], addr: u64) -> Option<String> {
     }
 }
 
+pub struct FileDiff {
+    pub addr: u64,
+    pub file_off: u64,
+    pub file_byte: u8,
+    pub live_byte: u8,
+}
+
+/// Bytes in executable segments whose file image differs from live memory.
+pub fn diff_file(
+    path: &Path,
+    bias: u64,
+    start: u64,
+    end: u64,
+    mut live: impl FnMut(u64) -> Option<u8>,
+) -> Result<Vec<FileDiff>> {
+    let data = std::fs::read(path).map_err(|e| err(format!("read {}: {e}", path.display())))?;
+    let obj = object::File::parse(&*data).map_err(|e| err(e.to_string()))?;
+    let mut out = Vec::new();
+    for seg in obj.segments() {
+        let (off, size) = seg.file_range();
+        if size == 0 {
+            continue;
+        }
+        let vaddr = seg.address();
+        let seg_lo = vaddr.wrapping_add(bias);
+        let seg_hi = seg_lo.saturating_add(size.min(256 * 1024));
+        let lo = start.max(seg_lo);
+        let hi = end.min(seg_hi);
+        if lo >= hi {
+            continue;
+        }
+        for addr in lo..hi {
+            if out.len() >= 40 {
+                return Ok(out);
+            }
+            let i = addr.wrapping_sub(seg_lo);
+            let file_off = off + i;
+            let Some(&file_byte) = data.get(file_off as usize) else {
+                break;
+            };
+            let Some(live_byte) = live(addr) else {
+                continue;
+            };
+            if live_byte != file_byte {
+                out.push(FileDiff { addr, file_off, file_byte, live_byte });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn write_patched_elf(src: &Path, dest: &Path, edits: &[(u64, u8)]) -> Result<()> {
+    let mut data = std::fs::read(src).map_err(|e| err(format!("read {}: {e}", src.display())))?;
+    for (off, byte) in edits {
+        let Some(slot) = data.get_mut(*off as usize) else {
+            return Err(err(format!("file offset {off:#x} is past the end")));
+        };
+        *slot = *byte;
+    }
+    std::fs::write(dest, data).map_err(|e| err(format!("write {}: {e}", dest.display())))
+}
+
 pub fn module_offset(mods: &[Module], addr: u64) -> Option<(String, u64)> {
     let m = mods.iter().find(|m| m.contains(addr) && !m.name.starts_with('['))?;
     Some((m.short(), addr - m.base))
@@ -458,4 +630,138 @@ pub fn check_elf(path: &Path) -> crate::error::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn elf_dump(path: &Path) -> Result<String> {
+    let data = std::fs::read(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+    let obj = object::File::parse(&*data).map_err(|e| err(e.to_string()))?;
+    let mut out = format!("ELF64 entry {:#x}\n", obj.entry());
+    for section in obj.sections() {
+        let Ok(name) = section.name() else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("section {name} {:#x} {:#x}\n", section.address(), section.size()));
+    }
+    let mut relocs = 0usize;
+    if let Some(rels) = obj.dynamic_relocations() {
+        for (addr, rel) in rels {
+            out.push_str(&format!("reloc {addr:#x} {:?}\n", rel.flags()));
+            relocs += 1;
+            if relocs >= 12 {
+                break;
+            }
+        }
+    }
+    if relocs == 0 {
+        return Err(err("no relocations"));
+    }
+    Ok(out)
+}
+
+/// Runtime addresses of one ELF's `.init_array` slots.
+///
+/// A slot is either a dynamic relocation (`R_X86_64_64` or `R_X86_64_RELATIVE`)
+/// or a file virtual address that a RELR reloc adds `bias` to. `bias` is the
+/// same load bias `Module` stores.
+pub fn init_array_addrs(path: &Path, bias: u64) -> Vec<u64> {
+    let data = match std::fs::read(path) {
+        Ok(data) if data.len() <= 64 * 1024 * 1024 => data,
+        _ => return Vec::new(),
+    };
+    let Ok(obj) = object::File::parse(&*data) else {
+        return Vec::new();
+    };
+    let Some(section) = obj.section_by_name(".init_array") else {
+        return Vec::new();
+    };
+    let Ok(bytes) = section.data() else {
+        return Vec::new();
+    };
+    let start = section.address();
+    let mut slots = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        let raw = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        slots.push((start + off as u64, raw, None));
+        off += 8;
+    }
+    if let Some(rels) = obj.dynamic_relocations() {
+        for (addr, rel) in rels {
+            let Some(slot) = slots.iter_mut().find(|(at, _, _)| *at == addr) else {
+                continue;
+            };
+            let object::RelocationFlags::Elf { r_type } = rel.flags() else {
+                continue;
+            };
+            let addend = rel.addend() as u64;
+            if r_type == object::elf::R_X86_64_RELATIVE || r_type == object::elf::R_X86_64_RELATIVE64 {
+                slot.2 = Some(bias.wrapping_add(addend));
+            } else if r_type == object::elf::R_X86_64_64 {
+                if let Some(value) = reloc_symbol(&obj, &rel) {
+                    slot.2 = Some(bias.wrapping_add(value).wrapping_add(addend));
+                }
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .filter_map(|(_, raw, explicit)| match explicit {
+            Some(value) if value != 0 => Some(value),
+            Some(_) => None,
+            None if raw == 0 => None,
+            // RELR leaves the file virtual address in the slot and adds the load bias.
+            None if raw < 0x1_0000_0000 => Some(bias.wrapping_add(raw)),
+            None => Some(raw),
+        })
+        .collect()
+}
+
+fn reloc_symbol(obj: &object::File<'_>, rel: &object::Relocation) -> Option<u64> {
+    let RelocationTarget::Symbol(index) = rel.target() else {
+        return None;
+    };
+    if let Some(table) = obj.dynamic_symbol_table() {
+        if let Ok(sym) = table.symbol_by_index(index) {
+            return Some(sym.address());
+        }
+    }
+    obj.symbol_by_index(index).ok().map(|sym| sym.address())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fixture_elf_dump_lists_text_and_a_relocation() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
+        let text = super::elf_dump(&path).expect("elf");
+        assert!(text.contains("ELF64"), "{text}");
+        assert!(text.contains("section .text"), "{text}");
+        assert!(text.contains("section .rela.dyn"), "{text}");
+        assert!(text.contains("reloc "), "{text}");
+    }
+
+    #[test]
+    fn gnu_crc32_matches_the_iso_check_value() {
+        assert_eq!(super::gnu_crc32(b""), 0);
+        assert_eq!(super::gnu_crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn ctor_so_init_array_is_oliver_ctor() {
+        use object::{Object, ObjectSymbol};
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("ctor.so");
+        let data = std::fs::read(&path).expect("ctor.so");
+        let obj = object::File::parse(&*data).expect("parse");
+        let vaddr = obj
+            .symbols()
+            .find(|sym| sym.name().ok() == Some("oliver_ctor"))
+            .map(|sym| sym.address())
+            .expect("oliver_ctor");
+        let at_zero = super::init_array_addrs(&path, 0);
+        assert_eq!(at_zero, vec![vaddr], "bias 0 {at_zero:#x?} vaddr {vaddr:#x}");
+        let bias = 0x7f00_0000u64;
+        let moved = super::init_array_addrs(&path, bias);
+        assert_eq!(moved, vec![bias + vaddr], "{moved:#x?}");
+    }
 }

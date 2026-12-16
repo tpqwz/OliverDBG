@@ -15,6 +15,10 @@ impl Region {
         addr >= self.start && addr < self.end
     }
 
+    pub fn kind(&self) -> &'static str {
+        map_kind(&self.path)
+    }
+
     pub fn prot(&self) -> i32 {
         let mut p = 0;
         if self.readable {
@@ -27,6 +31,20 @@ impl Region {
             p |= libc_prot_exec();
         }
         p
+    }
+}
+
+pub fn map_kind(path: &str) -> &'static str {
+    if path == "[stack]" || path.starts_with("[stack:") {
+        "stack"
+    } else if path == "[heap]" {
+        "heap"
+    } else if path.is_empty() {
+        "anonymous"
+    } else if path.starts_with('[') {
+        "other"
+    } else {
+        "image"
     }
 }
 
@@ -82,6 +100,34 @@ pub struct RegSet {
     pub gs_base: u64,
     /// XMM0–XMM15, each 16 bytes, little-endian as stored by the CPU.
     pub xmm: [[u8; 16]; 16],
+    /// ST0–ST7 as stored by FXSAVE, 16 bytes each. The low 10 bytes are the 80-bit value.
+    pub st: [[u8; 16]; 8],
+    /// FXSAVE control, status, and tag words. `fpu_ok` is set once they were read.
+    pub fpu_ok: bool,
+    pub fcw: u16,
+    pub fsw: u16,
+    pub ftw: u16,
+}
+
+fn st_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("st")?;
+    let index: usize = rest.parse().ok()?;
+    if index < 8 { Some(index) } else { None }
+}
+
+fn mm_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("mm")?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let index: usize = rest.parse().ok()?;
+    if index < 8 { Some(index) } else { None }
+}
+
+fn low8(bytes: &[u8; 16]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(buf)
 }
 
 fn flag_bit(name: &str) -> Option<u64> {
@@ -104,6 +150,9 @@ impl RegSet {
         let n = name.to_ascii_lowercase();
         if let Some(bit) = flag_bit(&n) {
             return Some(u64::from(self.eflags & bit != 0));
+        }
+        if let Some(index) = st_index(&n).or_else(|| mm_index(&n)) {
+            return Some(low8(&self.st[index]));
         }
         Some(match n.as_str() {
             "rax" => self.rax,
@@ -132,6 +181,9 @@ impl RegSet {
             "gs" => self.gs,
             "fs_base" => self.fs_base,
             "gs_base" => self.gs_base,
+            "fcw" => self.fcw as u64,
+            "fsw" => self.fsw as u64,
+            "ftw" => self.ftw as u64,
             "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" | "xmm8"
             | "xmm9" | "xmm10" | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15" => {
                 return xmm_index(&n).map(|i| low_xmm(&self.xmm[i]));
@@ -174,6 +226,11 @@ impl RegSet {
             }
             return true;
         }
+        if let Some(index) = st_index(&n).or_else(|| mm_index(&n)) {
+            self.st[index] = [0; 16];
+            self.st[index][..8].copy_from_slice(&value.to_le_bytes());
+            return true;
+        }
         match n.as_str() {
             "rax" => self.rax = value,
             "rbx" => self.rbx = value,
@@ -193,6 +250,9 @@ impl RegSet {
             "r15" => self.r15 = value,
             "rip" | "pc" | "eip" => self.rip = value,
             "eflags" | "rflags" | "flags" => self.eflags = value,
+            "fcw" => self.fcw = value as u16,
+            "fsw" => self.fsw = value as u16,
+            "ftw" => self.ftw = value as u16,
             "eax" => self.rax = value & 0xffff_ffff,
             "ebx" => self.rbx = value & 0xffff_ffff,
             "ecx" => self.rcx = value & 0xffff_ffff,

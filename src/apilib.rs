@@ -14,6 +14,7 @@ const APIS: &[(&str, &str)] = &[
     ("clock_gettime", "clock_gettime(clk, ts)"),
     ("close", "close(fd)"),
     ("connect", "connect(fd, addr, len)"),
+    ("dlclose", "dlclose(handle)"),
     ("dlopen", "dlopen(file, flags)"),
     ("dlsym", "dlsym(handle, name)"),
     ("dup", "dup(fd)"),

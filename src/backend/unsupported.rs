@@ -22,6 +22,7 @@ impl Target {
     pub fn all_stopped(&self) -> bool { true }
     pub fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<()> { Err(err("no process")) }
     pub fn write_mem(&self, _addr: u64, _buf: &[u8]) -> Result<()> { Err(err("no process")) }
+    pub fn fs_base(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
     pub fn regs(&self) -> Result<RegSet> { Err(err("no process")) }
     pub fn set_regs(&self, _regs: &RegSet) -> Result<()> { Err(err("no process")) }
     pub fn maps(&self) -> Result<Vec<Region>> { Err(err("no process")) }
@@ -34,8 +35,14 @@ impl Target {
     pub fn clear_dr6(&self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn fault_addr(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
     pub fn remote_mprotect(&mut self, _addr: u64, _len: u64, _prot: i32) -> Result<()> { Err(err("no process")) }
+    pub fn remote_syscall(&mut self, _nr: u64, _args: [u64; 6]) -> Result<u64> { Err(err("no process")) }
     pub fn take_notes(&mut self) -> Vec<String> { Vec::new() }
     pub fn set_break_on_thread(&mut self, _enabled: bool) {}
+    pub fn set_follow_fork(&mut self, _enabled: bool) {}
+    pub fn set_keep_children(&mut self, _enabled: bool) {}
+    pub fn children(&self) -> Vec<i32> { Vec::new() }
+    pub fn select_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
+    pub fn focus_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
     pub fn break_on_thread(&self) -> bool { false }
     pub fn detach(self) -> Result<()> { Ok(()) }
 }
