@@ -1352,9 +1352,9 @@ eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
-imports | exports        imported PLT names, and defined symbols of the program
+imports | exports        imported PLT names, and defined symbols of the executable
 mapdump <expr> <path>      write that mapping. the file matches a read of it
-entrypause on|off          launch stops at the main executable entry
+entrypause on|off          launch stops at the executable entry
 children [on|off]          keep fork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command

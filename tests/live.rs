@@ -8,6 +8,10 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("loop")
 }
 
+fn stripped() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("stripped")
+}
+
 fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
 }
@@ -2306,4 +2310,190 @@ fn new_threads_are_stopped_before_ptrace_touches_them() {
     let stop = run_until(&dbg, done);
     assert_eq!(stop.rip, done, "{:?}", stop.reason);
     assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
+}
+
+fn elf_entry_and_pie(path: &std::path::Path) -> (u64, bool) {
+    let data = std::fs::read(path).expect("elf");
+    assert!(data.len() > 32, "short elf");
+    let kind = u16::from_le_bytes(data[16..18].try_into().unwrap());
+    let entry = u64::from_le_bytes(data[24..32].try_into().unwrap());
+    (entry, kind == 3)
+}
+
+fn program_module<'a>(dbg: &'a Debugger, path: &std::path::Path) -> oliverdbg::symbols::Module {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    dbg.modules()
+        .into_iter()
+        .find(|module| module.name.contains(name) || module.short() == name)
+        .unwrap_or_else(|| panic!("no module for {}", path.display()))
+}
+
+#[test]
+fn stripped_program_is_found_without_a_main_symbol() {
+    assert!(dbg_symbol_missing_main(), "stripped fixture still has main");
+    let dbg = Debugger::new();
+    let stop = dbg.launch(&stripped(), &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    assert!(dbg.symbol("main").is_err(), "main is still visible");
+
+    let (file_entry, pie) = elf_entry_and_pie(&stripped());
+    assert!(pie, "stripped fixture is not PIE");
+    let module = program_module(&dbg, &stripped());
+    assert_ne!(module.bias, 0, "PIE load bias stayed 0");
+    let entry = file_entry.wrapping_add(module.bias);
+    let listed = dbg.command("lm").expect("lm");
+    assert!(listed.contains(&format!("{entry:#x}")), "{listed}");
+
+    let imports = dbg.command("imports").expect("imports");
+    assert!(imports.lines().any(|line| line == "usleep"), "{imports}");
+    assert_ne!(imports, "no module", "{imports}");
+    let exports = dbg.command("exports").expect("exports");
+    assert_ne!(exports, "no module", "{exports}");
+
+    let maps = dbg.command("maps").expect("maps");
+    assert!(
+        maps.lines().any(|line| line.contains("stripped")),
+        "{maps}"
+    );
+
+    // The window starts with no process. Launching afterwards is the same path.
+    let later = Debugger::new();
+    let later_stop = later
+        .command(&format!("launch {}", stripped().display()))
+        .expect("launch after open");
+    let _later_bomb = Bomb::arm(later.pid().expect("pid"));
+    assert!(later_stop.contains("rip"), "{later_stop}");
+    let later_imports = later.command("imports").expect("imports after open");
+    assert!(later_imports.lines().any(|line| line == "usleep"), "{later_imports}");
+}
+
+fn dbg_symbol_missing_main() -> bool {
+    let output = std::process::Command::new("nm")
+        .arg(stripped())
+        .output()
+        .expect("nm");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    !text.lines().any(|line| line.split_whitespace().last() == Some("main"))
+        && (output.status.success() || err.contains("no symbols"))
+}
+
+#[test]
+fn stripped_entrypause_filediff_and_patchfile() {
+    let entry_dbg = Debugger::new();
+    entry_dbg.command("entrypause on").expect("entrypause");
+    let launched = entry_dbg
+        .command(&format!("launch {}", stripped().display()))
+        .expect("launch");
+    let _bomb = Bomb::arm(entry_dbg.pid().expect("pid"));
+    let (file_entry, _) = elf_entry_and_pie(&stripped());
+    let module = program_module(&entry_dbg, &stripped());
+    let entry = file_entry.wrapping_add(module.bias);
+    assert_eq!(entry_dbg.stop().expect("stop").rip, entry, "{launched}");
+
+    let orig = entry_dbg.read_mem(entry, 1).expect("entry byte")[0];
+    let patched = orig ^ 0x5a;
+    entry_dbg.command(&format!("eb {entry:x} {patched:02x}")).expect("eb");
+    let diff = entry_dbg.command("filediff").expect("diff");
+    assert!(diff.contains(&format!("{entry:#x}")), "{diff}");
+    let out = std::env::temp_dir().join(format!("oliverdbg-stripped-{}.elf", entry_dbg.pid().expect("pid")));
+    entry_dbg.command(&format!("patchfile {}", out.display())).expect("patchfile");
+    let file = std::fs::read(&out).expect("patched elf");
+    let _ = std::fs::remove_file(&out);
+    let off = diff
+        .lines()
+        .find(|line| line.contains(&format!("{entry:#x}")))
+        .and_then(|line| line.split("off ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .expect(&diff);
+    let off = u64::from_str_radix(off.trim_start_matches("0x"), 16).expect(off);
+    assert_eq!(file[off as usize], patched);
+}
+
+#[test]
+fn attach_finds_the_stripped_executable_from_maps() {
+    let mut child = std::process::Command::new(stripped())
+        .spawn()
+        .expect("spawn stripped");
+    let pid = child.id() as i32;
+    let _bomb = Bomb::arm(pid);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let dbg = Debugger::new();
+    dbg.attach(pid).expect("attach");
+    dbg.set_blocking(true);
+    let imports = dbg.command("imports").expect("imports");
+    assert!(imports.lines().any(|line| line == "usleep"), "{imports}");
+    let _ = dbg.command("kill");
+    // The debugger reaps the pid when it kills the target.
+    let _ = child.try_wait();
+}
+
+#[test]
+fn a_stop_applies_a_pending_breakpoint_in_a_new_library() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    let at_hit = dbg.command("g").expect("load libm");
+    assert!(at_hit.contains("breakpoint"), "{at_hit}");
+    let libm = dbg
+        .modules()
+        .into_iter()
+        .find(|module| module.short().contains("libm"))
+        .expect("libm");
+    let exec = dbg
+        .maps()
+        .into_iter()
+        .find(|region| region.executable && region.path.contains("libm"))
+        .expect("libm text");
+    let off = exec.start - libm.base;
+    dbg.command(&format!("bp {:x}", exec.start)).expect("bp libm");
+
+    dbg.command("restart").expect("restart");
+    let _bomb2 = Bomb::arm(dbg.pid().expect("new"));
+    dbg.set_blocking(true);
+    assert!(
+        dbg.modules().iter().all(|module| !module.short().contains("libm")),
+        "libm was already mapped after restart"
+    );
+    assert!(
+        dbg.breakpoints().iter().all(|bp| {
+            dbg.modules().iter().all(|module| !module.contains(bp.addr) || !module.short().contains("libm"))
+        }),
+        "libm breakpoint was armed before the library was mapped"
+    );
+
+    let hit = dbg.symbol("hit").expect("hit after restart");
+    let stop = dbg.command("g").expect("hit");
+    assert!(stop.contains("breakpoint") || stop.contains(&format!("{hit:x}")), "{stop}");
+    assert!(
+        dbg.modules().iter().all(|module| !module.short().contains("libm")),
+        "the hit stop already showed libm"
+    );
+
+    // `set rip` does not give the callee a return address, so stop on the
+    // instruction after `dlopen` rather than waiting for `load_extra` to return.
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    let rows = dbg.disasm(load, 16).expect("disasm load_extra");
+    let call = rows.iter().position(|row| row.text.starts_with("call")).expect("dlopen call");
+    let after = rows.get(call + 1).expect("after dlopen").addr;
+    dbg.command(&format!("bp {after:x}")).expect("bp after load");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let stop = dbg.command("g").expect("load");
+    assert!(stop.contains("breakpoint") || stop.contains(&format!("{after:x}")), "{stop}");
+    // The stop itself refreshes maps. A later `maps` command is not required.
+    let libm = dbg
+        .modules()
+        .into_iter()
+        .find(|module| module.short().contains("libm"))
+        .expect("libm after load");
+    let want = libm.base + off;
+    let armed = dbg.breakpoints();
+    assert!(
+        armed.iter().any(|bp| bp.addr == want),
+        "pending libm breakpoint was not applied at {want:#x}: {armed:?}"
+    );
 }
