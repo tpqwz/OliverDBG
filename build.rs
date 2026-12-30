@@ -3,10 +3,10 @@ use std::process::Command;
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=fixtures/fds.c");
     println!("cargo:rerun-if-changed=fixtures/loop.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
-    println!("cargo:rerun-if-changed=fixtures/fds.c");
     println!("cargo:rerun-if-changed=plugins/logplugin.rs");
     println!("cargo:rerun-if-changed=plugins/evilplugin.rs");
 

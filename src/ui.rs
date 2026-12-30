@@ -1345,7 +1345,7 @@ impl App {
                     }
                 }
                 let rows = match self.dbg.handles() {
-                    Ok(rows) => serde_json::json!(rows
+                    Ok(rows) => serde_json::json!({"total": rows.len(), "rows": rows
                         .into_iter()
                         .take(800)
                         .map(|h| serde_json::json!({
@@ -1357,7 +1357,7 @@ impl App {
                             "offset": h.offset,
                             "target": h.target,
                         }))
-                        .collect::<Vec<_>>()),
+                        .collect::<Vec<_>>()}),
                     Err(e) => err(e.to_string()),
                 };
                 self.handles_cache = Some((Instant::now(), rows.clone()));

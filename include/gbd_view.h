@@ -29,7 +29,8 @@
      modules -> [{base,name}]
      maps -> [{start,end,perms,path}]
      threads -> [{tid,running,current}]
-     handles -> [{id,kind,access,flags,flag_names,offset,target}] (offset may be null)
+     handles -> {"total","rows":[{id,kind,access,flags,flag_names,offset,target}]}
+                (offset may be null; total counts rows left out)
      hits -> {"hits":[{addr,value}],"width"}
      watches -> [{expr,value}]
      patches -> [{addr,current}]

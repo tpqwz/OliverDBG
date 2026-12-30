@@ -773,155 +773,6 @@ impl Drop for Target {
     }
 }
 
-fn read_handles(tid: i32) -> Result<Vec<Handle>> {
-    let dir = format!("/proc/{tid}/fd");
-    let entries = std::fs::read_dir(&dir).map_err(|e| err(format!("handles: {dir}: {e}")))?;
-    let mut fds: Vec<u32> = entries
-        .flatten()
-        .filter_map(|ent| ent.file_name().to_str()?.parse().ok())
-        .collect();
-    fds.sort_unstable();
-    let mut out = Vec::with_capacity(fds.len());
-    for fd in fds {
-        let link = format!("{dir}/{fd}");
-        let target = match std::fs::read_link(&link) {
-            Ok(path) => escape_controls(&path.to_string_lossy()),
-            // A running target closed it after the directory was read.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => "?".to_string(),
-        };
-        let kind = match pseudo_kind(&target) {
-            Some(kind) => kind,
-            None if target == "?" => "unknown",
-            None => stat_kind(&link),
-        };
-        let info = std::fs::read(format!("/proc/{tid}/fdinfo/{fd}")).unwrap_or_default();
-        let (offset, flags) = parse_fdinfo(&String::from_utf8_lossy(&info));
-        let (access, raw, flag_names) = match flags {
-            Some(bits) => (fd_access(bits), format!("0{bits:o}"), fd_flag_names(bits)),
-            None => ("?", "?".to_string(), String::new()),
-        };
-        out.push(Handle {
-            id: u64::from(fd),
-            kind: kind.into(),
-            access: access.into(),
-            flags: raw,
-            flag_names,
-            offset,
-            target,
-        });
-    }
-    Ok(out)
-}
-
-/// A newline in a file name must not start a second row.
-fn escape_controls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Kernel objects without a path. Anonymous inodes have no file type bits.
-fn pseudo_kind(target: &str) -> Option<&'static str> {
-    if target.starts_with('/') {
-        return None;
-    }
-    if target.starts_with("socket:[") {
-        Some("socket")
-    } else if target.starts_with("pipe:[") {
-        Some("pipe")
-    } else if target.starts_with("anon_inode:") {
-        Some("anon")
-    } else if target.contains(":[") {
-        Some("ns")
-    } else {
-        None
-    }
-}
-
-fn stat_kind(link: &str) -> &'static str {
-    use std::os::unix::fs::FileTypeExt;
-    let Ok(meta) = std::fs::metadata(link) else {
-        return "unknown";
-    };
-    let ty = meta.file_type();
-    if ty.is_file() {
-        "file"
-    } else if ty.is_dir() {
-        "dir"
-    } else if ty.is_char_device() {
-        "char"
-    } else if ty.is_block_device() {
-        "block"
-    } else if ty.is_fifo() {
-        "fifo"
-    } else if ty.is_socket() {
-        "socket"
-    } else if ty.is_symlink() {
-        "link"
-    } else {
-        "other"
-    }
-}
-
-/// `pos` is decimal and `flags` is octal. Later lines depend on the object.
-fn parse_fdinfo(text: &str) -> (Option<u64>, Option<u32>) {
-    let mut pos = None;
-    let mut flags = None;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("pos:") {
-            pos = pos.or_else(|| v.trim().parse().ok());
-        } else if let Some(v) = line.strip_prefix("flags:") {
-            flags = flags.or_else(|| u32::from_str_radix(v.trim(), 8).ok());
-        }
-    }
-    (pos, flags)
-}
-
-fn fd_access(bits: u32) -> &'static str {
-    let bits = bits as libc::c_int;
-    if bits & libc::O_PATH != 0 {
-        return "-";
-    }
-    match bits & libc::O_ACCMODE {
-        libc::O_RDONLY => "r",
-        libc::O_WRONLY => "w",
-        libc::O_RDWR => "rw",
-        _ => "-",
-    }
-}
-
-/// O_LARGEFILE is on nearly every 64-bit descriptor, so it is not named.
-fn fd_flag_names(bits: u32) -> String {
-    let raw = bits as libc::c_int;
-    let mut names = Vec::new();
-    for (mask, name) in [
-        (libc::O_APPEND, "append"),
-        (libc::O_NONBLOCK, "nonblock"),
-        (libc::O_ASYNC, "async"),
-        (libc::O_DIRECT, "direct"),
-        (libc::O_NOATIME, "noatime"),
-        (libc::O_CLOEXEC, "cloexec"),
-        (libc::O_PATH, "path"),
-    ] {
-        if raw & mask != 0 {
-            names.push(name);
-        }
-    }
-    if raw & libc::O_SYNC == libc::O_SYNC {
-        names.push("sync");
-    } else if raw & libc::O_DSYNC != 0 {
-        names.push("dsync");
-    }
-    names.join(",")
-}
-
 fn dr_addr(index: u64) -> *mut c_void {
     (DR_BASE + index * 8) as *mut c_void
 }
@@ -1092,6 +943,155 @@ fn write_xmm(tid: i32, xmm: &[[u8; 16]; 16]) -> Result<()> {
         return Err(err(format!("setfpregs: {}", std::io::Error::last_os_error())));
     }
     Ok(())
+}
+
+fn read_handles(tid: i32) -> Result<Vec<Handle>> {
+    let dir = format!("/proc/{tid}/fd");
+    let entries = std::fs::read_dir(&dir).map_err(|e| err(format!("handles: {dir}: {e}")))?;
+    let mut fds: Vec<u32> = entries
+        .flatten()
+        .filter_map(|ent| ent.file_name().to_str()?.parse().ok())
+        .collect();
+    fds.sort_unstable();
+    let mut out = Vec::with_capacity(fds.len());
+    for fd in fds {
+        let link = format!("{dir}/{fd}");
+        let target = match std::fs::read_link(&link) {
+            Ok(path) => escape_controls(&path.to_string_lossy()),
+            // A running target closed it after the directory was read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => "?".to_string(),
+        };
+        let kind = match pseudo_kind(&target) {
+            Some(kind) => kind,
+            None if target == "?" => "unknown",
+            None => stat_kind(&link),
+        };
+        let info = std::fs::read(format!("/proc/{tid}/fdinfo/{fd}")).unwrap_or_default();
+        let (offset, flags) = parse_fdinfo(&String::from_utf8_lossy(&info));
+        let (access, raw, flag_names) = match flags {
+            Some(bits) => (fd_access(bits), format!("0{bits:o}"), fd_flag_names(bits)),
+            None => ("?", "?".to_string(), String::new()),
+        };
+        out.push(Handle {
+            id: u64::from(fd),
+            kind: kind.into(),
+            access: access.into(),
+            flags: raw,
+            flag_names,
+            offset,
+            target,
+        });
+    }
+    Ok(out)
+}
+
+/// A newline in a file name must not start a second row.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Kernel objects without a path. Anonymous inodes have no file type bits.
+fn pseudo_kind(target: &str) -> Option<&'static str> {
+    if target.starts_with('/') {
+        return None;
+    }
+    if target.starts_with("socket:[") {
+        Some("socket")
+    } else if target.starts_with("pipe:[") {
+        Some("pipe")
+    } else if target.starts_with("anon_inode:") {
+        Some("anon")
+    } else if target.contains(":[") {
+        Some("ns")
+    } else {
+        None
+    }
+}
+
+fn stat_kind(link: &str) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = std::fs::metadata(link) else {
+        return "unknown";
+    };
+    let ty = meta.file_type();
+    if ty.is_file() {
+        "file"
+    } else if ty.is_dir() {
+        "dir"
+    } else if ty.is_char_device() {
+        "char"
+    } else if ty.is_block_device() {
+        "block"
+    } else if ty.is_fifo() {
+        "fifo"
+    } else if ty.is_socket() {
+        "socket"
+    } else if ty.is_symlink() {
+        "link"
+    } else {
+        "other"
+    }
+}
+
+/// `pos` is decimal and `flags` is octal. Later lines depend on the object.
+fn parse_fdinfo(text: &str) -> (Option<u64>, Option<u32>) {
+    let mut pos = None;
+    let mut flags = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pos:") {
+            pos = pos.or_else(|| v.trim().parse().ok());
+        } else if let Some(v) = line.strip_prefix("flags:") {
+            flags = flags.or_else(|| u32::from_str_radix(v.trim(), 8).ok());
+        }
+    }
+    (pos, flags)
+}
+
+fn fd_access(bits: u32) -> &'static str {
+    let bits = bits as libc::c_int;
+    if bits & libc::O_PATH != 0 {
+        return "-";
+    }
+    match bits & libc::O_ACCMODE {
+        libc::O_RDONLY => "r",
+        libc::O_WRONLY => "w",
+        libc::O_RDWR => "rw",
+        _ => "-",
+    }
+}
+
+/// O_LARGEFILE is on nearly every 64-bit descriptor, so it is not named.
+fn fd_flag_names(bits: u32) -> String {
+    let raw = bits as libc::c_int;
+    let mut names = Vec::new();
+    for (mask, name) in [
+        (libc::O_APPEND, "append"),
+        (libc::O_NONBLOCK, "nonblock"),
+        (libc::O_ASYNC, "async"),
+        (libc::O_DIRECT, "direct"),
+        (libc::O_NOATIME, "noatime"),
+        (libc::O_CLOEXEC, "cloexec"),
+        (libc::O_PATH, "path"),
+    ] {
+        if raw & mask != 0 {
+            names.push(name);
+        }
+    }
+    if raw & libc::O_SYNC == libc::O_SYNC {
+        names.push("sync");
+    } else if raw & libc::O_DSYNC != 0 {
+        names.push("dsync");
+    }
+    names.join(",")
 }
 
 fn ptrace_hint(e: Errno) -> crate::error::Error {

@@ -447,6 +447,12 @@ struct Thr {
 }
 
 #[derive(Deserialize)]
+struct Handles {
+    total: usize,
+    rows: Vec<Handle>,
+}
+
+#[derive(Deserialize)]
 struct Handle {
     id: u64,
     kind: String,
@@ -1101,8 +1107,16 @@ extern "C" fn threads_body(api: *const ViewApi) {
 }
 
 extern "C" fn handles_body(api: *const ViewApi) {
-    let Ok(rows) = list::<Handle>(api, "handles") else {
+    let value = query_value(api, "handles");
+    if show_err(api, &value) {
         return;
+    }
+    let Handles { total, rows } = match serde_json::from_value(value) {
+        Ok(handles) => handles,
+        Err(e) => {
+            label(api, &e.to_string(), RED);
+            return;
+        }
     };
     if rows.is_empty() {
         label(api, "no handles", DIM);
@@ -1112,6 +1126,10 @@ extern "C" fn handles_body(api: *const ViewApi) {
     let row = |id: &str, kind: &str, access: &str, offset: &str, flags: &str, target: &str| {
         format!("{id:>4} {kind:<6} {access:<2} {offset:>7} {flags:<8} {target}")
     };
+    if total > rows.len() {
+        let note = format!("showing {} of {total}. The handles command lists all.", rows.len());
+        label(api, &note, AMBER);
+    }
     label(api, &row("fd", "type", "rw", "offset", "flags", "target"), BLUE);
     for h in rows {
         let offset = h.offset.map_or_else(|| "?".to_string(), |o| o.to_string());
@@ -1498,7 +1516,7 @@ mod tests {
             labels: Vec::new(),
             hex_mode: String::new(),
             dump_dis: String::new(),
-            handles: "[]".into(),
+            handles: r#"{"total":0,"rows":[]}"#.into(),
         });
     }
 
@@ -1685,17 +1703,22 @@ mod tests {
             (view.tab)(&API, name.as_ptr());
             FIELD.with(|field| field.borrow().labels.join("\n"))
         };
-        let shown = draw(r#"[
+        let shown = draw(r#"{"total":2,"rows":[
             {"id":20,"kind":"file","access":"rw","flags":"02100002","flag_names":"cloexec","offset":1234,"target":"/tmp/a##b"},
             {"id":21,"kind":"pipe","access":"?","flags":"?","offset":null,"target":"pipe:[7]"}
-        ]"#);
+        ]}"#);
         let words = |needle: &str| -> Vec<String> {
             let line = shown.lines().find(|l| l.contains(needle)).expect(&shown);
             line.split_whitespace().map(String::from).collect()
         };
         assert_eq!(words("/tmp/a##b"), ["20", "file", "rw", "1234", "02100002", "/tmp/a##b", "(cloexec)"]);
         assert_eq!(words("pipe:[7]"), ["21", "pipe", "?", "?", "?", "pipe:[7]"]);
-        assert_eq!(draw("[]"), "no handles");
+        assert!(!shown.contains("showing"), "{shown}");
+        let cut = draw(r#"{"total":900,"rows":[
+            {"id":0,"kind":"char","access":"r","flags":"00","offset":0,"target":"/dev/null"}
+        ]}"#);
+        assert!(cut.contains("showing 1 of 900"), "{cut}");
+        assert_eq!(draw(r#"{"total":0,"rows":[]}"#), "no handles");
         assert_eq!(draw(r#"{"error":"no process"}"#), "no process");
     }
 

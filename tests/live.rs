@@ -2164,20 +2164,6 @@ fn process_picture_entry_children_and_lua() {
     assert_ne!(parent_regs.rax, 0x42, "set rax wrote the parent");
 }
 
-fn task_priority(pid: i32) -> i64 {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat")).expect("stat");
-    let rest = text.rsplit_once(')').expect("comm").1;
-    rest.split_whitespace().nth(15).expect("priority").parse().expect("priority number")
-}
-
-fn time_of(text: &str, addr: u64) -> u128 {
-    text.lines()
-        .find(|line| trace_addr(line) == addr)
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
-
 #[test]
 fn handles_lists_standard_descriptors_and_is_core() {
     let idle = Debugger::new();
@@ -2295,4 +2281,18 @@ fn handles_follow_a_forkfollow_child() {
     let stop = dbg.command("rt settled").expect("rt settled");
     assert_eq!(handle_target(&dbg, 23), None, "{stop}");
     assert!(std::fs::read_link(format!("/proc/{parent}/fd/23")).is_ok(), "parent lost fd 23");
+}
+
+fn task_priority(pid: i32) -> i64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat")).expect("stat");
+    let rest = text.rsplit_once(')').expect("comm").1;
+    rest.split_whitespace().nth(15).expect("priority").parse().expect("priority number")
+}
+
+fn time_of(text: &str, addr: u64) -> u128 {
+    text.lines()
+        .find(|line| trace_addr(line) == addr)
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
