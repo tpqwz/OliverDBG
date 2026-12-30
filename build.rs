@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=fixtures/loop.c");
+    println!("cargo:rerun-if-changed=fixtures/after.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
     println!("cargo:rerun-if-changed=fixtures/threads.c");
@@ -52,6 +53,16 @@ fn main() {
         panic!("gcc failed to build fixtures/ctor.c");
     }
 
+    let after = out.join("after");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/after.c", "-o"])
+        .arg(&after)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/after.c");
+    }
+
     let status = Command::new("gcc")
         .args([
             "-O0",
@@ -60,6 +71,7 @@ fn main() {
             "-pthread",
             "-ldl",
             &format!("-DCTOR_SO=\"{}\"", ctor.display()),
+            &format!("-DAFTER_PATH=\"{}\"", after.display()),
             "fixtures/loop.c",
             "-o",
         ])

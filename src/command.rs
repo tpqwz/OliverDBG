@@ -1516,14 +1516,14 @@ imports | exports        imported PLT names, and defined symbols of the executab
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 cwd [dir|inherit]          working directory for the next launch. restart keeps it
-children [on|off]          keep fork children stopped and list them
+children [on|off]          keep fork and vfork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
 threadexit [on|off]        stop when a thread is exiting and another thread remains
 only <tid>                 continue one thread. the others stay stopped
 modbreak [on|off|only <name>...]  stop on a new ELF, its constructor, or an unmap. only limits that to the named modules
-forkfollow [on|off]        follow the child after fork. registers and memory then use it
+forkfollow [on|off]        follow the child after fork or vfork. registers and memory then use it
 font <size>                window font size, 8 to 32. loaded on the next start
 color <rrggbb>             window panel color. loaded on the next start
 shortcut step <key>        key that steps. F7 is the default. loaded on the next start
