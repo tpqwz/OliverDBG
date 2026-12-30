@@ -3174,3 +3174,90 @@ fn launch_uses_arguments_and_working_directory() {
     assert!(err.to_string().contains("no directory"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Run past the first `hit` call, then continue with no breakpoint armed.
+fn run_without_breakpoint(dbg: &Debugger) {
+    let hit = dbg.symbol("hit").expect("hit");
+    let stop = run_until(dbg, hit);
+    assert_eq!(stop.rip, hit, "{stop:?}");
+    dbg.command(&format!("bc {hit:x}")).expect("clear hit");
+    dbg.begin(Resume::Continue).expect("continue");
+    std::thread::sleep(Duration::from_millis(30));
+    if let Some(stop) = dbg.poll().expect("poll") {
+        panic!("stopped before the running edit: {stop:?}");
+    }
+    assert!(dbg.is_running(), "process was not running");
+}
+
+fn poll_breakpoint(dbg: &Debugger) -> StopInfo {
+    for _ in 0..100 {
+        if let Some(stop) = dbg.poll().expect("poll") {
+            return stop;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("breakpoint set while running did not stop");
+}
+
+#[test]
+fn breakpoints_and_restart_work_while_the_process_runs() {
+    let (dbg, _bomb) = launched();
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+    run_without_breakpoint(&dbg);
+
+    dbg.command(&format!("bph {hit:x}")).expect("hw exec while running");
+    assert!(dbg.is_running(), "hardware breakpoint paused the process");
+    let stop = poll_breakpoint(&dbg);
+    assert_eq!(stop.rip, hit, "{stop:?}");
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { ref kind, .. } if kind.contains("hw")),
+        "{stop:?}"
+    );
+
+    dbg.command("bc *").expect("clear");
+    dbg.begin(Resume::Continue).expect("continue");
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(dbg.poll().expect("poll").is_none());
+    dbg.command(&format!("bpm {box_addr:x} w 4"))
+        .expect("hw write while running");
+    assert!(dbg.is_running(), "write watch paused the process");
+    let stop = poll_breakpoint(&dbg);
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { .. }),
+        "{stop:?}"
+    );
+
+    dbg.command("bc *").expect("clear");
+    dbg.begin(Resume::Continue).expect("continue");
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(dbg.poll().expect("poll").is_none());
+    let page = dbg
+        .command(&format!("bpm {box_addr:x} w 3"))
+        .expect("page guard while running");
+    assert!(page.contains("page"), "{page}");
+    assert!(dbg.is_running(), "page guard paused the process");
+    let stop = poll_breakpoint(&dbg);
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { ref kind, .. } if kind.contains("page")),
+        "{stop:?}"
+    );
+
+    dbg.command("bc *").expect("clear");
+    dbg.command(&format!("bp {hit:x}")).expect("bp");
+    dbg.begin(Resume::Continue).expect("continue");
+    let stop = dbg.wait().expect("hit");
+    assert_eq!(stop.rip, hit);
+    dbg.begin(Resume::Continue).expect("run");
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(dbg.is_running());
+    let old = dbg.pid().expect("pid");
+    let restarted = dbg.command("restart").expect("restart while running");
+    let new = dbg.pid().expect("restart pid");
+    let _restart_bomb = Bomb::arm(new);
+    assert_ne!(new, old, "restart kept the old process");
+    assert!(!dbg.is_running(), "restart left the process running: {restarted}");
+    let again = dbg.symbol("hit").expect("hit after restart");
+    let listed = dbg.command("bl").expect("bl");
+    assert!(listed.contains(&format!("{again:#x}")), "{listed}");
+}

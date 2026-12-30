@@ -1449,7 +1449,7 @@ const HELP: &str = "\
 launch [--cwd <dir>] <path> [args...]  start a program and stop at the loader
 cwd [dir|inherit]          working directory for the next launch
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
-detach | kill | restart    restart runs the last launch again. breakpoints stay
+detach | kill | restart    restart runs the last launch again, including while it is running. breakpoints stay
 g | run                    continue
 pause                      interrupt a running target
 t | si                     step into

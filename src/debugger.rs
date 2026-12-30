@@ -292,6 +292,10 @@ struct Inner {
     target: Option<Target>,
     blocking: bool,
     running: bool,
+    /// A user `pause` is waiting to be reported. A breakpoint edit must not resume past it.
+    pause_requested: bool,
+    /// Threads are stopped for a breakpoint edit. Nested edits reuse that stop.
+    edit_hold: bool,
     #[cfg(test)]
     fail_wait: bool,
     last: Option<StopInfo>,
@@ -664,10 +668,12 @@ impl Debugger {
         if starts.is_empty() {
             return Err(err("no instruction in range"));
         }
-        for start in &starts {
-            self.set_soft_bp(*start)?;
-        }
-        Ok(starts.len())
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            for start in &starts {
+                inner.add_soft(*start, None, false, None, false, false)?;
+            }
+            Ok(starts.len())
+        })
     }
     pub fn note(&self) -> String {
         self.inner.borrow().note.clone()
@@ -1101,10 +1107,12 @@ impl Debugger {
         self.inner.borrow_mut().comments.insert(addr, text.to_string());
     }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
-        self.inner.borrow_mut().add_soft(addr, None, false, None, false, false)
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.add_soft(addr, None, false, None, false, false))
     }
     pub fn remove_bp_at(&self, addr: u64) -> Result<()> {
-        self.inner.borrow_mut().remove_at(addr)
+        self.inner.borrow_mut().with_run_hold(|inner| inner.remove_at(addr))
     }
     pub fn set_soft_bp_full(
         &self,
@@ -1114,9 +1122,9 @@ impl Debugger {
         log_text: Option<String>,
         once: bool,
     ) -> Result<()> {
-        self.inner
-            .borrow_mut()
-            .place_soft(addr, condition, log_only, log_text, once)
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            inner.place_soft(addr, condition, log_only, log_text, once)
+        })
     }
     pub fn set_hw_bp(&self, addr: u64, kind: &str, len: u64) -> Result<()> {
         let kind = match kind {
@@ -1126,7 +1134,9 @@ impl Debugger {
             other => return Err(err(format!("unknown hardware breakpoint kind {other}"))),
         };
         let len = if matches!(kind, Kind::HwExec) { 1 } else { len.max(1) };
-        self.inner.borrow_mut().add_hw(addr, kind, len, 0)
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.add_hw(addr, kind, len, 0))
     }
     /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard.
     pub fn set_memory_bp(&self, addr: u64, access: &str, len: u64) -> Result<String> {
@@ -1145,20 +1155,28 @@ impl Debugger {
             self.set_hw_bp(addr, kind, len)?;
             return Ok(format!("hw {kind} {len} at {addr:#x}"));
         }
-        self.inner.borrow_mut().add_page(addr, len, !write)?;
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.add_page(addr, len, !write))?;
         Ok(format!(
             "page {} at {addr:#x}",
             if write { "write" } else { "access" }
         ))
     }
     pub fn set_bp_enabled(&self, addr: u64, enabled: bool) -> Result<()> {
-        self.inner.borrow_mut().set_enabled(addr, enabled)
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.set_enabled(addr, enabled))
     }
     pub fn set_all_bp_enabled(&self, enabled: bool) -> Result<usize> {
-        self.inner.borrow_mut().set_all_enabled(enabled)
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.set_all_enabled(enabled))
     }
     pub fn clear_breakpoints(&self) -> Result<usize> {
-        self.inner.borrow_mut().clear_user_bps()
+        self.inner
+            .borrow_mut()
+            .with_run_hold(|inner| inner.clear_user_bps())
     }
     pub fn blocking(&self) -> bool {
         self.inner.borrow().blocking
@@ -1498,6 +1516,8 @@ impl Inner {
             target: None,
             blocking: false,
             running: false,
+            pause_requested: false,
+            edit_hold: false,
             #[cfg(test)]
             fail_wait: false,
             last: None,
@@ -1688,7 +1708,11 @@ impl Inner {
             .clone()
             .ok_or_else(|| err("no program to restart"))?;
         if self.running {
-            return Err(err("pause before restart"));
+            // Debug-register and page restores need stopped threads. The kill follows either way.
+            let _ = self.stop_for_edit();
+            self.running = false;
+            self.pause_requested = false;
+            self.pending_raw = None;
         }
         self.launch_cwd = cwd;
         let session = self.user_session();
@@ -1728,6 +1752,8 @@ impl Inner {
 
     fn reset_run(&mut self) {
         self.running = false;
+        self.pause_requested = false;
+        self.edit_hold = false;
         self.last = None;
         self.regs = None;
         self.prev_regs = None;
@@ -2702,6 +2728,7 @@ impl Inner {
             self.log_line(note);
         }
         self.running = false;
+        self.pause_requested = false;
         if self.target.as_ref().is_some() {
             let _ = self.tgt()?.set_current(raw.tid);
         }
@@ -3210,10 +3237,117 @@ impl Inner {
         if !self.running {
             return Err(err("process is not running"));
         }
+        self.pause_requested = true;
         let tids = self.tgt()?.thread_ids();
         for tid in tids {
             let _ = self.tgt()?.interrupt_one(tid);
         }
+        Ok(())
+    }
+
+    /// Change a breakpoint while the process may be running.
+    /// Hardware registers and page guards need stopped threads. The threads that
+    /// were running are continued again unless a real stop or a user pause arrived.
+    fn with_run_hold<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.edit_hold || !self.running || self.dead || self.target.is_none() {
+            return edit(self);
+        }
+        self.edit_hold = true;
+        let stopped = self.stop_for_edit();
+        let (resume, held) = match stopped {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.edit_hold = false;
+                return Err(e);
+            }
+        };
+        let edited = edit(self);
+        if held.is_some() || self.pause_requested {
+            if let Some(raw) = held {
+                self.pending_raw = Some(raw);
+            } else if self.pending_raw.is_none() {
+                let tid = self.target.as_ref().map(|t| t.current()).unwrap_or(0);
+                self.pending_raw = Some(RawStop {
+                    tid,
+                    kind: RawKind::Signal(libc::SIGSTOP),
+                });
+            }
+        } else if let Err(e) = self.resume_after_edit(&resume) {
+            self.edit_hold = false;
+            return if edited.is_ok() { Err(e) } else { edited };
+        }
+        self.edit_hold = false;
+        edited
+    }
+
+    /// Stop every running thread. Clone events that the backend continues are
+    /// interrupted again. A breakpoint, signal, or thread event is kept for the next poll.
+    fn stop_for_edit(&mut self) -> Result<(Vec<i32>, Option<RawStop>)> {
+        let resume: Vec<i32> = self
+            .tgt()?
+            .thread_ids()
+            .into_iter()
+            .filter(|tid| self.target.as_ref().is_some_and(|t| t.is_running(*tid)))
+            .collect();
+        let mut held = self.pending_raw.take();
+        for _ in 0..500 {
+            if self.target.as_ref().is_some_and(|t| t.all_stopped()) {
+                break;
+            }
+            let tids = self.tgt()?.thread_ids();
+            for tid in tids {
+                if self.target.as_ref().is_some_and(|t| t.is_running(tid)) {
+                    let _ = self.tgt()?.interrupt_one(tid);
+                }
+            }
+            match self.next_event(true)? {
+                Some(raw) if matches!(raw.kind, RawKind::Exited(_) | RawKind::Signaled(_)) => {
+                    let _ = self.finish_stop(raw);
+                    return Err(err("process exited"));
+                }
+                Some(raw) if matches!(raw.kind, RawKind::Signal(libc::SIGSTOP)) => {}
+                Some(raw) => {
+                    if held.is_none() {
+                        held = Some(raw);
+                    }
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        }
+        if !self.target.as_ref().is_some_and(|t| t.all_stopped()) {
+            return Err(err("could not stop the process to change a breakpoint"));
+        }
+        if let Some(raw) = held.as_ref() {
+            let _ = self.tgt()?.set_current(raw.tid);
+        } else if let Some(tid) = resume.first().copied() {
+            let _ = self.tgt()?.set_current(tid);
+        }
+        let _ = self.capture();
+        let _ = self.refresh();
+        Ok((resume, held))
+    }
+
+    fn resume_after_edit(&mut self, tids: &[i32]) -> Result<()> {
+        if let Ok(rip) = self.rip() {
+            if self
+                .bps
+                .iter()
+                .any(|bp| bp.enabled && bp.kind == Kind::HwExec && bp.addr == rip)
+            {
+                self.need_rf = true;
+            }
+        }
+        self.apply_rf()?;
+        for tid in tids {
+            let known = self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.thread_ids().contains(tid) && !t.is_running(*tid));
+            if known {
+                self.tgt()?.cont_only(*tid)?;
+            }
+        }
+        self.running = true;
         Ok(())
     }
 
@@ -4257,6 +4391,9 @@ impl Inner {
     }
 
     fn add_page(&mut self, addr: u64, len: u64, access: bool) -> Result<()> {
+        if let Ok(maps) = self.tgt()?.maps() {
+            self.maps = maps;
+        }
         let page = addr & !(PAGE - 1);
         let region = self
             .maps
