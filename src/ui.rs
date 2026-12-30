@@ -918,16 +918,30 @@ extern "C" fn host_set_num(user: *mut std::ffi::c_void, key: *const c_char, valu
 }
 
 extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 {
-    let physical = oliverdbg::windowset::bound_key(cstr(name), &app(user).prefs);
-    let Some(key) = key_code(&physical) else {
-        return 0;
-    };
+    let name = cstr(name);
     let ptr = CTX_PTR.with(|c| c.get());
     if ptr.is_null() {
         return 0;
     }
     // SAFETY: CtxGuard set this to the frame's context, on this thread, for this call.
     let ctx = unsafe { &*ptr };
+    // Ctrl+Down and Ctrl+Up are next and previous procedure. Consume them so the
+    // plain arrow does not also move the selection.
+    if name == "Ctrl+ArrowDown" {
+        return i32::from(ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowDown)));
+    }
+    if name == "Ctrl+ArrowUp" {
+        return i32::from(ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowUp)));
+    }
+    let physical = oliverdbg::windowset::bound_key(name, &app(user).prefs);
+    let Some(key) = key_code(&physical) else {
+        return 0;
+    };
+    if matches!(key, egui::Key::ArrowDown | egui::Key::ArrowUp)
+        && ctx.input(|i| i.modifiers.ctrl)
+    {
+        return 0;
+    }
     i32::from(ctx.input(|i| i.key_pressed(key)))
 }
 
@@ -1273,6 +1287,14 @@ impl App {
                     self.note_stop(&stop);
                 }
                 let head = line.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    head.to_ascii_lowercase().as_str(),
+                    "nproc" | "nextproc" | "pproc" | "prevproc"
+                ) {
+                    if let Some(addr) = text.split_whitespace().next().and_then(parse_hex) {
+                        follow_disasm(self, addr);
+                    }
+                }
                 if head.eq_ignore_ascii_case("traceview") {
                     if let Ok(rows) = self.dbg.registers() {
                         if let Some(rip) = rows.iter().find(|row| row.name == "rip") {

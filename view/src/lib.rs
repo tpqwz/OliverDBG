@@ -491,6 +491,18 @@ fn move_sel(api: *const ViewApi, delta: i32) {
     select(api, addr);
 }
 
+fn jump_proc(api: *const ViewApi, cmd: &str) {
+    let origin = selected(api).or_else(|| listing(api).map(|(addr, _)| addr));
+    let line = match origin {
+        Some(addr) => format!("{cmd} {addr:x}"),
+        None => cmd.to_string(),
+    };
+    let reply = command(api, &line);
+    if let Some(addr) = reply.split_whitespace().next().and_then(parse_hex) {
+        follow_addr(api, addr);
+    }
+}
+
 fn follow_selected(api: *const ViewApi) {
     let Some((_, rows)) = listing(api) else {
         return;
@@ -1701,6 +1713,10 @@ extern "C" fn keys(api: *const ViewApi) {
         if let Some(addr) = selected(api) {
             command(api, &format!("runto {addr:x}"));
         }
+    } else if key_pressed(api, "Ctrl+ArrowDown") {
+        jump_proc(api, "nproc");
+    } else if key_pressed(api, "Ctrl+ArrowUp") {
+        jump_proc(api, "pproc");
     } else if key_pressed(api, "ArrowUp") {
         move_sel(api, -1);
     } else if key_pressed(api, "ArrowDown") {
@@ -1986,6 +2002,10 @@ mod tests {
             "profile".to_string()
         } else if line.starts_with("dump dis") {
             FIELD.with(|field| field.borrow().dump_dis.clone())
+        } else if line.starts_with("nproc") {
+            "0x3000  hit".into()
+        } else if line.starts_with("pproc") {
+            "0x2000  main".into()
         } else {
             String::new()
         };
@@ -2313,6 +2333,53 @@ mod tests {
             assert!(sim.ran.iter().any(|line| line == "rtr"), "{:?}", sim.ran);
             sim.click = false;
             sim.ran.clear();
+        });
+    }
+
+    #[test]
+    fn ctrl_down_goes_to_the_next_procedure() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.ran.clear();
+            sim.key = "Ctrl+ArrowDown".into();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 0x2368);
+            sim.texts.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.ran.iter().any(|line| line == "nproc 2368"), "{:?}", sim.ran);
+            assert_eq!(sim.nums.get("sel").copied(), Some(0x3000));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("3000"));
+            sim.key.clear();
+            sim.ran.clear();
+            sim.nums.clear();
+            sim.texts.clear();
+        });
+    }
+
+    #[test]
+    fn ctrl_up_goes_to_the_previous_procedure() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.ran.clear();
+            sim.key = "Ctrl+ArrowUp".into();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 0x2368);
+            sim.texts.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.ran.iter().any(|line| line == "pproc 2368"), "{:?}", sim.ran);
+            assert_eq!(sim.nums.get("sel").copied(), Some(0x2000));
+            sim.key.clear();
+            sim.ran.clear();
+            sim.nums.clear();
+            sim.texts.clear();
         });
     }
 
