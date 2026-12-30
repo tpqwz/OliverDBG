@@ -197,6 +197,56 @@ fn soft_breakpoint_rearms() {
     assert_eq!(u32_at(&dbg, box_addr), 0x11223345);
 }
 
+fn rep_movsb(dbg: &Debugger) -> (u64, u64) {
+    let start = dbg.symbol("rep_copy").expect("rep_copy");
+    let rows = dbg.disasm(start, 24).expect("disasm rep_copy");
+    let insn = rows
+        .iter()
+        .find(|row| {
+            let text = row.text.to_ascii_lowercase();
+            text.contains("rep") && text.contains("movs")
+        })
+        .unwrap_or_else(|| panic!("rep movsb in rep_copy: {rows:?}"));
+    let next = insn.addr + insn.bytes.split_whitespace().count() as u64;
+    (insn.addr, next)
+}
+
+#[test]
+fn step_over_and_trace_over_finish_a_repeated_string() {
+    let (dbg, _bomb) = launched();
+    let copy = dbg.symbol("rep_copy").expect("rep_copy");
+    dbg.command(&format!("set rip {copy:x}")).expect("rip");
+    let (rep, next) = rep_movsb(&dbg);
+    let stop = run_until(&dbg, rep);
+    assert_eq!(stop.rip, rep, "{stop:?}");
+    let rcx = dbg.eval("rcx").expect("rcx");
+    assert_eq!(rcx, 8, "count before the copy");
+
+    dbg.begin(Resume::StepIn).unwrap();
+    let into = dbg.wait().expect("step into rep");
+    assert_eq!(into.rip, rep, "one iteration stays on the repeated instruction: {into:?}");
+    assert_eq!(dbg.eval("rcx").expect("rcx after one"), 7);
+
+    dbg.begin(Resume::StepOver).unwrap();
+    let over = dbg.wait().expect("step over rep");
+    assert_eq!(over.rip, next, "step over landed at {:#x}", over.rip);
+    assert_eq!(dbg.eval("rcx").expect("rcx after step over"), 0);
+    let dst = dbg.symbol("rep_dst").expect("rep_dst");
+    assert_eq!(dbg.read_mem(dst, 8).expect("dst"), b"ABCDEFG\0");
+
+    let src = dbg.symbol("rep_src").expect("rep_src");
+    dbg.command(&format!("set rip {rep:x}")).expect("rip");
+    dbg.command("set rcx 8").expect("rcx");
+    dbg.command(&format!("set rsi {src:x}")).expect("rsi");
+    dbg.command(&format!("set rdi {dst:x}")).expect("rdi");
+    dbg.begin(Resume::TraceOver(1)).unwrap();
+    let traced = dbg.wait().expect("trace over");
+    assert_eq!(traced.rip, next, "trace over stayed on the repeated instruction");
+    assert_eq!(dbg.eval("rcx").expect("rcx after trace over"), 0);
+    let rows = dbg.trace_lines();
+    assert_eq!(rows.len(), 1, "one repeated instruction is one trace row: {rows:?}");
+}
+
 #[test]
 fn step_over_and_out_of_call() {
     let (dbg, _bomb) = launched();

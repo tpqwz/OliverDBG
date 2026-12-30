@@ -56,6 +56,7 @@ fn encode(a: &mut CodeAssembler, text: &str, ip: u64) -> Result<()> {
         "hlt" => a.hlt().map_err(ice)?,
         "cld" => a.cld().map_err(ice)?,
         "pause" => a.pause().map_err(ice)?,
+        "rep" | "repe" | "repz" | "repne" | "repnz" => repeat_string(a, mnem, rest)?,
         "movzx" => movzx(a, rest, ip)?,
         "nop" => nop(a, rest)?,
         "je" | "jz" => a.je(parse_imm(jump_target(rest))?).map_err(ice)?,
@@ -151,6 +152,50 @@ fn encode(a: &mut CodeAssembler, text: &str, ip: u64) -> Result<()> {
 
 fn ice(e: iced_x86::IcedError) -> crate::error::Error {
     err(e.to_string())
+}
+
+/// `rep movsb` and the other repeated string instructions. The listing prints
+/// the implicit operands, and those are ignored: the encoding has none.
+fn repeat_string(a: &mut CodeAssembler, prefix: &str, rest: &str) -> Result<()> {
+    let (mnem, _) = split_mnem(rest);
+    string_op(a, prefix, mnem)
+}
+
+fn string_op(a: &mut CodeAssembler, prefix: &str, mnem: &str) -> Result<()> {
+    let a = match prefix {
+        "rep" => a.rep(),
+        "repe" | "repz" => a.repe(),
+        "repne" | "repnz" => a.repne(),
+        _ => return Err(err("repeat prefix is rep, repe, or repne")),
+    };
+    match mnem {
+        "movsb" => a.movsb().map_err(ice)?,
+        "movsw" => a.movsw().map_err(ice)?,
+        "movsd" => a.movsd().map_err(ice)?,
+        "movsq" => a.movsq().map_err(ice)?,
+        "stosb" => a.stosb().map_err(ice)?,
+        "stosw" => a.stosw().map_err(ice)?,
+        "stosd" => a.stosd().map_err(ice)?,
+        "stosq" => a.stosq().map_err(ice)?,
+        "lodsb" => a.lodsb().map_err(ice)?,
+        "lodsw" => a.lodsw().map_err(ice)?,
+        "lodsd" => a.lodsd().map_err(ice)?,
+        "lodsq" => a.lodsq().map_err(ice)?,
+        "cmpsb" => a.cmpsb().map_err(ice)?,
+        "cmpsw" => a.cmpsw().map_err(ice)?,
+        "cmpsd" => a.cmpsd().map_err(ice)?,
+        "cmpsq" => a.cmpsq().map_err(ice)?,
+        "scasb" => a.scasb().map_err(ice)?,
+        "scasw" => a.scasw().map_err(ice)?,
+        "scasd" => a.scasd().map_err(ice)?,
+        "scasq" => a.scasq().map_err(ice)?,
+        _ => {
+            return Err(err(format!(
+                "{prefix} {mnem} is not a string instruction"
+            )))
+        }
+    }
+    Ok(())
 }
 
 fn jump_target(text: &str) -> &str {
@@ -881,6 +926,10 @@ mod tests {
         }
         assert_eq!(assemble_line("ret", 0x1000).unwrap(), vec![0xc3]);
         assert_eq!(assemble_line("int3", 0x1000).unwrap(), vec![0xcc]);
+        assert_eq!(assemble_line("rep movsb [rdi],[rsi]", 0x1000).unwrap(), vec![0xf3, 0xa4]);
+        assert_eq!(assemble_line("rep movsq", 0x1000).unwrap(), vec![0xf3, 0x48, 0xa5]);
+        assert_eq!(assemble_line("repe cmpsb", 0x1000).unwrap(), vec![0xf3, 0xa6]);
+        assert_eq!(assemble_line("repne scasb", 0x1000).unwrap(), vec![0xf2, 0xae]);
     }
 
     #[test]

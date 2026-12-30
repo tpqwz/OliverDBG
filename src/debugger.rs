@@ -110,7 +110,7 @@ pub enum Resume {
     StepOut,
     RunTo(u64),
     Trace(u32),
-    /// Trace, stepping over a call that leaves the current module.
+    /// Trace, stepping over a call that leaves the current module and over a repeated string instruction.
     TraceOver(u32),
     /// Step into, one instruction at a time, until the count is done or pause.
     AnimateIn(u32),
@@ -2055,11 +2055,18 @@ impl Inner {
     }
 
     fn trace_step(&mut self) -> Result<()> {
-        if self.trace_over && self.call_leaves_module(self.rip()?) {
+        let rip = self.rip()?;
+        if self.trace_over && (self.call_leaves_module(rip) || self.repeated_string(rip)) {
             self.start_over()
         } else {
             self.start_step()
         }
+    }
+
+    fn repeated_string(&self, rip: u64) -> bool {
+        self.decode_one(rip)
+            .ok()
+            .is_some_and(|insn| disasm::repeated_string(&insn.bytes, rip, 64))
     }
 
     /// A direct call into another module, or into a PLT import, leaves this module.
@@ -2227,7 +2234,10 @@ impl Inner {
     fn start_over(&mut self) -> Result<()> {
         let rip = self.rip()?;
         let insn = self.decode_one(rip)?;
-        if insn.flow == Flow::Call {
+        // A call returns to the next instruction. A repeated string instruction
+        // stays on itself across single steps, so step over runs it to the next
+        // instruction as well.
+        if insn.flow == Flow::Call || disasm::repeated_string(&insn.bytes, rip, 64) {
             if self.on_soft() {
                 self.disarm(rip)?;
                 self.rearm_after_step = Some(rip);

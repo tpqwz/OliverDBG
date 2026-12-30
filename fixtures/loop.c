@@ -233,3 +233,21 @@ __attribute__((noinline, used, optimize("O1"), optimize("omit-frame-pointer"))) 
     cells[47] = cells[0] + 3;
     return cells[47];
 }
+
+/* Eight bytes, copied by one repeated string instruction. A single step
+   finishes one byte and stays on that instruction. Kept at the end so the
+   source lines the tests name do not move. */
+char rep_src[8] = "ABCDEFG";
+char rep_dst[8];
+
+__attribute__((noinline, used)) void rep_copy(void) {
+    rep_dst[0] = 0;
+    __asm__ volatile(
+        "lea rep_src(%%rip), %%rsi\n\t"
+        "lea rep_dst(%%rip), %%rdi\n\t"
+        "movl $8, %%ecx\n\t"
+        "rep movsb"
+        :
+        :
+        : "rsi", "rdi", "rcx", "memory");
+}
