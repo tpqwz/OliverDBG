@@ -1243,6 +1243,14 @@ impl App {
                 } else if let Some(stop) = self.dbg.stop() {
                     self.note_stop(&stop);
                 }
+                let head = line.split_whitespace().next().unwrap_or("");
+                if head.eq_ignore_ascii_case("traceview") {
+                    if let Ok(rows) = self.dbg.registers() {
+                        if let Some(rip) = rows.iter().find(|row| row.name == "rip") {
+                            self.set_disasm(format!("{:x}", rip.value), true);
+                        }
+                    }
+                }
                 text
             }
             Err(e) => {
@@ -1344,7 +1352,17 @@ impl App {
                 Err(e) => err(e.to_string()),
             },
             "log" => serde_json::json!(tail_vec(self.dbg.log(), 400)),
-            "trace" => serde_json::json!(tail_vec(self.dbg.trace_lines(), 300)),
+            "trace" => {
+                let lines = self.dbg.trace_lines();
+                let start = lines.len().saturating_sub(300);
+                serde_json::json!(lines
+                    .into_iter()
+                    .enumerate()
+                    .skip(start)
+                    .map(|(index, line)| format!("{index}  {line}"))
+                    .collect::<Vec<_>>())
+            }
+            "tracesel" => serde_json::json!(self.dbg.trace_selected()),
             "profile" => serde_json::json!({"text": self.dbg.profile()}),
             "bps" => serde_json::json!(self
                 .dbg

@@ -1506,6 +1506,94 @@ fn log_save_writes_the_log_file() {
 }
 
 #[test]
+fn trace_stops_when_execution_enters_a_range_or_matches_an_instruction() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let nfp = dbg.symbol("nfp").expect("nfp");
+    let code = dbg.disasm(nfp, 12).expect("nfp");
+    let ret_at = code.iter().position(|row| row.text.starts_with("ret")).expect("ret");
+    assert!(ret_at >= 3, "{:?}", code.iter().map(|row| &row.text).collect::<Vec<_>>());
+    let steps = ret_at as u32;
+
+    dbg.command(&format!("set rip 0x{:x}", code[0].addr)).expect("rip");
+    let stop = dbg
+        .command(&format!("trace {steps} range 0x{:x} 0x{:x}", code[2].addr, code[ret_at].addr))
+        .expect("range");
+    assert!(stop.contains("step"), "{stop}");
+    let rip = dbg.eval("rip").expect("rip");
+    assert!(rip >= code[2].addr && rip < code[ret_at].addr, "range stop {rip:#x}");
+    assert!(dbg.trace_lines().len() < steps as usize, "{:?}", dbg.trace_lines());
+    assert!(
+        dbg.trace_lines().iter().any(|row| trace_addr(row) < code[2].addr),
+        "{:?}",
+        dbg.trace_lines()
+    );
+
+    let needle = code[1..ret_at]
+        .iter()
+        .map(|row| row.text.split_whitespace().next().unwrap_or("").to_string())
+        .find(|word| !word.is_empty() && word != code[1].text.split_whitespace().next().unwrap_or(""))
+        .unwrap_or_else(|| "ret".into());
+    dbg.command(&format!("set rip 0x{:x}", code[0].addr)).expect("rip");
+    let stop = dbg.command(&format!("trace {steps} text {needle}")).expect("text");
+    assert!(stop.contains("step"), "{stop}");
+    let landed = dbg.disasm(dbg.eval("rip").expect("rip"), 1).expect("insn");
+    assert!(
+        landed[0].text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()),
+        "{}",
+        landed[0].text
+    );
+    assert!(
+        dbg.trace_lines().iter().any(|row| !trace_insn(row).to_ascii_lowercase().contains(&needle.to_ascii_lowercase())),
+        "{:?}",
+        dbg.trace_lines()
+    );
+}
+
+#[test]
+fn browsing_a_trace_row_shows_its_registers_and_leaves_the_process() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("set rax 0x1111").expect("set");
+    dbg.command("trace 2").expect("trace");
+    let rows = dbg.trace_lines();
+    assert!(rows.len() >= 2, "{rows:?}");
+    let shown = dbg.command("traceview 0").expect("view");
+    assert!(shown.contains("trace row 0"), "{shown}");
+    let browsed = dbg
+        .registers()
+        .expect("regs")
+        .into_iter()
+        .find(|row| row.name == "rax")
+        .expect("rax")
+        .value;
+    let browsed_rip = dbg
+        .registers()
+        .expect("regs")
+        .into_iter()
+        .find(|row| row.name == "rip")
+        .expect("rip")
+        .value;
+    assert_eq!(browsed_rip, trace_addr(&rows[0]), "{shown}");
+    let listed = dbg.command("regs").expect("regs");
+    assert!(listed.contains("trace row 0"), "{listed}");
+    assert!(listed.contains(&format!("{browsed:x}")), "{listed}");
+    dbg.command("set rax 0x2222").expect("change");
+    let again = dbg.command("traceview 0").expect("view again");
+    assert!(again.contains(&format!("rax {browsed:#x}")) || again.contains("trace row 0"), "{again}");
+    assert_eq!(
+        dbg.registers().expect("regs").into_iter().find(|row| row.name == "rax").expect("rax").value,
+        browsed
+    );
+    assert_eq!(dbg.eval("rax").expect("live rax"), 0x2222);
+    dbg.command("traceview off").expect("off");
+    assert_eq!(
+        dbg.registers().expect("regs").into_iter().find(|row| row.name == "rax").expect("rax").value,
+        0x2222
+    );
+}
+
+#[test]
 fn trace_stops_when_rax_holds_the_wide_constant() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
@@ -2296,27 +2384,24 @@ fn trace_limits_marks_unhit_profile_and_range_breakpoints() {
 
     let window = &code[1..=ret_at];
     let word_of = |text: &str| text.split_whitespace().next().unwrap_or("").to_string();
+    let first = word_of(&code[1].text);
     let needle = window
         .iter()
         .map(|row| word_of(&row.text))
-        .find(|word| {
-            let n = window.iter().filter(|row| word_of(&row.text) == *word).count();
-            !word.is_empty() && n < window.len()
-        })
+        .find(|word| !word.is_empty() && *word != first)
         .expect("mnemonic");
     dbg.command(&format!("set rip 0x{:x}", code[0].addr)).expect("text rip");
-    dbg.command(&format!("trace {steps} text {needle}")).expect("text trace");
+    let stop = dbg.command(&format!("trace {steps} text {needle}")).expect("text trace");
+    assert!(stop.contains("step"), "{stop}");
+    let landed = dbg.disasm(dbg.eval("rip").expect("rip"), 1).expect("landed");
+    assert_eq!(word_of(&landed[0].text), needle, "{}", landed[0].text);
     let text_rows = dbg.trace_lines();
-    assert!(!text_rows.is_empty(), "text filter kept nothing for {needle}");
-    assert!(text_rows.len() < steps as usize, "{text_rows:?}");
-    for row in &text_rows {
-        assert_eq!(word_of(trace_insn(row)), needle, "{row}");
-    }
-    let passed: Vec<u64> = text_rows.iter().map(|row| trace_addr(row)).collect();
-    let dropped = window.iter().any(|row| {
-        word_of(&row.text) != needle && !passed.contains(&row.addr) && row.addr < dbg.eval("rip").expect("rip")
-    });
-    assert!(dropped, "text filter dropped nothing\n{text_rows:?}");
+    assert!(!text_rows.is_empty(), "text trace recorded nothing for {needle}");
+    assert!(text_rows.len() <= steps as usize, "{text_rows:?}");
+    assert!(
+        text_rows.iter().any(|row| word_of(trace_insn(row)) != needle),
+        "text trace kept only the matching instruction\n{text_rows:?}"
+    );
 
     let pid = dbg.pid().expect("pid");
     let path_a = std::env::temp_dir().join(format!("oliverdbg-trace-a-{pid}.txt"));
@@ -2340,15 +2425,18 @@ fn trace_limits_marks_unhit_profile_and_range_breakpoints() {
     assert!(diff.contains(&format!("only {unique:#x}")), "{diff}");
 
     dbg.command(&format!("set rip 0x{:x}", code[0].addr)).expect("range rip");
-    dbg.command(&format!("trace {steps} range 0x{:x} 0x{:x}", code[0].addr, code[2].addr)).expect("range");
+    let stop = dbg
+        .command(&format!("trace {steps} range 0x{:x} 0x{:x}", code[2].addr, code[ret_at].addr))
+        .expect("range");
+    assert!(stop.contains("step"), "{stop}");
+    let rip = dbg.eval("rip").expect("range rip");
+    assert!(rip >= code[2].addr && rip < code[ret_at].addr, "stopped at {rip:#x}");
     let range_rows = dbg.trace_lines();
-    assert!(!range_rows.is_empty(), "range filter kept nothing");
-    assert!(range_rows.len() < steps as usize, "{range_rows:?}");
-    for row in &range_rows {
-        let addr = trace_addr(row);
-        assert!(addr >= code[0].addr && addr < code[2].addr, "{addr:#x} in {row}");
-    }
-    assert!(range_rows.iter().all(|row| trace_addr(row) != code[2].addr), "{range_rows:?}");
+    assert!(!range_rows.is_empty(), "range trace recorded nothing");
+    assert!(
+        range_rows.iter().any(|row| trace_addr(row) < code[2].addr),
+        "range trace dropped the steps before the range\n{range_rows:?}"
+    );
 
     let spin = dbg.symbol("spin_back").expect("spin");
     dbg.command(&format!("set rip 0x{spin:x}")).expect("spin");

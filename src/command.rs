@@ -311,7 +311,15 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             let index = need(&args, 1)?.parse::<usize>().map_err(|_| err("trace row is not an integer"))?;
             dbg.trace_load(index)?;
             Ok(format!("loaded trace row {index}"))
-        },
+        }
+        "traceview" => {
+            if args.get(1).map(String::as_str) == Some("off") {
+                dbg.trace_view_clear();
+                return Ok("live registers".into());
+            }
+            let index = need(&args, 1)?.parse::<usize>().map_err(|_| err("trace row is not an integer"))?;
+            dbg.trace_view(index)
+        }
         "hittrace" => Ok(dbg.hittrace()),
         "hitdec" => {
             let addr = dbg.eval(need(&args, 1)?)?;
@@ -596,7 +604,7 @@ const COMMANDS: &[&str] = &[
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
-    "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
+    "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
     "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig",
@@ -1141,9 +1149,16 @@ fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
 fn fmt_regs(dbg: &Debugger) -> Result<String> {
     let rows = dbg.registers()?;
     let mut out = String::new();
+    if let Some(index) = dbg.trace_selected() {
+        out.push_str(&format!("trace row {index}\n"));
+    }
     for row in rows {
         let mark = if row.changed { "*" } else { " " };
-        out.push_str(&format!("{mark}{:<8} {}\n", row.name, row.text));
+        if row.text.is_empty() {
+            out.push_str(&format!("{mark}{:<8} {:x}\n", row.name, row.value));
+        } else {
+            out.push_str(&format!("{mark}{:<8} {:x}  {}\n", row.name, row.value, row.text));
+        }
     }
     Ok(out)
 }
@@ -1449,9 +1464,11 @@ findaccess <expr> [cap]    log the access and continue, then stop at the cap
 sym <name> | label <expr> <name> | comment <expr> <text>
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
-trace [over] <count>       steps. if <expr>, text <words>, or range <a> <b>
+trace [over] <count>       steps. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
 trace save|diff <path>     write the trace, or name an address only one side has
 tracefind <text>           trace rows whose address or text contains that
+traceview <row>            show that row's saved registers. live registers stay
+traceview off              show the live registers again
 traceload <row>            copy that row's general registers back. memory stays
 unhit                      step until an instruction the hit trace has not recorded
 profile [time]             most hits first, or most time when time is asked
