@@ -3688,6 +3688,102 @@ fn breakpoints_and_restart_work_while_the_process_runs() {
     assert!(listed.contains(&format!("{again:#x}")), "{listed}");
 }
 
+#[test]
+fn hardware_and_memory_breakpoints_take_a_condition_and_a_log() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+
+    dbg.command("bph hit if hits == 2").expect("hw exec condition");
+    let listed = dbg.command("bl").expect("bl hw");
+    assert!(listed.contains("hits == 2"), "{listed}");
+    assert!(listed.contains("hw exec"), "{listed}");
+    let stop = dbg.command("g").expect("second hw exec");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("hw bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(bp.condition, "hits == 2");
+    assert_eq!(u32_at(&dbg, box_addr), 0x11223345);
+
+    dbg.command("bc *").expect("clear hw");
+    dbg.command("bph hit log seen={hits} box={[box]} if hits == 2")
+        .expect("hw log");
+    let stop = dbg.command("g").expect("logged hw exec");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("logged bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert!(bp.log.contains("seen={hits}"), "{bp:?}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("seen=0x2"), "{log}");
+    assert!(!log.contains("seen=0x1"), "{log}");
+
+    dbg.command("bc *").expect("clear log");
+    dbg.command(&format!("bpm {box_addr:x} w 4 if hits == 2"))
+        .expect("hw write condition");
+    let stop = dbg.command("g").expect("second write");
+    assert!(
+        matches!(
+            dbg.stop().expect("write stop").reason,
+            StopReason::Breakpoint { .. }
+        ),
+        "{stop}"
+    );
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == box_addr)
+        .expect("write bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(bp.condition, "hits == 2");
+
+    dbg.command("bc *").expect("clear write");
+    let page = dbg
+        .command(&format!("bpm {box_addr:x} w 3 if hits == 2"))
+        .expect("page condition");
+    assert!(page.contains("page"), "{page}");
+    let stop = dbg.command("g").expect("second page hit");
+    assert!(
+        matches!(
+            dbg.stop().expect("page stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == box_addr)
+        .expect("page bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+
+    dbg.command("bc *").expect("clear page");
+    dbg.command("bph hit if hits == 2").expect("hw before restart");
+    dbg.command("restart").expect("restart");
+    let _restart_bomb = Bomb::arm(dbg.pid().expect("restart pid"));
+    let hit = dbg.symbol("hit").expect("hit after restart");
+    let listed = dbg.command("bl").expect("bl after restart");
+    assert!(listed.contains("hits == 2"), "{listed}");
+    assert!(listed.contains(&format!("{hit:#x}")), "{listed}");
+    let stop = dbg.command("g").expect("second hit after restart");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("restarted bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+}
+
 fn exportlib() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("exportlib.so")
 }
