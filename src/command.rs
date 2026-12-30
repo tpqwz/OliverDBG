@@ -1641,7 +1641,7 @@ rt <expr>                  run until address
 bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
 bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
 bph <expr> [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
-bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint. size 1/2/4/8 aligned uses DR
+bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint on that range. aligned size 1/2/4/8 uses DR. a longer range stops only inside it
 whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
 bplog <expr> [text] [if <expr>]  log and continue. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint

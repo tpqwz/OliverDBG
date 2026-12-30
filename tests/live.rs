@@ -3784,6 +3784,91 @@ fn hardware_and_memory_breakpoints_take_a_condition_and_a_log() {
     assert_eq!(bp.hits, 2, "{bp:?}");
 }
 
+#[test]
+fn memory_breakpoint_stops_only_inside_the_range() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let marker = dbg.symbol("marker").expect("marker");
+    let touch = dbg.symbol("touch_marker").expect("touch_marker");
+    run_until(&dbg, hit);
+
+    let rows = dbg.disasm(hit, 8).expect("hit listing");
+    assert!(rows.len() >= 3, "{rows:?}");
+    let start = rows[1].addr;
+    let len = rows[2].next.saturating_sub(start).max(2);
+    dbg.command("bc *").expect("clear entry bp");
+    let placed = dbg
+        .command(&format!("bpm {start:x} x {len}"))
+        .expect("exec range");
+    assert!(placed.contains("page exec"), "{placed}");
+    let stop = dbg.command("g").expect("exec range");
+    let rip = reg(&dbg, "rip");
+    assert!(
+        rip >= start && rip < start + len,
+        "rip {rip:#x} range {start:#x}+{len} {stop}"
+    );
+    assert_ne!(rip, hit, "stopped at the function entry, outside the range");
+    assert!(
+        matches!(
+            dbg.stop().expect("exec stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+
+    dbg.command("bc *").expect("clear exec");
+    dbg.command(&format!("bp {hit:x}")).expect("rearm hit");
+    let stop = dbg.command("g").expect("next hit");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+
+    let placed = dbg
+        .command(&format!("bpm {marker:x} w 3"))
+        .expect("range watch");
+    assert!(placed.contains("page write 3"), "{placed}");
+    let stop = dbg.command("g").expect("box write stays outside the marker range");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker bp");
+    assert_eq!(watched.hits, 0, "{watched:?}");
+
+    dbg.command(&format!("set rip {touch:x}")).expect("touch");
+    let stop = dbg.command("g").expect("marker write");
+    assert!(
+        matches!(
+            dbg.stop().expect("marker stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker hit");
+    assert_eq!(watched.hits, 1, "{watched:?}");
+
+    dbg.command("bc *").expect("clear marker");
+    dbg.command(&format!("bpm {marker:x} w 3")).expect("range before restart");
+    dbg.command("restart").expect("restart");
+    let _restart = Bomb::arm(dbg.pid().expect("pid"));
+    let hit = dbg.symbol("hit").expect("hit after restart");
+    let marker = dbg.symbol("marker").expect("marker after restart");
+    let reached = run_until(&dbg, hit);
+    assert_eq!(reached.rip, hit, "{reached:?}");
+    let stop = dbg.command("g").expect("box write after restart");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker after restart");
+    assert_eq!(watched.hits, 0, "{watched:?}");
+}
+
 fn exportlib() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("exportlib.so")
 }

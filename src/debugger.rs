@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PAGE: u64 = 4096;
+/// Longest memory-breakpoint range. A larger request would guard too many pages.
+const MAX_MEM_RANGE: u64 = 1 << 20;
 /// `si_code` values of a SIGTRAP: a finished single step, and an int3.
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
@@ -251,6 +253,7 @@ enum Kind {
     HwAccess,
     PageWrite,
     PageAccess,
+    PageExec,
 }
 
 impl Kind {
@@ -262,12 +265,16 @@ impl Kind {
             Kind::HwAccess => "hw access",
             Kind::PageWrite => "page write",
             Kind::PageAccess => "page access",
+            Kind::PageExec => "page exec",
         }
     }
     fn is_hw(self) -> bool {
         matches!(self, Kind::HwExec | Kind::HwWrite | Kind::HwAccess)
     }
     fn is_page(self) -> bool {
+        matches!(self, Kind::PageWrite | Kind::PageAccess | Kind::PageExec)
+    }
+    fn is_page_data(self) -> bool {
         matches!(self, Kind::PageWrite | Kind::PageAccess)
     }
 }
@@ -310,6 +317,8 @@ struct Inner {
     bps: Vec<Bp>,
     until: Option<u64>,
     rearm_after_step: Option<u64>,
+    /// Instruction pointer whose page-exec guard was lifted so that instruction can run.
+    page_exec_hold: Option<u64>,
     pending_raw: Option<RawStop>,
     pending_signal: Option<i32>,
     need_rf: bool,
@@ -1212,7 +1221,8 @@ impl Debugger {
             inner.add_hw(addr, kind, len, 0, condition, log_only, log_text)
         })
     }
-    /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard.
+    /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard
+    /// that stops only when the access overlaps `[addr, addr+len)`.
     pub fn set_memory_bp(&self, addr: u64, access: &str, len: u64) -> Result<String> {
         self.set_memory_bp_full(addr, access, len, None, false, None)
     }
@@ -1226,10 +1236,18 @@ impl Debugger {
         log_only: bool,
         log_text: Option<String>,
     ) -> Result<String> {
-        let len = len.max(1);
+        if len == 0 || len > MAX_MEM_RANGE {
+            return Err(err("memory breakpoint length is 1..=1048576"));
+        }
         if matches!(access, "x" | "exec") {
-            self.set_hw_bp_full(addr, "x", 1, condition, log_only, log_text)?;
-            return Ok(format!("hw exec at {addr:#x}"));
+            if len == 1 {
+                self.set_hw_bp_full(addr, "x", 1, condition, log_only, log_text)?;
+                return Ok(format!("hw exec at {addr:#x}"));
+            }
+            self.inner.borrow_mut().with_run_hold(|inner| {
+                inner.add_page(addr, len, Kind::PageExec, condition, log_only, log_text)
+            })?;
+            return Ok(format!("page exec {len} at {addr:#x}"));
         }
         let write = matches!(access, "w" | "write");
         if !write && !matches!(access, "rw" | "access") {
@@ -1241,11 +1259,12 @@ impl Debugger {
             self.set_hw_bp_full(addr, kind, len, condition, log_only, log_text)?;
             return Ok(format!("hw {kind} {len} at {addr:#x}"));
         }
+        let kind = if write { Kind::PageWrite } else { Kind::PageAccess };
         self.inner.borrow_mut().with_run_hold(|inner| {
-            inner.add_page(addr, len, !write, condition, log_only, log_text)
+            inner.add_page(addr, len, kind, condition, log_only, log_text)
         })?;
         Ok(format!(
-            "page {} at {addr:#x}",
+            "page {} {len} at {addr:#x}",
             if write { "write" } else { "access" }
         ))
     }
@@ -1612,6 +1631,7 @@ impl Inner {
             bps: Vec::new(),
             until: None,
             rearm_after_step: None,
+            page_exec_hold: None,
             pending_raw: None,
             pending_signal: None,
             need_rf: false,
@@ -1848,6 +1868,7 @@ impl Inner {
         self.bps.clear();
         self.until = None;
         self.rearm_after_step = None;
+        self.page_exec_hold = None;
         self.pending_raw = None;
         self.pending_signal = None;
         self.need_rf = false;
@@ -1974,6 +1995,7 @@ impl Inner {
         self.bps.clear();
         self.until = None;
         self.rearm_after_step = None;
+        self.page_exec_hold = None;
         self.loader_brk = None;
         self.init_brks.clear();
         self.init_wait.clear();
@@ -2147,6 +2169,7 @@ impl Inner {
         self.check_thread_hold(how)?;
         self.apply_rf()?;
         self.sync_hw()?;
+        self.sync_pages()?;
         self.source_left = 0;
         self.source_over = false;
         self.till_user = false;
@@ -2250,11 +2273,21 @@ impl Inner {
     }
 
     fn start_run(&mut self) -> Result<()> {
+        self.prepare_page_exec()?;
         if self.on_soft() {
             let addr = self.rip()?;
             self.disarm(addr)?;
             let stop = self.step_sync()?;
             self.arm_soft(addr)?;
+            self.rearm_page_exec()?;
+            if !self.is_plain_step(&stop)? {
+                self.pending_raw = Some(stop);
+                return Ok(());
+            }
+            let _ = self.tgt()?.clear_dr6(stop.tid);
+        } else if self.page_exec_hold.is_some() {
+            let stop = self.step_sync()?;
+            self.rearm_page_exec()?;
             if !self.is_plain_step(&stop)? {
                 self.pending_raw = Some(stop);
                 return Ok(());
@@ -2439,6 +2472,7 @@ impl Inner {
     }
 
     fn start_step(&mut self) -> Result<()> {
+        self.prepare_page_exec()?;
         if self.on_soft() {
             let addr = self.rip()?;
             self.disarm(addr)?;
@@ -2467,6 +2501,7 @@ impl Inner {
         // stays on itself across single steps, so step over runs it to the next
         // instruction as well.
         if insn.flow == Flow::Call || disasm::repeated_string(&insn.bytes, rip, 64) {
+            self.prepare_page_exec()?;
             if self.on_soft() {
                 self.disarm(rip)?;
                 self.rearm_after_step = Some(rip);
@@ -2487,6 +2522,7 @@ impl Inner {
             return self.start_step();
         }
         let target = self.return_address()?;
+        self.prepare_page_exec()?;
         if self.on_soft() {
             self.disarm(rip)?;
             self.rearm_after_step = Some(rip);
@@ -2943,6 +2979,7 @@ impl Inner {
         if let Some(addr) = stepped_off {
             let _ = self.arm_soft(addr);
         }
+        let _ = self.rearm_page_exec();
         match raw.kind {
             RawKind::Exited(code) => {
                 self.source_left = 0;
@@ -3032,19 +3069,23 @@ impl Inner {
         let rip = self.rip()?;
         if sig == libc::SIGSEGV {
             let fault = self.target.as_ref().unwrap().fault_addr(tid).unwrap_or(0);
-            if let Some(addr) = self.page_bp_at(fault) {
-                self.relax_guard(fault)?;
-                let _ = self.step_sync();
-                self.restrict_guard(fault)?;
-                self.capture()?;
-                self.refresh_stop();
-                let stop = self.consider(addr, 0)?;
-                if stop.is_some() {
-                    self.source_left = 0;
-                    self.record_trace_row();
-                    self.log_line(format!("page breakpoint at {fault:#x}"));
+            if self.page_exec_guarded(rip) {
+                if let Some(addr) = self.page_exec_at(rip) {
+                    self.capture()?;
+                    self.refresh_stop();
+                    let stop = self.consider(addr, 0)?;
+                    if stop.is_some() {
+                        self.source_left = 0;
+                        self.record_trace_row();
+                        self.log_line(format!("page breakpoint at {rip:#x}"));
+                    }
+                    return Ok(stop);
                 }
-                return Ok(stop);
+                return self.pass_exec_miss(rip);
+            }
+            if self.page_data_guarded(fault) {
+                let hit = self.page_data_at(fault, rip);
+                return self.pass_page_fault(fault, hit);
             }
         }
         if sig == libc::SIGTRAP {
@@ -4880,87 +4921,244 @@ impl Inner {
         &mut self,
         addr: u64,
         len: u64,
-        access: bool,
+        kind: Kind,
         condition: Option<String>,
         log_only: bool,
         log_text: Option<String>,
     ) -> Result<()> {
-        if let Ok(maps) = self.tgt()?.maps() {
-            self.maps = maps;
+        if len == 0 || len > MAX_MEM_RANGE {
+            return Err(err("memory breakpoint length is 1..=1048576"));
         }
-        let kind = if access { Kind::PageAccess } else { Kind::PageWrite };
-        if self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
-            if let Some(bp) = self
-                .bps
-                .iter_mut()
-                .find(|b| b.addr == addr && b.kind == kind)
-            {
-                bp.len = len;
-                bp.enabled = true;
-                bp.condition = condition;
-                bp.log_only = log_only;
-                bp.log_text = log_text;
+        self.refresh()?;
+        self.check_page_range(addr, len, kind)?;
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.addr == addr && b.kind == kind)
+        {
+            bp.len = len;
+            bp.enabled = true;
+            bp.condition = condition;
+            bp.log_only = log_only;
+            bp.log_text = log_text;
+        } else {
+            self.bps.push(Bp {
+                addr,
+                kind,
+                len,
+                enabled: true,
+                armed: true,
+                original: 0,
+                condition,
+                log_only,
+                log_text,
+                temporary: false,
+                once: false,
+                hits: 0,
+                cap: 0,
+            });
+        }
+        self.sync_pages()
+    }
+
+    fn check_page_range(&self, addr: u64, len: u64, kind: Kind) -> Result<()> {
+        let end = addr
+            .checked_add(len - 1)
+            .ok_or_else(|| err("memory breakpoint range wraps"))?;
+        let mut page = addr & !(PAGE - 1);
+        let last = end & !(PAGE - 1);
+        loop {
+            let region = self
+                .maps
+                .iter()
+                .find(|r| r.start < page + PAGE && r.end > page)
+                .ok_or_else(|| err("address is not mapped"))?;
+            if kind == Kind::PageExec && !region.executable {
+                return Err(err("that page is not executable"));
             }
-            let page = addr & !(PAGE - 1);
-            if !self.guards.iter().any(|g| g.page == page) {
-                if let Ok(maps) = self.tgt()?.maps() {
-                    self.maps = maps;
-                }
-                let region = self
-                    .maps
-                    .iter()
-                    .find(|r| r.contains(addr))
-                    .cloned()
-                    .ok_or_else(|| err("address is not mapped"))?;
-                let original = region.prot();
-                let restricted = if access { 0 } else { original & !2 };
-                self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
-                self.guards.push(Guard { page, original, restricted });
+            if kind.is_page_data() && region.executable {
+                return Err(err(
+                    "that page is executable. Use a hardware execute breakpoint instead of a page guard.",
+                ));
             }
-            return Ok(());
+            if page == last {
+                break;
+            }
+            page += PAGE;
         }
-        let page = addr & !(PAGE - 1);
-        let region = self
-            .maps
-            .iter()
-            .find(|r| r.contains(addr))
-            .cloned()
-            .ok_or_else(|| err("address is not mapped"))?;
-        if region.executable {
-            return Err(err(
-                "that page is executable. Use a hardware execute breakpoint instead of a page guard.",
-            ));
-        }
-        let original = region.prot();
-        let restricted = if access { 0 } else { original & !2 };
-        if self.guards.iter().any(|g| g.page == page) {
-            return Err(err("that page is already guarded"));
-        }
-        self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
-        self.guards.push(Guard { page, original, restricted });
-        self.bps.push(Bp {
-            addr,
-            kind,
-            len,
-            enabled: true,
-            armed: true,
-            original: 0,
-            condition,
-            log_only,
-            log_text,
-            temporary: false,
-            once: false,
-            hits: 0,
-            cap: 0,
-        });
         Ok(())
     }
 
-    fn page_bp_at(&self, fault: u64) -> Option<u64> {
-        let page = fault & !(PAGE - 1);
+    fn page_exec_at(&self, rip: u64) -> Option<u64> {
         self.bps.iter().find_map(|bp| {
-            (bp.enabled && bp.kind.is_page() && (bp.addr & !(PAGE - 1)) == page).then_some(bp.addr)
+            (bp.enabled && bp.kind == Kind::PageExec && rip >= bp.addr && rip < bp.addr.saturating_add(bp.len))
+                .then_some(bp.addr)
         })
+    }
+
+    fn page_exec_guarded(&self, rip: u64) -> bool {
+        let page = rip & !(PAGE - 1);
+        self.guards.iter().any(|g| g.page == page)
+            && self.bps.iter().any(|bp| bp.enabled && bp.kind == Kind::PageExec && Self::covers_page(bp, page))
+    }
+
+    fn page_data_guarded(&self, fault: u64) -> bool {
+        let page = fault & !(PAGE - 1);
+        self.guards.iter().any(|g| g.page == page)
+            && self
+                .bps
+                .iter()
+                .any(|bp| bp.enabled && bp.kind.is_page_data() && Self::covers_page(bp, page))
+    }
+
+    fn page_data_at(&self, fault: u64, rip: u64) -> Option<u64> {
+        let spans = self.access_spans(rip, fault);
+        self.bps.iter().find_map(|bp| {
+            if !(bp.enabled && bp.kind.is_page_data()) {
+                return None;
+            }
+            spans
+                .iter()
+                .any(|&(at, len)| disasm::ranges_overlap(at, len, bp.addr, bp.len))
+                .then_some(bp.addr)
+        })
+    }
+
+    fn access_spans(&self, rip: u64, fault: u64) -> Vec<(u64, u64)> {
+        let mut spans = vec![(fault, 1)];
+        let Ok(bytes) = self.read_vec(rip, 15) else {
+            return spans;
+        };
+        let regs = self.regs.clone().unwrap_or_default();
+        for span in disasm::memory_accesses(&bytes, rip, |name| regs.get(name)) {
+            if !spans.contains(&span) {
+                spans.push(span);
+            }
+        }
+        spans
+    }
+
+    fn covers_page(bp: &Bp, page: u64) -> bool {
+        let end = bp.addr.saturating_add(bp.len.max(1));
+        bp.addr < page + PAGE && end > page
+    }
+
+    /// Step an instruction that faulted on a guarded code page outside the watched range.
+    /// If that step lands inside the range, stop there.
+    fn pass_exec_miss(&mut self, at: u64) -> Result<Option<StopInfo>> {
+        self.relax_guard(at)?;
+        let stepped = self.step_sync();
+        self.restrict_guard(at)?;
+        let raw = stepped?;
+        let stepped_ok = self.stepped_through(&raw)?;
+        self.clear_step_state(raw.tid)?;
+        self.capture()?;
+        self.refresh_stop();
+        let rip = self.rip()?;
+        if let Some(addr) = self.page_exec_at(rip) {
+            let stop = self.consider(addr, 0)?;
+            if stop.is_some() {
+                self.source_left = 0;
+                self.record_trace_row();
+                self.log_line(format!("page breakpoint at {rip:#x}"));
+            }
+            return Ok(stop);
+        }
+        if !stepped_ok {
+            self.pending_raw = Some(raw);
+        }
+        self.resume_passed()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    fn clear_step_state(&mut self, tid: i32) -> Result<()> {
+        let _ = self.tgt()?.clear_dr6(tid);
+        if let Ok(mut regs) = self.tgt()?.regs() {
+            if regs.eflags & 0x100 != 0 {
+                regs.eflags &= !0x100;
+                let _ = self.tgt()?.set_regs(&regs);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a guarded access. `hit` is the breakpoint address when the access
+    /// overlaps a watched range. A miss steps the access and keeps running.
+    fn pass_page_fault(&mut self, at: u64, hit: Option<u64>) -> Result<Option<StopInfo>> {
+        self.relax_guard(at)?;
+        let stepped = self.step_sync();
+        self.restrict_guard(at)?;
+        let raw = stepped?;
+        let stepped_ok = self.stepped_through(&raw)?;
+        self.clear_step_state(raw.tid)?;
+        self.capture()?;
+        self.refresh_stop();
+        if let Some(addr) = hit {
+            let stop = self.consider(addr, 0)?;
+            if stop.is_some() {
+                self.source_left = 0;
+                self.record_trace_row();
+                self.log_line(format!("page breakpoint at {at:#x}"));
+            }
+            return Ok(stop);
+        }
+        if !stepped_ok {
+            self.pending_raw = Some(raw);
+        }
+        self.resume_passed()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    /// True when `raw` is the single step that finished a guarded access.
+    /// Relaxing the page runs an injected `mprotect` syscall first. That step
+    /// can leave DR6 clear and `si_code` at `TRAP_BRKPT`, so a later user step
+    /// is still the finished access unless it is an int3 or a hardware hit.
+    fn stepped_through(&self, raw: &RawStop) -> Result<bool> {
+        if self.is_plain_step(raw)? {
+            return Ok(true);
+        }
+        let RawKind::Signal(sig) = raw.kind else {
+            return Ok(false);
+        };
+        if sig != libc::SIGTRAP {
+            return Ok(false);
+        }
+        if !self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.step_requested(raw.tid))
+        {
+            return Ok(false);
+        }
+        let dr6 = self.target.as_ref().unwrap().dr6(raw.tid).unwrap_or(0);
+        if dr6 & 0xF != 0 {
+            return Ok(false);
+        }
+        let rip = self
+            .target
+            .as_ref()
+            .and_then(|target| target.regs().ok())
+            .map(|regs| regs.rip)
+            .unwrap_or(0);
+        Ok(!self.hit_int3(raw.tid, dr6, rip, None))
+    }
+
+    fn prepare_page_exec(&mut self) -> Result<()> {
+        let rip = self.rip()?;
+        if self.page_exec_at(rip).is_some() {
+            self.relax_guard(rip)?;
+            self.page_exec_hold = Some(rip);
+        }
+        Ok(())
+    }
+
+    fn rearm_page_exec(&mut self) -> Result<()> {
+        if let Some(rip) = self.page_exec_hold.take() {
+            self.restrict_guard(rip)?;
+        }
+        Ok(())
     }
 
     fn relax_guard(&mut self, addr: u64) -> Result<()> {
@@ -4980,21 +5178,82 @@ impl Inner {
     }
 
     fn sync_pages(&mut self) -> Result<()> {
-        let wanted: Vec<u64> = self
-            .bps
-            .iter()
-            .filter(|b| b.enabled && b.kind.is_page())
-            .map(|b| b.addr & !(PAGE - 1))
-            .collect();
-        let old = std::mem::take(&mut self.guards);
-        for g in old {
-            if wanted.contains(&g.page) {
-                self.guards.push(g);
-            } else if let Some(target) = self.target.as_mut() {
-                let _ = target.remote_mprotect(g.page, PAGE, g.original);
+        // Read maps for the protection to restore. Do not store them on the
+        // session: `refresh` rebuilds the module list only when the cached
+        // maps change, and a one-shot breakpoint removes itself before that.
+        let maps = self.tgt()?.maps().unwrap_or_else(|_| self.maps.clone());
+        let mut wanted: Vec<u64> = Vec::new();
+        for bp in self.bps.iter().filter(|b| b.enabled && b.kind.is_page()) {
+            let end = bp.addr.saturating_add(bp.len.max(1)).saturating_sub(1);
+            let mut page = bp.addr & !(PAGE - 1);
+            let last = end & !(PAGE - 1);
+            loop {
+                if !wanted.contains(&page) {
+                    wanted.push(page);
+                }
+                if page == last {
+                    break;
+                }
+                page += PAGE;
             }
         }
+        let old = std::mem::take(&mut self.guards);
+        for g in &old {
+            if !wanted.contains(&g.page) {
+                if let Some(target) = self.target.as_mut() {
+                    let _ = target.remote_mprotect(g.page, PAGE, g.original);
+                }
+            }
+        }
+        for page in wanted {
+            let Some(region) = maps
+                .iter()
+                .find(|r| r.start < page + PAGE && r.end > page)
+                .cloned()
+            else {
+                continue;
+            };
+            // A second sync sees the restricted mapping. Keep the protection
+            // recorded when the guard was first armed.
+            let original = old
+                .iter()
+                .find(|g| g.page == page)
+                .map(|g| g.original)
+                .unwrap_or_else(|| region.prot());
+            let restricted = self.restrict_prot(page, original);
+            self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
+            self.guards.push(Guard {
+                page,
+                original,
+                restricted,
+            });
+        }
         Ok(())
+    }
+
+    fn restrict_prot(&self, page: u64, original: i32) -> i32 {
+        let mut access = false;
+        let mut write = false;
+        let mut exec = false;
+        for bp in self.bps.iter().filter(|b| b.enabled && b.kind.is_page() && Self::covers_page(b, page)) {
+            match bp.kind {
+                Kind::PageAccess => access = true,
+                Kind::PageWrite => write = true,
+                Kind::PageExec => exec = true,
+                _ => {}
+            }
+        }
+        if access {
+            return 0;
+        }
+        let mut prot = original;
+        if write {
+            prot &= !2;
+        }
+        if exec {
+            prot &= !4;
+        }
+        prot
     }
 
     fn read_raw(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -7204,7 +7463,7 @@ impl Inner {
                     .add_page(
                         addr,
                         bp.len.max(1),
-                        false,
+                        Kind::PageWrite,
                         bp.condition.clone(),
                         bp.log_only,
                         bp.log_text.clone(),
@@ -7214,7 +7473,17 @@ impl Inner {
                     .add_page(
                         addr,
                         bp.len.max(1),
-                        true,
+                        Kind::PageAccess,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page exec" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        Kind::PageExec,
                         bp.condition.clone(),
                         bp.log_only,
                         bp.log_text.clone(),
