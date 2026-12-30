@@ -1717,6 +1717,10 @@ extern "C" fn keys(api: *const ViewApi) {
         jump_proc(api, "nproc");
     } else if key_pressed(api, "Ctrl+ArrowUp") {
         jump_proc(api, "pproc");
+    } else if key_pressed(api, "Alt+F8") {
+        jump_proc(api, "nref");
+    } else if key_pressed(api, "Alt+F7") {
+        jump_proc(api, "pref");
     } else if key_pressed(api, "ArrowUp") {
         move_sel(api, -1);
     } else if key_pressed(api, "ArrowDown") {
@@ -2006,6 +2010,10 @@ mod tests {
             "0x3000  hit".into()
         } else if line.starts_with("pproc") {
             "0x2000  main".into()
+        } else if line.starts_with("nref") {
+            "0x3100  box".into()
+        } else if line.starts_with("pref") {
+            "0x2100  box".into()
         } else {
             String::new()
         };
@@ -2353,6 +2361,53 @@ mod tests {
             assert!(sim.ran.iter().any(|line| line == "nproc 2368"), "{:?}", sim.ran);
             assert_eq!(sim.nums.get("sel").copied(), Some(0x3000));
             assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("3000"));
+            sim.key.clear();
+            sim.ran.clear();
+            sim.nums.clear();
+            sim.texts.clear();
+        });
+    }
+
+    #[test]
+    fn alt_f8_goes_to_the_next_reference() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.ran.clear();
+            sim.key = "Alt+F8".into();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 0x2368);
+            sim.texts.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.ran.iter().any(|line| line == "nref 2368"), "{:?}", sim.ran);
+            assert_eq!(sim.nums.get("sel").copied(), Some(0x3100));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("3100"));
+            sim.key.clear();
+            sim.ran.clear();
+            sim.nums.clear();
+            sim.texts.clear();
+        });
+    }
+
+    #[test]
+    fn alt_f7_goes_to_the_previous_reference() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.ran.clear();
+            sim.key = "Alt+F7".into();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 0x2368);
+            sim.texts.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.ran.iter().any(|line| line == "pref 2368"), "{:?}", sim.ran);
+            assert_eq!(sim.nums.get("sel").copied(), Some(0x2100));
             sim.key.clear();
             sim.ran.clear();
             sim.nums.clear();

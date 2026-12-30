@@ -5550,3 +5550,56 @@ fn next_and_previous_procedure_walk_function_starts() {
         }
     }
 }
+
+fn xref_addrs(text: &str) -> Vec<u64> {
+    let mut addrs: Vec<u64> = text
+        .lines()
+        .filter_map(|line| {
+            let tok = line.split_whitespace().next()?;
+            u64::from_str_radix(tok.trim_start_matches("0x"), 16).ok()
+        })
+        .collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+}
+
+#[test]
+fn next_and_previous_reference_walk_xref_sites() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    run_until(&dbg, main);
+    dbg.command("analyze").expect("analyze");
+    let box_addr = dbg.symbol("box").expect("box");
+    let listed = dbg.command(&format!("xref {box_addr:x}")).expect("xref box");
+    let sites = xref_addrs(&listed);
+    assert!(sites.len() >= 2, "box needs two references: {listed}");
+    let first = sites[0];
+    let second = sites[1];
+    let next = dbg.command(&format!("nref {first:x}")).expect("nref from first");
+    assert_eq!(proc_addr(&next), second, "{next}");
+    assert!(
+        dbg.listed_rows().iter().any(|row| row.addr == second),
+        "nref row missed {second:#x}"
+    );
+    let back = dbg.command(&format!("pref {second:x}")).expect("pref from second");
+    assert_eq!(proc_addr(&back), first, "{back}");
+    let from_main = dbg.command("nref").expect("nref from main");
+    let after_main = sites.iter().copied().find(|addr| *addr > main).expect("reference after main");
+    assert_eq!(proc_addr(&from_main), after_main, "{from_main}");
+    let before_main = sites.iter().copied().rev().find(|addr| *addr < main).expect("reference before main");
+    let prev = dbg.command("pref").expect("pref from main");
+    assert_eq!(proc_addr(&prev), before_main, "{prev}");
+    let last = *sites.last().expect("last");
+    let missing = dbg.command(&format!("nref {last:x}")).expect_err("no next reference");
+    assert!(missing.to_string().contains("no next reference"), "{missing}");
+    let first_prev = dbg.command(&format!("pref {first:x}")).expect_err("no previous reference");
+    assert!(first_prev.to_string().contains("no previous reference"), "{first_prev}");
+    let hit = dbg.symbol("hit").expect("hit");
+    let callers = dbg.command(&format!("xref {hit:x}")).expect("xref hit");
+    let hit_sites = xref_addrs(&callers);
+    assert!(!hit_sites.is_empty(), "{callers}");
+    let from_hit = dbg.command(&format!("nref {hit:x}")).expect("nref from hit");
+    assert!(hit_sites.contains(&proc_addr(&from_hit)), "{from_hit} not in {callers}");
+}

@@ -933,6 +933,13 @@ extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 
     if name == "Ctrl+ArrowUp" {
         return i32::from(ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowUp)));
     }
+    // Alt+F8 and Alt+F7 are next and previous reference. Consume them so F8 and F7 do not also step.
+    if name == "Alt+F8" {
+        return i32::from(ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F8)));
+    }
+    if name == "Alt+F7" {
+        return i32::from(ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F7)));
+    }
     let physical = oliverdbg::windowset::bound_key(name, &app(user).prefs);
     let Some(key) = key_code(&physical) else {
         return 0;
@@ -940,6 +947,9 @@ extern "C" fn host_key(user: *mut std::ffi::c_void, name: *const c_char) -> i32 
     if matches!(key, egui::Key::ArrowDown | egui::Key::ArrowUp)
         && ctx.input(|i| i.modifiers.ctrl)
     {
+        return 0;
+    }
+    if matches!(key, egui::Key::F7 | egui::Key::F8) && ctx.input(|i| i.modifiers.alt) {
         return 0;
     }
     i32::from(ctx.input(|i| i.key_pressed(key)))
@@ -1289,7 +1299,7 @@ impl App {
                 let head = line.split_whitespace().next().unwrap_or("");
                 if matches!(
                     head.to_ascii_lowercase().as_str(),
-                    "nproc" | "nextproc" | "pproc" | "prevproc"
+                    "nproc" | "nextproc" | "pproc" | "prevproc" | "nref" | "nextref" | "pref" | "prevref"
                 ) {
                     if let Some(addr) = text.split_whitespace().next().and_then(parse_hex) {
                         follow_disasm(self, addr);
