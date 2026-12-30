@@ -16,6 +16,10 @@ fn xrefstr() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("xrefstr")
 }
 
+fn wide() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("wide")
+}
+
 fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
 }
@@ -34,10 +38,14 @@ struct Bomb {
 
 impl Bomb {
     fn arm(pid: i32) -> Self {
+        Self::arm_ticks(pid, 80)
+    }
+
+    fn arm_ticks(pid: i32, ticks: u32) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let join = std::thread::spawn(move || {
-            for _ in 0..80 {
+            for _ in 0..ticks {
                 if flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -878,19 +886,18 @@ fn findseq_mask_up_and_last() {
     assert!(libc.contains(&below_addr), "up left libc for {below_addr:#x}");
     let listed = dbg.command("findseq push rbp ; mov rbp").expect("listed");
     let listed_addrs: Vec<u64> = listed.lines().filter_map(row_addr_live).collect();
-    assert_eq!(listed_addrs.len(), 40, "the short listing stays at 40\n{listed}");
-    let cap = *listed_addrs.iter().max().unwrap();
+    assert!(listed_addrs.len() > 40, "search still stops at {} hits\n{listed}", listed_addrs.len());
     let last = dbg.command("findseq last push rbp ; mov rbp").expect("last");
     assert_eq!(last.lines().count(), 1, "{last}");
     let last_addr = row_addr_live(last.lines().next().unwrap()).unwrap();
-    assert!(last_addr > cap, "last {last_addr:#x} is still inside the first 40 (max {cap:#x})\n{last}");
+    assert_eq!(last_addr, *listed_addrs.iter().max().unwrap(), "last {last_addr:#x} is missing from the listing\n{last}");
     let up = dbg.command(&format!("findseq up {last_addr:x} push rbp ; mov rbp")).expect("up at last");
     let up_addr = row_addr_live(up.lines().next().unwrap()).unwrap();
     assert_eq!(up_addr, last_addr, "{up}");
     let prev = dbg.command(&format!("findseq up {:x} push rbp ; mov rbp", last_addr - 1)).expect("up below last");
     let prev_addr = row_addr_live(prev.lines().next().unwrap()).unwrap();
     assert!(prev_addr <= last_addr - 1, "{prev}");
-    assert!(prev_addr > cap, "up returned an early hit {prev_addr:#x}, listing max {cap:#x}\n{prev}");
+    assert!(listed_addrs.contains(&prev_addr), "up returned {prev_addr:#x}, which the listing missed\n{prev}");
 }
 
 /// `push rbp; mov rbp` sites in libc, from /proc maps and a direct memory read.
@@ -945,6 +952,35 @@ fn findasm_call_usleep_hits_the_plt_call() {
     let text = dbg.command("findasm call usleep").expect("findasm");
     assert!(text.to_ascii_lowercase().contains("usleep"), "{text}");
     assert!(text.contains("call"), "{text}");
+}
+
+#[test]
+fn analyze_and_search_cover_a_module_past_the_old_caps() {
+    let dbg = Debugger::new();
+    let stop = dbg.launch(&wide(), &[]).expect("launch");
+    // Analyze of this mapping walks more than two million nops.
+    let _bomb = Bomb::arm_ticks(stop.pid, 300);
+    let text = dbg.symbol("wide_text").expect("wide_text");
+    let tail = dbg.symbol("wide_tail").expect("wide_tail");
+    assert!(tail >= text + 2 * 1024 * 1024, "tail {tail:#x} is not past 2 MiB from {text:#x}");
+    let found = dbg.command("findconst 1badf00d").expect("findconst");
+    assert!(
+        found.contains(&format!("{tail:#x}")) || found.to_ascii_lowercase().contains("1badf00d"),
+        "search missed the tail at {tail:#x}\n{found}"
+    );
+    let bswap = dbg.command("findasm bswap").expect("findasm");
+    assert!(bswap.contains(&format!("{tail:#x}")), "findasm missed the tail\n{bswap}");
+    let nops = dbg.command("findasm nop").expect("nop");
+    assert!(nops.lines().count() > 40, "findasm still stops at {} hits", nops.lines().count());
+    let report = dbg.command("analyze").expect("analyze");
+    let insns = report
+        .split(" instructions")
+        .next()
+        .and_then(|head| head.rsplit(',').next())
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    assert!(insns > 200_000, "analyze stopped at {insns} instructions\n{report}");
+    assert!(insns > 2_000_000, "analyze did not walk the wide mapping ({insns})\n{report}");
 }
 
 #[test]

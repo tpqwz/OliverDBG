@@ -700,7 +700,28 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
         }
         decoder.decode_out(&mut instr);
         if instr.is_invalid() {
-            break;
+            // Mark one byte and decode again from the next. The decoder may
+            // have consumed a following valid byte as part of the bad opcode.
+            let start = match (instr.ip() as usize).checked_sub(ip as usize) {
+                Some(start) if start < bytes.len() => start,
+                _ => break,
+            };
+            let raw = vec![bytes[start]];
+            out.push(Decoded {
+                addr: instr.ip(),
+                len: 1,
+                bytes: raw,
+                text: format!("db {:02x}", bytes[start]),
+                flow: Flow::Other,
+                target: None,
+                mem: None,
+                next: instr.ip().wrapping_add(1),
+            });
+            if decoder.set_position(start + 1).is_err() {
+                break;
+            }
+            decoder.set_ip(instr.ip().wrapping_add(1));
+            continue;
         }
         let mut text = String::new();
         formatter.format(&instr, &mut text);
@@ -847,6 +868,21 @@ mod tests {
         assert_eq!(d[0].text.to_ascii_lowercase(), "nop");
         assert_eq!(d[1].flow, Flow::Return);
         assert_eq!(d[0].next, 0x1001);
+    }
+
+    #[test]
+    fn disassemble_continues_past_an_invalid_byte() {
+        // nop; push es (invalid in 64-bit); nop; ret
+        let bytes = [0x90, 0x06, 0x90, 0xc3];
+        let rows = disassemble(&bytes, 0x1000, 8, 64);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0].text.to_ascii_lowercase(), "nop");
+        assert!(rows[1].text.starts_with("db "), "{:?}", rows[1]);
+        assert_eq!(rows[1].bytes, vec![0x06]);
+        assert_eq!(rows[1].addr, 0x1001);
+        assert_eq!(rows[2].text.to_ascii_lowercase(), "nop");
+        assert_eq!(rows[2].addr, 0x1002);
+        assert_eq!(rows[3].flow, Flow::Return);
     }
 
     #[test]
