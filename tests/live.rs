@@ -4302,3 +4302,57 @@ fn core_dump_shows_the_crash_and_refuses_to_run() {
         .unwrap_err();
     assert!(err.to_string().contains("kill or detach"), "{err}");
 }
+
+#[test]
+fn regs_or_stack_show_the_string_keep_tag_holds() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let keep = dbg.symbol("keep_tag").expect("keep_tag");
+    let tag = dbg.symbol("tag").expect("tag");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main, "{stop:?}");
+    let mut pointed = false;
+    for _ in 0..80 {
+        let bytes = dbg.read_mem(keep, 8).expect("keep_tag");
+        if bytes.len() == 8 && u64::from_le_bytes(bytes.try_into().unwrap()) == tag {
+            pointed = true;
+            break;
+        }
+        dbg.command("t").expect("step");
+    }
+    assert!(pointed, "keep_tag did not point at tag");
+    let regs = dbg.command("regs").expect("regs");
+    let stack = dbg.command("stack 64").expect("stack");
+    let shown = format!("{regs}\n{stack}");
+    assert!(
+        shown.contains("oliverdbg-unique-string"),
+        "regs or stack should show the string keep_tag holds:\n{shown}"
+    );
+    let rip = dbg
+        .registers()
+        .expect("registers")
+        .into_iter()
+        .find(|row| row.name == "rip")
+        .expect("rip");
+    assert!(!rip.text.is_empty(), "rip should stay named: {rip:?}");
+    dbg.command("set rax 0x2a").expect("small rax");
+    let rax = dbg
+        .registers()
+        .expect("registers")
+        .into_iter()
+        .find(|row| row.name == "rax")
+        .expect("rax");
+    assert!(rax.text.is_empty(), "a bare integer should stay uncommented: {rax:?}");
+
+    dbg.command(&format!("set rdi {tag:x}")).expect("rdi");
+    dbg.command("trace 2").expect("trace");
+    let saved = dbg.command("traceview 0").expect("traceview");
+    assert!(saved.contains("trace row 0"), "{saved}");
+    let browsed = dbg.command("regs").expect("saved regs");
+    assert!(
+        browsed.contains("oliverdbg-unique-string"),
+        "a saved register row should still show the string:\n{browsed}"
+    );
+    dbg.command("traceview off").expect("traceview off");
+}
