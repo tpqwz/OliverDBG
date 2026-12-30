@@ -4894,3 +4894,86 @@ fn padded_elf_over_64_mib_still_resolves_names_and_entry() {
     assert_eq!(facts.format, "dwarf");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn find_hits(text: &str) -> Vec<u64> {
+    if text.trim() == "not found" {
+        return Vec::new();
+    }
+    text.lines()
+        .map(|line| u64::from_str_radix(line.trim().trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("find line {line}")))
+        .collect()
+}
+
+#[test]
+fn find_matches_masks_utf16_and_continues() {
+    let (dbg, _bomb) = launched();
+    let tag = dbg.symbol("tag").expect("tag");
+    let exact = dbg.command("find oliverdbg-unique-string").expect("exact find");
+    assert!(
+        find_hits(&exact).contains(&tag),
+        "exact find missed tag {tag:#x}:\n{exact}"
+    );
+
+    let text = dbg.command("mapalloc 1000").expect("alloc bytes");
+    let page = u64::from_str_radix(text.trim_start_matches("0x"), 16).expect(&text);
+    let run = [0xde, 0xad, 0x5a, 0xf1, 0x6e, 0xc3, 0x91];
+    let mut planted = Vec::new();
+    for i in 0..33u64 {
+        let addr = page + i * 16;
+        dbg.write_mem(addr, &run, false).expect("plant bytes");
+        planted.push(addr);
+    }
+    let masked = dbg.command("find de ad ? f1 6e c3 91").expect("masked find");
+    let masked_hits = find_hits(&masked);
+    assert_eq!(masked_hits.len(), 32, "{masked}");
+    assert!(
+        planted.iter().take(32).all(|addr| masked_hits.contains(addr)),
+        "masked find missed a planted run:\n{masked}"
+    );
+    let again = dbg.command("findnext").expect("findnext");
+    let again_hits = find_hits(&again);
+    assert!(
+        again_hits.contains(&planted[32]),
+        "repeat did not continue to {:#x}:\n{again}",
+        planted[32]
+    );
+    assert!(
+        again_hits.iter().all(|addr| !masked_hits.contains(addr)),
+        "repeat listed a previous hit:\n{again}"
+    );
+    let bare = dbg.command("find de ad 5a f1 6e c3 91").expect("exact bytes");
+    assert!(
+        find_hits(&bare).contains(&planted[0]),
+        "exact byte find missed {:#x}:\n{bare}",
+        planted[0]
+    );
+
+    let wide_text = dbg.command("mapalloc 1000").expect("alloc utf16");
+    let wide_page = u64::from_str_radix(wide_text.trim_start_matches("0x"), 16).expect(&wide_text);
+    let mut wide = Vec::new();
+    for unit in "odbg16-plant".encode_utf16() {
+        wide.extend(unit.to_le_bytes());
+    }
+    dbg.write_mem(wide_page, &wide, false).expect("plant utf16");
+    let utf = dbg.command("find utf16 odbg16-plant").expect("utf16 find");
+    assert!(
+        find_hits(&utf).contains(&wide_page),
+        "utf16 find missed {wide_page:#x}:\n{utf}"
+    );
+
+    let code_text = dbg.command("mapalloc 1000").expect("alloc code");
+    let code = u64::from_str_radix(code_text.trim_start_matches("0x"), 16).expect(&code_text);
+    let code_run = [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6];
+    dbg.write_mem(code, &code_run, false).expect("plant code");
+    dbg.command(&format!("mapprot {code:x} rx")).expect("rx");
+    let maps = dbg.command("maps").expect("maps");
+    assert!(
+        maps.lines().any(|line| line.contains(&format!("{code:016x}")) && line.contains("r-x")),
+        "{maps}"
+    );
+    let in_code = dbg.command("find a1 b2 ? d4 e5 f6").expect("masked find in rx");
+    assert!(
+        find_hits(&in_code).contains(&code),
+        "masked find missed executable {code:#x}:\n{in_code}"
+    );
+}

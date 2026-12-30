@@ -427,6 +427,13 @@ struct Inner {
     session_key: Option<PathBuf>,
     /// Scratch page used as the return trap for `call`. Cleared when the process changes.
     call_scratch: Option<u64>,
+    /// Last `find` pattern, and the address a repeat continues after.
+    last_find: Option<LastFind>,
+}
+
+struct LastFind {
+    pattern: Pattern,
+    last: Option<u64>,
 }
 
 struct CheatEntry {
@@ -1414,6 +1421,23 @@ impl Debugger {
     pub fn search_bytes(&self, needle: &[u8], limit: usize) -> Result<Vec<u64>> {
         self.inner.borrow().search_mem(needle, limit.min(64))
     }
+    /// Search readable mappings, including executable ones. A new search starts at the first mapping.
+    /// `resume` continues after the last hit of the previous `find`.
+    pub fn find_pattern(&self, pattern: Pattern, limit: usize, resume: bool) -> Result<Vec<u64>> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.find_pattern(pattern, limit.min(64), resume)
+    }
+    pub fn find_again(&self, limit: usize) -> Result<Vec<u64>> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        let pattern = inner
+            .last_find
+            .as_ref()
+            .map(|prev| prev.pattern.clone())
+            .ok_or_else(|| err("no previous find"))?;
+        inner.find_pattern(pattern, limit.min(64), true)
+    }
     pub fn find_asm(&self, query: &str) -> Result<String> {
         self.inner.borrow().find_asm(query)
     }
@@ -1749,6 +1773,7 @@ impl Inner {
             session_dir: crate::session::sessions_dir().unwrap_or_else(|| PathBuf::from(".")),
             session_key: None,
             call_scratch: None,
+            last_find: None,
         }
     }
 
@@ -1964,6 +1989,7 @@ impl Inner {
         self.speed_real = None;
         self.speed_shown = None;
         self.call_scratch = None;
+        self.last_find = None;
         self.dead = false;
     }
 
@@ -4644,14 +4670,34 @@ impl Inner {
     }
 
     fn search_mem(&self, needle: &[u8], limit: usize) -> Result<Vec<u64>> {
-        if needle.is_empty() {
+        let pattern = Pattern {
+            bytes: needle.iter().copied().map(Some).collect(),
+        };
+        self.search_pattern(&pattern, limit, None)
+    }
+
+    fn find_pattern(&mut self, pattern: Pattern, limit: usize, resume: bool) -> Result<Vec<u64>> {
+        let after = if resume {
+            self.last_find.as_ref().and_then(|prev| prev.last)
+        } else {
+            None
+        };
+        let found = self.search_pattern(&pattern, limit, after)?;
+        let last = found.last().copied().or(after);
+        self.last_find = Some(LastFind { pattern, last });
+        Ok(found)
+    }
+
+    fn search_pattern(&self, pattern: &Pattern, limit: usize, after: Option<u64>) -> Result<Vec<u64>> {
+        if pattern.bytes.is_empty() {
             return Err(err("empty search"));
         }
-        if needle.len() > 256 {
+        if pattern.bytes.len() > 256 {
             return Err(err("search pattern is longer than 256 bytes"));
         }
         let limit = limit.max(1);
-        let overlap = needle.len() - 1;
+        let needle_len = pattern.bytes.len();
+        let overlap = needle_len - 1;
         let mut found = Vec::new();
         for region in &self.maps {
             if !region.readable {
@@ -4661,6 +4707,9 @@ impl Inner {
                 || region.path.contains("[vdso]")
                 || region.path.contains("[vsyscall]")
             {
+                continue;
+            }
+            if after.is_some_and(|prev| region.end <= prev.saturating_add(1)) {
                 continue;
             }
             let mut addr = region.start;
@@ -4678,9 +4727,10 @@ impl Inner {
                 window.extend_from_slice(&buf);
                 let base = addr - carry_len as u64;
                 let mut i = 0;
-                while i + needle.len() <= window.len() {
-                    if &window[i..i + needle.len()] == needle {
-                        found.push(base + i as u64);
+                while i + needle_len <= window.len() {
+                    let hit = base + i as u64;
+                    if after.is_none_or(|prev| hit > prev) && pattern.hits_at(&window, i) {
+                        found.push(hit);
                         if found.len() >= limit {
                             break;
                         }
