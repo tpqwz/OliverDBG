@@ -3761,6 +3761,10 @@ fn loadlib_refuses_a_missing_library_and_a_live_session() {
     assert!(err.to_string().contains("kill or detach"), "{err}");
 }
 
+/// Produce an ELF core of the crash fixture.
+/// A host that writes `/tmp/core.<name>.<pid>` keeps that kernel dump.
+/// GitHub runners often leave no core file, so the crash is then traced
+/// and the core is written from the SIGSEGV stop.
 fn write_crash_core() -> (PathBuf, PathBuf) {
     use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -3770,8 +3774,39 @@ fn write_crash_core() -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir();
     let exe = dir.join(&name);
     std::fs::copy(crash_bin(), &exe).expect("copy crash");
+    if let Some(core) = dump_kernel_core(&exe, &dir, &name) {
+        return (exe, core);
+    }
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&dir);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("crash");
+    let pid = child.id() as i32;
+    wait_stop(pid);
+    let rc = unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) };
+    assert_eq!(rc, 0, "continue crash: {}", std::io::Error::last_os_error());
+    let sig = wait_stop(pid);
+    assert_eq!(sig, libc::SIGSEGV, "crash stop signal {sig}");
+    let core = dir.join(format!("{name}.core"));
+    write_elf_core(pid, &exe, &core);
+    unsafe {
+        libc::ptrace(libc::PTRACE_KILL, pid, 0, 0);
+    }
+    let _ = child.wait();
+    (exe, core)
+}
+
+fn dump_kernel_core(exe: &std::path::Path, dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(dir);
     unsafe {
         cmd.pre_exec(|| {
             let lim = libc::rlimit {
@@ -3790,20 +3825,200 @@ fn write_crash_core() -> (PathBuf, PathBuf) {
     assert!(!status.success(), "crash fixture exited cleanly");
     let core = dir.join(format!("core.{name}.{pid}"));
     if core.is_file() {
-        return (exe, core);
+        return Some(core);
     }
-    let mut found = None;
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let fname = ent.file_name().to_string_lossy().into_owned();
             if fname.starts_with(&format!("core.{name}.")) {
-                found = Some(ent.path());
-                break;
+                return Some(ent.path());
             }
         }
     }
-    let core = found.unwrap_or_else(|| panic!("no core for {name} pid {pid}"));
-    (exe, core)
+    None
+}
+
+fn wait_stop(pid: i32) -> i32 {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(rc, pid, "waitpid: {}", std::io::Error::last_os_error());
+    assert!(libc::WIFSTOPPED(status), "crash did not stop ({status})");
+    libc::WSTOPSIG(status)
+}
+
+fn write_elf_core(pid: i32, exe: &std::path::Path, core: &std::path::Path) {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGS, pid, 0, &mut regs) };
+    assert_eq!(rc, 0, "getregs: {}", std::io::Error::last_os_error());
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETFPREGS, pid, 0, &mut fp) };
+    assert_eq!(rc, 0, "getfpregs: {}", std::io::Error::last_os_error());
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, pid, 0, &mut info) };
+    assert_eq!(rc, 0, "getsiginfo: {}", std::io::Error::last_os_error());
+
+    let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).expect("mem");
+    let mut loads = Vec::new();
+    let mut files = Vec::new();
+    for line in maps_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        let Some(off) = parts.next() else { continue };
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let path = parts.collect::<Vec<_>>().join(" ");
+        let Some((start_s, end_s)) = range.split_once('-') else { continue };
+        let start = u64::from_str_radix(start_s, 16).expect(start_s);
+        let end = u64::from_str_radix(end_s, 16).expect(end_s);
+        let file_off = u64::from_str_radix(off, 16).unwrap_or(0);
+        if end <= start || !perms.starts_with('r') {
+            continue;
+        }
+        let len = (end - start) as usize;
+        if len > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mut bytes = vec![0u8; len];
+        use std::os::unix::fs::FileExt;
+        if mem.read_at(&mut bytes, start).ok() != Some(len) {
+            continue;
+        }
+        let mut flags = 4u32;
+        if perms.as_bytes().get(1) == Some(&b'w') {
+            flags |= 2;
+        }
+        if perms.as_bytes().get(2) == Some(&b'x') {
+            flags |= 1;
+        }
+        loads.push((start, flags, bytes));
+        if !path.is_empty() {
+            files.push((start, end, file_off / 4096, path));
+        }
+    }
+    assert!(!loads.is_empty(), "crash maps had no readable memory");
+
+    let mut prstatus = vec![0u8; 336];
+    prstatus[0..4].copy_from_slice(&libc::SIGSEGV.to_le_bytes());
+    prstatus[12..14].copy_from_slice(&(libc::SIGSEGV as i16).to_le_bytes());
+    prstatus[32..36].copy_from_slice(&pid.to_le_bytes());
+    let greg = [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.rbp, regs.rbx, regs.r11, regs.r10, regs.r9,
+        regs.r8, regs.rax, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.orig_rax, regs.rip, regs.cs,
+        regs.eflags, regs.rsp, regs.ss, regs.fs_base, regs.gs_base, regs.ds, regs.es, regs.fs, regs.gs,
+    ];
+    for (i, value) in greg.iter().enumerate() {
+        let at = 112 + i * 8;
+        prstatus[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let fpregs = unsafe {
+        std::slice::from_raw_parts(
+            &fp as *const libc::user_fpregs_struct as *const u8,
+            std::mem::size_of::<libc::user_fpregs_struct>(),
+        )
+    }
+    .to_vec();
+    let mut siginfo = vec![0u8; 128];
+    siginfo[0..4].copy_from_slice(&info.si_signo.to_le_bytes());
+    siginfo[8..12].copy_from_slice(&info.si_code.to_le_bytes());
+    let fault = unsafe { info.si_addr() } as u64;
+    siginfo[16..24].copy_from_slice(&fault.to_le_bytes());
+    let mut prpsinfo = vec![0u8; 136];
+    let comm = exe.file_name().unwrap().to_string_lossy();
+    let comm_bytes = comm.as_bytes();
+    let n = comm_bytes.len().min(15);
+    prpsinfo[40..40 + n].copy_from_slice(&comm_bytes[..n]);
+    let args = format!("{} ", exe.display());
+    let arg_bytes = args.as_bytes();
+    let n = arg_bytes.len().min(79);
+    prpsinfo[56..56 + n].copy_from_slice(&arg_bytes[..n]);
+    let mut nt_file = Vec::new();
+    nt_file.extend_from_slice(&(files.len() as u64).to_le_bytes());
+    nt_file.extend_from_slice(&4096u64.to_le_bytes());
+    for (start, end, page_off, _) in &files {
+        nt_file.extend_from_slice(&start.to_le_bytes());
+        nt_file.extend_from_slice(&end.to_le_bytes());
+        nt_file.extend_from_slice(&page_off.to_le_bytes());
+    }
+    for (_, _, _, path) in &files {
+        nt_file.extend_from_slice(path.as_bytes());
+        nt_file.push(0);
+    }
+
+    let mut notes = Vec::new();
+    push_note(&mut notes, 1, &prstatus);
+    push_note(&mut notes, 3, &prpsinfo);
+    push_note(&mut notes, 0x5349_4749, &siginfo);
+    push_note(&mut notes, 2, &fpregs);
+    push_note(&mut notes, 0x4649_4c45, &nt_file);
+
+    let phnum = 1 + loads.len();
+    let mut offset = 64 + phnum * 56;
+    let note_off = offset as u64;
+    offset += notes.len();
+    let mut load_offs = Vec::new();
+    for (_, _, bytes) in &loads {
+        offset = (offset + 7) & !7;
+        load_offs.push(offset as u64);
+        offset += bytes.len();
+    }
+
+    let mut out = vec![0u8; offset];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[16..18].copy_from_slice(&4u16.to_le_bytes());
+    out[18..20].copy_from_slice(&62u16.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[32..40].copy_from_slice(&64u64.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    write_phdr(&mut out, 0, 4, 0, note_off, 0, notes.len() as u64, notes.len() as u64);
+    out[note_off as usize..note_off as usize + notes.len()].copy_from_slice(&notes);
+    for (i, ((start, flags, bytes), file_off)) in loads.iter().zip(load_offs.iter()).enumerate() {
+        write_phdr(
+            &mut out,
+            i + 1,
+            1,
+            *flags,
+            *file_off,
+            *start,
+            bytes.len() as u64,
+            bytes.len() as u64,
+        );
+        let at = *file_off as usize;
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    std::fs::write(core, out).expect("write core");
+}
+
+fn push_note(notes: &mut Vec<u8>, ntype: u32, desc: &[u8]) {
+    let name = b"CORE\0";
+    notes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    notes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    notes.extend_from_slice(&ntype.to_le_bytes());
+    notes.extend_from_slice(name);
+    while notes.len() % 4 != 0 {
+        notes.push(0);
+    }
+    notes.extend_from_slice(desc);
+    while notes.len() % 4 != 0 {
+        notes.push(0);
+    }
+}
+
+fn write_phdr(out: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
+    let at = 64 + index * 56;
+    out[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+    out[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+    out[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+    out[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+    out[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+    out[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+    out[at + 48..at + 56].copy_from_slice(&0x1000u64.to_le_bytes());
 }
 
 #[test]
