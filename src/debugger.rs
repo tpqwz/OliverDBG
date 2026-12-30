@@ -1,4 +1,4 @@
-use crate::asmtext::assemble_line;
+use crate::asmtext::assemble_with;
 use crate::backend::{HwSlot, RawKind, RawStop, Target};
 use crate::disasm::{self, Flow};
 use crate::error::{err, Result, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_TRACE};
@@ -1089,18 +1089,29 @@ impl Debugger {
     pub fn assemble_at(&self, addr: u64, text: &str) -> Result<usize> {
         let mut ip = addr;
         let mut total = 0usize;
+        // Assemble every part first so a bad one leaves memory untouched.
+        let mut parts = Vec::new();
         for part in text.split(';') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
-            let bytes = assemble_line(part, ip)?;
-            self.write_mem(ip, &bytes, true)?;
+            let bytes = assemble_with(part, ip, &|name| {
+                let inner = self.inner.borrow();
+                inner.label_names.get(name).copied()
+                    .or_else(|| symbols::find_name(&inner.modules, name))
+                    .or_else(|| symbols::source_addr(&inner.modules, name))
+            })?;
+            let at = ip;
             ip = ip.saturating_add(bytes.len() as u64);
             total += bytes.len();
+            parts.push((at, bytes));
         }
         if total == 0 {
             return Err(err("asm needs an instruction"));
+        }
+        for (at, bytes) in parts {
+            self.write_mem(at, &bytes, true)?;
         }
         Ok(total)
     }
