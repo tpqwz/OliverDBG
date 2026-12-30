@@ -438,6 +438,7 @@ fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
         menu_run(app, ui, "Remove breakpoint", &format!("bc {here}"));
     }
     menu_run(app, ui, "Log and continue", &format!("bplog {here}"));
+    menu_run(app, ui, "Log arguments and return", &format!("bplog {here} args ret"));
     let cond = menu_field(app, ui, "menu-cond", "hits == 2");
     let log = menu_field(app, ui, "menu-log", "log text");
     if ui.button("Breakpoint if").clicked() && !cond.trim().is_empty() {
@@ -476,7 +477,7 @@ fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
         ui.close();
     }
     if ui.button("Follow in hex dump").clicked() {
-        app.texts.insert("hex_at".into(), here.clone());
+        app.texts.insert("hex_at".into(), app.dbg.loc(addr));
         ui.close();
     }
     ui.separator();
@@ -540,13 +541,13 @@ fn launch_command(path: &str, args: &str, cwd: &str) -> String {
 }
 
 fn follow_disasm(app: &mut App, addr: u64) {
-    app.set_disasm(format!("{addr:x}"), true);
+    app.set_disasm(app.dbg.loc(addr), true);
     app.nums.insert("sel".into(), addr);
     app.nums.insert("has_sel".into(), 1);
 }
 
 fn follow_hex(app: &mut App, addr: u64) {
-    app.texts.insert("hex_at".into(), format!("{addr:x}"));
+    app.texts.insert("hex_at".into(), app.dbg.loc(addr));
 }
 
 fn bp_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
@@ -654,6 +655,10 @@ fn parse_hex(text: &str) -> Option<u64> {
     } else {
         u64::from_str_radix(hex, 16).ok()
     }
+}
+
+fn parse_addr(dbg: &Debugger, text: &str) -> Option<u64> {
+    parse_hex(text).or_else(|| oliverdbg::symbols::resolve_loc(&dbg.modules(), text.trim()))
 }
 
 fn key_code(name: &str) -> Option<egui::Key> {
@@ -1194,7 +1199,7 @@ impl App {
         self.nums.insert("sel".into(), stop.rip);
         self.nums.insert("has_sel".into(), 1);
         if self.follow() && stop.rip != 0 {
-            let text = format!("{:x}", stop.rip);
+            let text = self.dbg.loc(stop.rip);
             self.set_disasm(text.clone(), true);
             self.texts.insert("hex_at".into(), text);
         }
@@ -1263,7 +1268,7 @@ impl App {
                 if head.eq_ignore_ascii_case("traceview") {
                     if let Ok(rows) = self.dbg.registers() {
                         if let Some(rip) = rows.iter().find(|row| row.name == "rip") {
-                            self.set_disasm(format!("{:x}", rip.value), true);
+                            self.set_disasm(self.dbg.loc(rip.value), true);
                         }
                     }
                 }
@@ -1297,7 +1302,7 @@ impl App {
                 })
             }
             "disasm" => {
-                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let addr = rest.first().and_then(|s| parse_addr(&self.dbg, s)).unwrap_or(0);
                 let count = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(96).clamp(1, 512);
                 match self.dbg.disasm(addr, count) {
                     Ok(rows) => serde_json::json!(rows
@@ -1325,7 +1330,7 @@ impl App {
                 }
             }
             "follow" => {
-                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let addr = rest.first().and_then(|s| parse_addr(&self.dbg, s)).unwrap_or(0);
                 match self.dbg.follow_target(addr) {
                     Ok(Some(target)) => serde_json::json!({"target": target}),
                     Ok(None) => err("no follow target".into()),
@@ -1333,7 +1338,7 @@ impl App {
                 }
             }
             "insnprev" => {
-                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let addr = rest.first().and_then(|s| parse_addr(&self.dbg, s)).unwrap_or(0);
                 match self.dbg.prev_insn(addr) {
                     Ok(Some(prev)) => serde_json::json!({"addr": prev}),
                     Ok(None) => err("no previous instruction".into()),
@@ -1353,7 +1358,7 @@ impl App {
                 Err(e) => err(e.to_string()),
             },
             "mem" => {
-                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                let addr = rest.first().and_then(|s| parse_addr(&self.dbg, s)).unwrap_or(0);
                 let len = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256).clamp(1, 4096);
                 match self.dbg.read_mem(addr, len) {
                     Ok(bytes) => serde_json::json!({"base": addr, "bytes": bytes}),
@@ -1411,7 +1416,7 @@ impl App {
                 .dbg
                 .modules()
                 .iter()
-                .map(|m| serde_json::json!({"base": m.base, "name": m.short()}))
+                .map(|m| serde_json::json!({"base": m.base, "end": m.end, "name": m.short()}))
                 .collect::<Vec<_>>()),
             "maps" => {
                 let rows: Vec<_> = self
@@ -1427,7 +1432,7 @@ impl App {
                 .dbg
                 .threads()
                 .iter()
-                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "suspended": t.suspended, "fs_base": t.fs_base}))
+                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "nice": t.nice, "suspended": t.suspended, "held": t.held, "name": t.name, "fs_base": t.fs_base}))
                 .collect::<Vec<_>>()),
             "hits" => {
                 let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
@@ -1466,7 +1471,7 @@ impl App {
             "decompile" => serde_json::json!({"text": self.dbg.last_decompile()}),
             "graph" => serde_json::json!({"text": self.dbg.last_graph()}),
             "explain" => {
-                let addr = rest.first().and_then(|s| parse_hex(s)).or_else(|| {
+                let addr = rest.first().and_then(|s| parse_addr(&self.dbg, s)).or_else(|| {
                     (self.nums.get("has_sel").copied() == Some(1)).then(|| self.num("sel"))
                 });
                 let result = match addr {
@@ -1710,6 +1715,7 @@ fn format_stop(stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),

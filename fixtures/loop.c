@@ -240,6 +240,73 @@ __attribute__((noinline, used, optimize("O1"), optimize("omit-frame-pointer"))) 
 char rep_src[8] = "ABCDEFG";
 char rep_dst[8];
 
+/* The vfork syscall. Both tasks pause. The child must not return: the stack is shared. */
+__attribute__((noinline, used)) void do_vfork(void) {
+    __asm__ volatile(
+        "mov $58, %%eax\n\t"
+        "syscall\n\t"
+        "1:\n\t"
+        "pause\n\t"
+        "jmp 1b\n\t"
+        ::: "rax", "rcx", "r11", "memory");
+}
+
+/* vfork, and the child exits at once so the parent can run again. */
+__attribute__((noinline, used)) void vfork_exit(void) {
+    __asm__ volatile(
+        "mov $58, %%eax\n\t"
+        "syscall\n\t"
+        "test %%rax, %%rax\n\t"
+        "jnz 1f\n\t"
+        "mov $60, %%eax\n\t"
+        "xor %%edi, %%edi\n\t"
+        "syscall\n\t"
+        "1:\n\t"
+        "pause\n\t"
+        "jmp 1b\n\t"
+        ::: "rax", "rcx", "rdi", "r11", "cc", "memory");
+}
+
+#ifndef AFTER_PATH
+#define AFTER_PATH "after"
+#endif
+char after_path[] = AFTER_PATH;
+char *after_argv[] = { after_path, 0 };
+char *after_env[] = { 0 };
+char self_path[] = "/proc/self/exe";
+char *self_argv[] = { self_path, 0 };
+
+/* execve of another program. The path pointers are relocated, so call this after main. */
+__attribute__((noinline, used)) void do_exec_after(void) {
+    __asm__ volatile(
+        "mov $59, %%eax\n\t"
+        "syscall\n\t"
+        "1:\n\t"
+        "pause\n\t"
+        "jmp 1b\n\t"
+        :
+        : "D"(after_path), "S"(after_argv), "d"(after_env)
+        : "rax", "rcx", "r11", "memory");
+}
+
+/* execve of this same executable. */
+__attribute__((noinline, used)) void do_exec_self(void) {
+    __asm__ volatile(
+        "mov $59, %%eax\n\t"
+        "syscall\n\t"
+        "1:\n\t"
+        "pause\n\t"
+        "jmp 1b\n\t"
+        :
+        : "D"(self_path), "S"(self_argv), "d"(after_env)
+        : "rax", "rcx", "r11", "memory");
+}
+
+/* Writes `marker` and leaves `box` alone. A range watch on one must ignore the other. */
+__attribute__((noinline, used)) void touch_marker(void) {
+    marker += 1;
+}
+
 __attribute__((noinline, used)) void rep_copy(void) {
     rep_dst[0] = 0;
     __asm__ volatile(

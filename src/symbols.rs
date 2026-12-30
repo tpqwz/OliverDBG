@@ -8,6 +8,8 @@ use std::path::Path;
 pub struct Sym {
     pub addr: u64,
     pub name: String,
+    /// ELF symbol name before demangling. Empty when it is the same as `name`.
+    pub raw: String,
     pub size: u64,
 }
 
@@ -149,24 +151,14 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
     let bias = bias(&obj, group);
     let mut syms = syms_of(&obj, bias);
     let mut lines = load_lines(path, bias);
-    if let Some(debug_path) = debuglink_file(path, &obj) {
-        if let Ok(extra) = std::fs::read(&debug_path) {
-            if extra.len() <= 64 * 1024 * 1024 {
-                if let Ok(debug) = object::File::parse(&*extra) {
-                    let from_debug = syms_of(&debug, bias);
-                    if !from_debug.is_empty() {
-                        syms = from_debug;
-                    }
-                    let debug_lines = load_lines(&debug_path.to_string_lossy(), bias);
-                    if !debug_lines.is_empty() {
-                        lines = debug_lines;
-                    }
-                }
-            }
-        }
+    let separate = debuglink_file(path, &obj)
+        .or_else(|| build_id_file(path, &obj))
+        .or_else(|| debuginfod_file(&obj));
+    if let Some(debug_path) = separate {
+        apply_separate_debug(&debug_path, bias, &mut syms, &mut lines);
     }
     syms.sort_by_key(|s| s.addr);
-    syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+    syms.dedup_by(|a, b| a.addr == b.addr && a.raw == b.raw && a.name == b.name);
     (syms, jump_slots(&obj, bias), lines, bias)
 }
 
@@ -191,15 +183,46 @@ fn push_syms<'a>(syms: &mut Vec<Sym>, table: impl Iterator<Item = object::Symbol
         if sym.address() == 0 && addr == bias {
             continue;
         }
-        let demangled = rustc_demangle::try_demangle(name)
-            .map(|d| d.to_string())
-            .unwrap_or_else(|_| name.to_string());
+        let demangled = demangle_name(name);
+        let raw = if demangled == name { String::new() } else { name.to_string() };
         syms.push(Sym {
             addr,
             name: demangled,
+            raw,
             size: sym.size(),
         });
     }
+}
+
+/// Rust names first, then Itanium C++ names that start with `_Z`.
+/// A name that neither demangler accepts stays as it is.
+pub fn demangle_name(name: &str) -> String {
+    if let Ok(demangled) = rustc_demangle::try_demangle(name) {
+        return demangled.to_string();
+    }
+    let mangled = name.split('@').next().unwrap_or(name);
+    if mangled.starts_with("_Z") {
+        if let Ok(parsed) = cpp_demangle::Symbol::new(mangled) {
+            if let Ok(demangled) = parsed.demangle() {
+                if !demangled.is_empty() {
+                    return demangled;
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
+pub fn name_matches(sym: &Sym, query: &str) -> bool {
+    if sym.name == query || (!sym.raw.is_empty() && sym.raw == query) {
+        return true;
+    }
+    if let Some((ident, _)) = sym.name.split_once('(') {
+        if ident == query {
+            return true;
+        }
+    }
+    false
 }
 
 fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBuf> {
@@ -225,6 +248,224 @@ fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathB
         }
     }
     None
+}
+
+fn apply_separate_debug(
+    debug_path: &Path,
+    bias: u64,
+    syms: &mut Vec<Sym>,
+    lines: &mut Vec<SourceLine>,
+) {
+    let Ok(extra) = std::fs::read(debug_path) else {
+        return;
+    };
+    if extra.len() > 64 * 1024 * 1024 {
+        return;
+    }
+    let Ok(debug) = object::File::parse(&*extra) else {
+        return;
+    };
+    let from_debug = syms_of(&debug, bias);
+    if !from_debug.is_empty() {
+        *syms = from_debug;
+    }
+    let debug_lines = load_lines(&debug_path.to_string_lossy(), bias);
+    if !debug_lines.is_empty() {
+        *lines = debug_lines;
+    }
+}
+
+/// Separate debug file named by `NT_GNU_BUILD_ID`.
+///
+/// The file is `<rest>.debug` under `.build-id/<first two hex>/`. Search order:
+/// beside the module, a test-only debug root in `OLIVERDBG_DEBUG_DIR`, then
+/// `/usr/lib/debug`. The candidate is used only when its own build-id matches.
+fn build_id_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBuf> {
+    let id = obj.build_id().ok().flatten()?;
+    if id.len() < 2 {
+        return None;
+    }
+    let hex = hex_bytes(id);
+    let (dir, rest) = hex.split_at(2);
+    let name = format!("{rest}.debug");
+    let mut roots = Vec::new();
+    if let Some(parent) = Path::new(path).parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Ok(root) = std::env::var("OLIVERDBG_DEBUG_DIR") {
+        if !root.is_empty() {
+            roots.push(std::path::PathBuf::from(root));
+        }
+    }
+    roots.push(std::path::PathBuf::from("/usr/lib/debug"));
+    for root in roots {
+        let candidate = root.join(".build-id").join(dir).join(&name);
+        let Ok(data) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if data.len() > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(debug) = object::File::parse(&*data) else {
+            continue;
+        };
+        let Some(got) = debug.build_id().ok().flatten() else {
+            continue;
+        };
+        if got == id {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Separate debug file fetched from `DEBUGINFOD_URLS` by GNU build-id.
+///
+/// Tried only after the local debuglink and `.build-id` searches miss.
+/// The request path is `buildid/<hex>/debuginfo`. A matching cached file is
+/// reused. The file is used only when its own build-id matches. A missing
+/// URL list, a failed fetch, or a mismatched file leaves the caller without
+/// a path.
+fn debuginfod_file(obj: &object::File<'_>) -> Option<std::path::PathBuf> {
+    let id = obj.build_id().ok().flatten()?;
+    if id.len() < 2 {
+        return None;
+    }
+    let hex = hex_bytes(id);
+    let urls = debuginfod_urls();
+    if urls.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cached_debuginfod_file(&hex, id) {
+        return Some(cached);
+    }
+    for base in urls {
+        let url = debuginfod_debuginfo_url(&base, &hex);
+        let Some(bytes) = fetch_debuginfod(&url) else {
+            continue;
+        };
+        if !debug_bytes_match_id(&bytes, id) {
+            continue;
+        }
+        if let Some(path) = store_debuginfod_bytes(&hex, &bytes) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn debuginfod_urls() -> Vec<String> {
+    let Ok(raw) = std::env::var("DEBUGINFOD_URLS") else {
+        return Vec::new();
+    };
+    raw.split_whitespace()
+        .filter(|token| token.starts_with("http://") || token.starts_with("https://"))
+        .map(|token| token.to_string())
+        .collect()
+}
+
+fn debuginfod_debuginfo_url(base: &str, hex: &str) -> String {
+    format!("{}/buildid/{hex}/debuginfo", base.trim_end_matches('/'))
+}
+
+fn debuginfod_timeout() -> std::time::Duration {
+    let secs = std::env::var("DEBUGINFOD_TIMEOUT")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+fn debuginfod_cache_root() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("DEBUGINFOD_CACHE_PATH") {
+        if !path.is_empty() {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(std::path::PathBuf::from(xdg).join("debuginfod_client"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(home).join(".cache").join("debuginfod_client"))
+}
+
+fn cached_debuginfod_file(hex: &str, id: &[u8]) -> Option<std::path::PathBuf> {
+    let path = debuginfod_cache_root()?.join(hex).join("debuginfo");
+    let data = std::fs::read(&path).ok()?;
+    if data.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    debug_bytes_match_id(&data, id).then_some(path)
+}
+
+fn store_debuginfod_bytes(hex: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    if let Some(root) = debuginfod_cache_root() {
+        let dir = root.join(hex);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let dest = dir.join("debuginfo");
+            let tmp = dir.join(format!("debuginfo.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+                return Some(dest);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    let fallback = std::env::temp_dir().join(format!(
+        "oliverdbg-debuginfod-{}-{}",
+        std::process::id(),
+        hex
+    ));
+    std::fs::write(&fallback, bytes).ok()?;
+    Some(fallback)
+}
+
+fn debug_bytes_match_id(data: &[u8], id: &[u8]) -> bool {
+    let Ok(debug) = object::File::parse(data) else {
+        return false;
+    };
+    debug.build_id().ok().flatten() == Some(id)
+}
+
+fn fetch_debuginfod(url: &str) -> Option<Vec<u8>> {
+    let timeout = debuginfod_timeout();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", "oliverdbg")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .ok()?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn gnu_crc32(data: &[u8]) -> u32 {
@@ -545,7 +786,7 @@ fn same_inode(left: &Path, right: &Path) -> bool {
 
 pub fn find_name(mods: &[Module], name: &str) -> Option<u64> {
     for m in mods {
-        if let Some(s) = m.symbols.iter().find(|s| s.name == name) {
+        if let Some(s) = m.symbols.iter().find(|s| name_matches(s, name)) {
             return Some(s.addr);
         }
     }
@@ -808,5 +1049,68 @@ mod tests {
         let bias = 0x7f00_0000u64;
         let moved = super::init_array_addrs(&path, bias);
         assert_eq!(moved, vec![bias + vaddr], "{moved:#x?}");
+    }
+
+    #[test]
+    fn rust_and_cxx_names_demangle_and_unknown_names_stay() {
+        assert_eq!(super::demangle_name("main"), "main");
+        assert_eq!(super::demangle_name("_Znotreal"), "_Znotreal");
+        assert_eq!(super::demangle_name("_Z10oliver_addii"), "oliver_add(int, int)");
+        let rust = super::demangle_name("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
+        assert!(rust.contains("drop_in_place"), "{rust}");
+        assert!(!rust.starts_with("_Z"), "{rust}");
+    }
+
+    #[test]
+    fn cxx_fixture_stores_the_demangled_oliver_add() {
+        use object::{Object, ObjectSymbol};
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("cxx");
+        let data = std::fs::read(&path).expect("cxx");
+        let obj = object::File::parse(&*data).expect("parse");
+        let mangled = obj
+            .symbols()
+            .find_map(|sym| {
+                let name = sym.name().ok()?;
+                (name == "_Z10oliver_addii").then_some(name.to_string())
+            })
+            .expect("mangled oliver_add");
+        assert_eq!(super::demangle_name(&mangled), "oliver_add(int, int)");
+        let mut syms = super::syms_of(&obj, 0);
+        let add = syms
+            .iter()
+            .find(|sym| super::name_matches(sym, "oliver_add") || super::name_matches(sym, &mangled))
+            .expect("loaded oliver_add");
+        assert_eq!(add.name, "oliver_add(int, int)");
+        assert_eq!(add.raw, mangled);
+        assert!(super::name_matches(add, "oliver_add(int, int)"));
+        syms.retain(|sym| super::name_matches(sym, "main"));
+        assert!(syms.iter().any(|sym| sym.name == "main"), "{syms:?}");
+    }
+
+    #[test]
+    fn buildid_fixture_keeps_the_note_and_omits_the_static_symbol() {
+        use object::Object;
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("buildid");
+        let data = std::fs::read(&path).expect("buildid");
+        let obj = object::File::parse(&*data).expect("parse");
+        let id = obj.build_id().expect("build-id").expect("present");
+        assert!(id.len() >= 2, "{id:?}");
+        assert!(obj.gnu_debuglink().ok().flatten().is_none());
+        let names: Vec<String> = super::syms_of(&obj, 0).into_iter().map(|sym| sym.name).collect();
+        assert!(
+            !names.iter().any(|name| name == "buildid_note"),
+            "{names:?}"
+        );
+        let hex = super::hex_bytes(id);
+        let planted = std::path::PathBuf::from(env!("OUT_DIR"))
+            .join(".build-id")
+            .join(&hex[..2])
+            .join(format!("{}.debug", &hex[2..]));
+        assert!(planted.is_file(), "{}", planted.display());
+        let debug = std::fs::read(&planted).expect("debug");
+        let debug_obj = object::File::parse(&*debug).expect("debug parse");
+        assert_eq!(debug_obj.build_id().expect("debug id"), Some(id));
+        let found = super::build_id_file(&path.to_string_lossy(), &obj).expect("build-id path");
+        assert_eq!(found, planted);
     }
 }

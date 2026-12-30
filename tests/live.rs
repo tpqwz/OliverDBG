@@ -1,7 +1,9 @@
 use oliverdbg::{Debugger, Resume, StopInfo, StopReason};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 fn fixture() -> PathBuf {
@@ -20,8 +22,24 @@ fn wide() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("wide")
 }
 
+fn sighand() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("sighand")
+}
+
 fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
+}
+
+fn crash_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("crash")
+}
+
+fn cxx_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("cxx")
+}
+
+fn buildid_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("buildid")
 }
 
 fn u32_at(dbg: &Debugger, addr: u64) -> u32 {
@@ -154,7 +172,7 @@ fn dumps_show_floats_utf16_disassembly_and_elf() {
     let dis = dbg.command(&format!("dump dis {hit:x}")).expect("dump dis");
     // The first instruction depends on the compiler's defaults (endbr64 or push rbp).
     let first = dbg.disasm(hit, 1).expect("disasm hit").remove(0);
-    let row = dis.lines().find(|line| line.contains(&format!("{hit:016x}"))).expect(&dis);
+    let row = dis.lines().find(|line| line.contains(&dbg.loc(hit))).expect(&dis);
     assert!(row.contains(&first.bytes) && row.contains(&first.text), "{dis}");
     assert!(dis.contains("push rbp"), "{dis}");
     let elf = dbg.command("elf").expect("elf");
@@ -999,7 +1017,7 @@ fn listing_classes_dump_struct_fpu_and_asm() {
     // hold the same digits as an instruction byte.
     let rows = dbg.disasm(spin, 2).unwrap();
     let after_class = |listing: &str, addr: u64| -> String {
-        let row = listing.lines().find(|line| line.contains(&format!("{addr:016x} ["))).expect(listing);
+        let row = listing.lines().find(|line| line.contains(&dbg.loc(addr)) && line.contains('[')).expect(listing);
         row.split_once("] ").expect(row).1.to_string()
     };
     let shown = dbg.command(&format!("u {spin:x} 2")).unwrap();
@@ -1299,6 +1317,113 @@ fn init_array_stops_on_the_constructor() {
 }
 
 #[test]
+fn modbreak_only_stops_on_the_chosen_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    assert_eq!(dbg.command("modbreak").expect("query"), "modbreak off");
+    let chosen = dbg.command("modbreak only libm.so.6").expect("only libm");
+    assert_eq!(chosen, "modbreak only libm.so.6");
+    assert_eq!(dbg.command("modbreak").expect("query only"), "modbreak only libm.so.6");
+
+    dbg.command("restart").expect("restart");
+    let _bomb2 = Bomb::arm(dbg.pid().expect("pid after restart"));
+    dbg.set_blocking(true);
+    assert_eq!(
+        dbg.command("modbreak").expect("query after restart"),
+        "modbreak only libm.so.6"
+    );
+    reach_hit(&dbg);
+
+    // ctor.so is a new ELF, and it has a constructor. Neither stop is for libm.
+    let ctor_handle = call_until_ret(&dbg, "load_ctor");
+    assert_ne!(ctor_handle, 0, "dlopen ctor.so");
+    assert!(
+        dbg.modules().iter().any(|module| module.short() == "ctor.so"),
+        "ctor.so did not load"
+    );
+    assert!(
+        !dbg.modules().iter().any(|module| module.short().contains("libm")),
+        "libm was already mapped"
+    );
+
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let stop = dbg.command("g").expect("load libm");
+    assert!(dbg.breakpoints().is_empty(), "a user breakpoint planted the stop");
+    assert!(stop.contains(&format!("rip {hook:#x}")), "{stop}");
+    assert!(stop.contains("new module"), "{stop}");
+    assert!(stop.to_ascii_lowercase().contains("libm"), "{stop}");
+    assert!(!stop.contains("ctor"), "{stop}");
+    assert!(!stop.contains("breakpoint"), "{stop}");
+}
+
+#[test]
+fn modbreak_only_runs_past_an_unnamed_module_and_its_constructor() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only ctor.so").expect("only ctor");
+    // libm maps and runs its constructors. The chosen list does not include it.
+    let loaded = call_until_ret(&dbg, "load_extra");
+    assert_ne!(loaded, 0, "dlopen libm");
+    assert!(
+        dbg.modules().iter().any(|module| module.short().contains("libm")),
+        "libm did not load"
+    );
+
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let load = dbg.symbol("load_ctor").expect("load_ctor");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let mapped = dbg.command("g").expect("load ctor");
+    assert!(mapped.contains("new module"), "{mapped}");
+    assert!(mapped.contains("ctor.so"), "{mapped}");
+    assert!(mapped.contains(&format!("rip {hook:#x}")), "{mapped}");
+    let ctor = dbg.symbol("oliver_ctor").expect("oliver_ctor");
+    let init = dbg.command("g").expect("constructor");
+    assert!(init.contains(&format!("init_array {ctor:#x}")), "{init}");
+    assert_eq!(dbg.stop().expect("stop").rip, ctor);
+}
+
+#[test]
+fn modbreak_only_reports_unmap_of_the_chosen_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only libm.so.6").expect("only libm");
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let cycle = dbg.symbol("cycle_extra").expect("cycle_extra");
+    dbg.command(&format!("set rip {cycle:x}")).expect("rip");
+    let loaded = dbg.command("g").expect("load");
+    assert!(loaded.contains("new module"), "{loaded}");
+    assert!(loaded.to_ascii_lowercase().contains("libm"), "{loaded}");
+    let mut gone = String::new();
+    for _ in 0..8 {
+        let stop = dbg.command("g").expect("continue");
+        if stop.contains("unmapped") {
+            gone = stop;
+            break;
+        }
+        assert!(stop.contains("init_array"), "{stop}");
+    }
+    assert!(gone.contains(&format!("rip {hook:#x}")), "{gone}");
+    assert!(gone.contains("unmapped"), "{gone}");
+    assert!(gone.to_ascii_lowercase().contains("libm"), "{gone}");
+}
+
+#[test]
+fn modbreak_on_still_stops_on_every_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only ctor.so").expect("only");
+    dbg.command("modbreak on").expect("all modules");
+    assert_eq!(dbg.command("modbreak").expect("query"), "modbreak on");
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let stop = dbg.command("g").expect("load");
+    assert!(stop.contains("new module"), "{stop}");
+    assert!(stop.to_ascii_lowercase().contains("libm"), "{stop}");
+}
+
+#[test]
 fn fork_follow_applies_registers_and_memory_to_the_child() {
     let (dbg, _bomb) = launched();
     reach_hit(&dbg);
@@ -1330,6 +1455,119 @@ fn fork_follow_applies_registers_and_memory_to_the_child() {
     dbg.write_mem(box_addr, &0xAABB_CCDDu32.to_le_bytes(), false).expect("write child");
     assert_eq!(u32_at(&dbg, box_addr), 0xAABB_CCDD);
     assert_eq!(proc_u32(parent, box_addr), before, "write_mem changed the parent");
+}
+
+#[test]
+fn vfork_follow_stops_in_the_child_and_does_not_list_it_as_a_thread() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let parent = dbg.pid().expect("parent");
+    dbg.command("forkfollow on").expect("forkfollow");
+    let start = dbg.symbol("do_vfork").expect("do_vfork");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork");
+    let child = dbg.pid().expect("child");
+    assert_ne!(child, parent, "{stop}");
+    assert!(stop.contains("fork child"), "{stop}");
+    assert!(!stop.contains("new thread"), "{stop}");
+    let rax = dbg.registers().expect("regs").into_iter().find(|row| row.name == "rax").expect("rax").value;
+    assert_eq!(rax, 0, "child rax at the vfork stop");
+    let threads = dbg.command("threads").expect("threads");
+    assert!(threads.contains(&child.to_string()), "{threads}");
+    assert!(!threads.contains(&parent.to_string()), "parent listed as a thread of the child: {threads}");
+    dbg.command("set rax 42").expect("set rax");
+    let mut parent_regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGS, parent, 0, &mut parent_regs) };
+    assert_eq!(rc, 0, "parent getregs: {}", std::io::Error::last_os_error());
+    assert_ne!(parent_regs.rax, 0x42, "set rax wrote the parent");
+}
+
+#[test]
+fn vfork_child_is_collected_and_is_not_a_new_thread() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let parent = dbg.pid().expect("parent");
+    dbg.command("children on").expect("children");
+    let start = dbg.symbol("do_vfork").expect("do_vfork");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork");
+    assert_eq!(dbg.pid(), Some(parent), "children on switched away from the parent: {stop}");
+    let list = dbg.command("children").expect("list");
+    assert!(list.contains("child 1"), "{list}");
+    let threads = dbg.command("threads").expect("threads");
+    let child: i32 = list
+        .lines()
+        .find_map(|line| line.split_whitespace().nth(2)?.parse().ok())
+        .expect("child pid");
+    assert!(!threads.lines().any(|line| line.contains(&child.to_string())), "vfork child listed as a thread: {threads}");
+
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("threadbreak on").expect("threadbreak");
+    let start = dbg.symbol("vfork_exit").expect("vfork_exit");
+    let pause = dbg
+        .disasm(start, 16)
+        .expect("disasm")
+        .into_iter()
+        .find(|row| row.text.starts_with("pause"))
+        .expect("parent pause")
+        .addr;
+    dbg.command(&format!("bp {pause:x}")).expect("bp pause");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork exit");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(!stop.contains("new thread"), "{stop}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("vfork child"), "{log}");
+    assert!(
+        !log.lines().any(|line| line.contains("vfork") && line.contains("created")),
+        "{log}"
+    );
+}
+
+#[test]
+fn exec_rebases_breakpoints_onto_the_new_image() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    let exec = dbg.symbol("do_exec_self").expect("do_exec_self");
+    dbg.command(&format!("set rip {exec:x}")).expect("rip");
+    let stop = dbg.command("g").expect("exec");
+    assert!(stop.contains("exec"), "{stop}");
+    let again = dbg.symbol("hit").expect("hit after exec");
+    let listed = dbg.command("bl").expect("bl");
+    assert!(listed.contains(&dbg.loc(again)), "breakpoint was not moved to the new load: {listed}");
+    if again != hit {
+        assert!(
+            !dbg.breakpoints().iter().any(|bp| bp.addr == hit),
+            "old breakpoint address stayed: {listed}"
+        );
+    }
+    let stop = dbg.command("g").expect("run to hit");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert_eq!(dbg.stop().expect("stop").rip, again);
+
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    let exec = dbg.symbol("do_exec_after").expect("do_exec_after");
+    dbg.command(&format!("set rip {exec:x}")).expect("rip");
+    let stop = dbg.command("g").expect("exec after");
+    assert!(stop.contains("exec"), "{stop}");
+    let listed = dbg.command("bl").expect("bl");
+    assert!(
+        !dbg.breakpoints().iter().any(|bp| bp.addr == hit),
+        "old image breakpoint stayed: {listed}"
+    );
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains("/after"), "{maps}");
+    let after = dbg.symbol("after_hit").expect("after_hit");
+    dbg.command(&format!("bp {after:x}")).expect("bp after");
+    let stop = dbg.command("g").expect("after");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert_eq!(dbg.stop().expect("stop").rip, after);
 }
 
 fn proc_u32(pid: i32, addr: u64) -> u32 {
@@ -1368,6 +1606,93 @@ fn one_thread_runs_while_the_other_stays_stopped() {
     assert!(matches!(state(other), 'R' | 'S' | 'D'), "running thread is {}", state(other));
 }
 
+fn thread_state(pid: i32, tid: i32) -> char {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).unwrap();
+    text.rsplit(')').next().unwrap().trim().chars().next().unwrap()
+}
+
+#[test]
+fn suspend_priority_name_and_kill_a_worker_thread() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    reach_hit(&dbg);
+    let pid = dbg.pid().expect("pid");
+    let threads = dbg.threads();
+    assert!(threads.len() >= 2, "{threads:?}");
+    let main_tid = threads.iter().find(|thread| thread.tid == pid).expect("main").tid;
+    let worker = threads.iter().find(|thread| thread.tid != pid).expect("worker").tid;
+    let listed = dbg.command("threads").expect("threads");
+    assert!(listed.contains("suspended"), "{listed}");
+    assert!(listed.contains(&format!("nice {}", threads.iter().find(|t| t.tid == worker).unwrap().nice)), "{listed}");
+
+    let named = dbg.command(&format!("threadname {worker} ollie")).expect("name");
+    assert_eq!(named.trim(), "ollie", "{named}");
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/task/{worker}/comm")).unwrap();
+    assert_eq!(comm.trim(), "ollie", "{comm}");
+    let listed = dbg.command("threads").expect("threads after name");
+    assert!(listed.contains("ollie"), "{listed}");
+
+    let before = dbg.threads().into_iter().find(|thread| thread.tid == worker).unwrap().priority;
+    let set = dbg.command(&format!("priority {worker} 5")).expect("priority");
+    assert!(set.contains("nice 5"), "{set}");
+    let after = dbg.threads().into_iter().find(|thread| thread.tid == worker).unwrap();
+    assert_eq!(after.nice, 5, "{after:?}");
+    assert_ne!(after.priority, before, "priority stayed {before}");
+
+    let held = dbg.command(&format!("suspend {worker}")).expect("suspend");
+    assert_eq!(held, format!("suspended {worker}"));
+    let listed = dbg.command("threads").expect("held list");
+    assert!(listed.lines().any(|line| line.contains(&worker.to_string()) && line.contains("held")), "{listed}");
+    let only = dbg.command(&format!("only {worker}")).unwrap_err();
+    assert!(only.to_string().contains("suspended"), "{only}");
+
+    dbg.command(&format!("thread {main_tid}")).expect("select main");
+    dbg.begin(Resume::Continue).expect("run");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        matches!(thread_state(pid, worker), 't' | 'T'),
+        "held worker is {}",
+        thread_state(pid, worker)
+    );
+    assert!(
+        matches!(thread_state(pid, main_tid), 'R' | 'S' | 'D'),
+        "main is {}",
+        thread_state(pid, main_tid)
+    );
+    dbg.command("pause").expect("pause");
+    let stop = dbg.wait().expect("paused");
+    assert!(matches!(stop.reason, StopReason::Interrupt | StopReason::Breakpoint { .. } | StopReason::Signal { .. }), "{stop:?}");
+
+    dbg.command(&format!("resume {worker}")).expect("resume");
+    let listed = dbg.command("threads").expect("resumed list");
+    assert!(
+        listed.lines().any(|line| line.contains(&worker.to_string()) && !line.contains("held")),
+        "{listed}"
+    );
+
+    let ended = dbg.command(&format!("killthread {worker}")).expect("kill worker");
+    assert_eq!(ended, format!("ended thread {worker}"));
+    assert!(
+        dbg.threads().iter().all(|thread| thread.tid != worker),
+        "{:?}",
+        dbg.threads()
+    );
+    assert!(std::fs::read_to_string(format!("/proc/{pid}/task/{worker}/stat")).is_err());
+    let leader = dbg.command(&format!("killthread {main_tid}")).unwrap_err();
+    assert!(leader.to_string().contains("last thread") || leader.to_string().contains("thread-group leader"), "{leader}");
+    // Pause stops with SIGSTOP. Swallow it so the next continue is not that signal again.
+    dbg.command("signal swallow").expect("swallow");
+    dbg.begin(Resume::Continue).expect("main still runs");
+    assert!(dbg.is_running(), "main stopped after the worker ended");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok(),
+        "process died when the worker ended"
+    );
+    dbg.command("pause").expect("pause again");
+    let _ = dbg.wait().expect("still alive");
+}
+
 #[test]
 fn threadbreak_stops_on_the_worker() {
     let (dbg, _bomb) = launched();
@@ -1384,6 +1709,71 @@ fn threadbreak_stops_on_the_worker() {
         dbg.begin(Resume::Continue).expect("continue");
     }
     assert!(saw, "no new-thread stop");
+}
+
+#[test]
+fn threadexit_stops_when_a_worker_exits() {
+    let dbg = fresh();
+    let launched = dbg.launch(&plugin("threads"), &[]).expect("launch");
+    let _bomb = Bomb::arm(launched.pid);
+    let main_tid = launched.tid;
+    dbg.set_blocking(true);
+    assert_eq!(dbg.command("threadexit").expect("query"), "threadexit off");
+    dbg.command("threadexit on").expect("on");
+    let text = dbg.command("g").expect("run");
+    let stop = dbg.stop().expect("stop");
+    let StopReason::ThreadExit { tid, code } = stop.reason else {
+        panic!("expected a thread-exit stop, got {:?} ({text})", stop.reason);
+    };
+    assert_ne!(tid, main_tid, "{text}");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("thread exit"), "{text}");
+    assert!(text.contains(&format!("{tid}")), "{text}");
+    assert!(
+        dbg.threads().iter().any(|thread| thread.tid == tid),
+        "exiting thread {tid} left the list before it finished"
+    );
+    let done = dbg.symbol("done").expect("done");
+    dbg.command(&format!("bp {done:x}")).expect("bp");
+    let mut exits = 1;
+    let mut reached = false;
+    for _ in 0..40 {
+        let text = dbg.command("g").expect("continue");
+        let stop = dbg.stop().expect("stop");
+        if matches!(stop.reason, StopReason::ThreadExit { .. }) {
+            exits += 1;
+            continue;
+        }
+        assert_eq!(stop.rip, done, "{text} {:?}", stop.reason);
+        reached = true;
+        break;
+    }
+    assert!(reached, "did not reach done after {exits} thread-exit stops");
+    assert!(exits >= 2, "only {exits} thread-exit stops");
+    assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
+    dbg.command("bc *").expect("clear");
+    let text = dbg.command("g").expect("process exit");
+    let stop = dbg.stop().expect("exit stop");
+    assert!(
+        matches!(stop.reason, StopReason::Exit { code: 0 }),
+        "last thread became a thread-exit stop: {text} {:?}",
+        stop.reason
+    );
+}
+
+#[test]
+fn threadexit_off_runs_past_a_worker_exit() {
+    let dbg = fresh();
+    let launched = dbg.launch(&plugin("threads"), &[]).expect("launch");
+    let _bomb = Bomb::arm(launched.pid);
+    dbg.set_blocking(true);
+    let done = dbg.symbol("done").expect("done");
+    dbg.command(&format!("bp {done:x}")).expect("bp");
+    let text = dbg.command("g").expect("run");
+    let stop = dbg.stop().expect("stop");
+    assert_eq!(stop.rip, done, "{text} {:?}", stop.reason);
+    assert!(!matches!(stop.reason, StopReason::ThreadExit { .. }), "{text}");
+    assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
 }
 
 #[test]
@@ -1509,6 +1899,58 @@ fn a_passed_signal_is_delivered() {
     assert!(stop.contains("signal (10)"), "{stop}");
     assert!(stop.contains("rip 0x0"), "{stop}");
     assert!(!stop.contains(&format!("{next:#x}")), "{stop}");
+}
+
+fn stopped_on_usr1() -> (oliverdbg::Debugger, Bomb, u64) {
+    let dbg = fresh();
+    let launched = dbg.launch(&sighand(), &[]).expect("launch");
+    let bomb = Bomb::arm(launched.pid);
+    dbg.set_blocking(true);
+    let park = dbg.symbol("park").expect("park");
+    let stop = run_until(&dbg, park);
+    assert_eq!(stop.rip, park);
+    dbg.command(&format!("bc {park:x}")).expect("clear park");
+    dbg.command("signal 10 stop").expect("policy");
+    let status = std::process::Command::new("kill")
+        .args(["-USR1", &dbg.pid().expect("pid").to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("signal (10)"), "{stop}");
+    let handler = dbg.symbol("on_usr1").expect("handler");
+    (dbg, bomb, handler)
+}
+
+#[test]
+fn step_into_a_pending_signal_enters_the_handler() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let interrupted = dbg.stop().expect("signal").rip;
+    assert_ne!(interrupted, handler, "already in the handler");
+    let stop = dbg.command("step").expect("step");
+    assert!(stop.contains(&format!("{handler:#x}")), "{stop}");
+    assert_eq!(dbg.stop().expect("handler").rip, handler);
+}
+
+#[test]
+fn step_over_a_pending_signal_enters_the_handler() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let stop = dbg.command("stepover").expect("stepover");
+    assert!(stop.contains(&format!("{handler:#x}")), "{stop}");
+    assert_eq!(dbg.stop().expect("handler").rip, handler);
+}
+
+#[test]
+fn a_swallowed_signal_is_not_entered_by_step() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let swallowed = dbg.command("signal swallow").expect("swallow");
+    assert!(swallowed.contains("signal"), "{swallowed}");
+    assert!(!swallowed.contains("no pending"), "{swallowed}");
+    dbg.command("step").expect("step");
+    let rip = dbg.stop().expect("step").rip;
+    assert_ne!(rip, handler, "step entered the handler after swallow");
+    let hits = dbg.symbol("hits").expect("hits");
+    assert_eq!(u32_at(&dbg, hits), 0, "handler ran after swallow");
 }
 
 #[test]
@@ -1860,6 +2302,74 @@ fn log_breakpoint_records_the_box_value() {
     assert!(log.contains(&format!("box={box_addr:#x}")), "{log}");
     assert!(log.contains("mem=0x") && log.contains("11223344"), "{log}");
     assert!(log.contains("hits=0x1"), "{log}");
+}
+
+#[test]
+fn log_breakpoint_records_decoded_arguments_and_the_return() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let hit = dbg.symbol("hit").expect("hit");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call");
+    dbg.command(&format!("bplog {:x} args ret", call.addr)).expect("bplog");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("args"), "{list}");
+    assert!(list.contains("ret"), "{list}");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    dbg.command("g").expect("stop at hit before usleep");
+    let stop = dbg.command("g").expect("run through usleep");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("usleep(usec=0x4e20)"), "{log}");
+    assert!(log.contains("usleep returned 0x0"), "{log}");
+}
+
+#[test]
+fn argument_log_waits_for_the_condition() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let hit = dbg.symbol("hit").expect("hit");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call")
+        .addr;
+    dbg.command(&format!("bplog {call:x} args ret if hits == 2")).expect("bplog");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    dbg.command("g").expect("hit before the first usleep");
+    dbg.command("g").expect("first usleep, condition false");
+    let first = dbg.log().join("\n");
+    assert!(!first.contains("usleep(usec=0x4e20)"), "{first}");
+    assert!(!first.contains("usleep returned"), "{first}");
+    dbg.command("g").expect("second usleep");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("usleep(usec=0x4e20)"), "{log}");
+    assert!(log.contains("usleep returned 0x0"), "{log}");
+}
+
+#[test]
+fn call_log_flags_survive_restart() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call")
+        .addr;
+    dbg.command(&format!("bplog {call:x} args ret")).expect("bplog");
+    dbg.command("restart").expect("restart");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("args"), "{list}");
+    assert!(list.contains("ret"), "{list}");
 }
 
 #[test]
@@ -2389,7 +2899,7 @@ fn a_second_session_restores_the_saved_breakpoint_and_comment() {
     assert_eq!(row.label, "sessionmark", "{row:?}");
     assert_eq!(dbg.command("note").expect("note"), "second open");
     let list = dbg.command("bl").expect("bl");
-    assert!(list.contains(&format!("{restored:#x}")), "{list}");
+    assert!(list.contains(&dbg.loc(restored)), "{list}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2476,6 +2986,351 @@ fn debuglink_resolves_a_symbol_the_stripped_file_omits() {
     let addr = dbg.symbol("debug_note").expect("symbol");
     let line = dbg.source_line(addr).unwrap_or_default();
     assert!(line.contains("note.c"), "{line} at {addr:#x}");
+}
+
+static DEBUGINFOD_ENV: Mutex<()> = Mutex::new(());
+
+fn debuginfod_lock() -> MutexGuard<'static, ()> {
+    DEBUGINFOD_ENV.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct DebuginfodEnv {
+    _guard: MutexGuard<'static, ()>,
+    urls: Option<std::ffi::OsString>,
+    cache: Option<std::ffi::OsString>,
+}
+
+impl DebuginfodEnv {
+    fn hold() -> Self {
+        Self {
+            _guard: debuginfod_lock(),
+            urls: std::env::var_os("DEBUGINFOD_URLS"),
+            cache: std::env::var_os("DEBUGINFOD_CACHE_PATH"),
+        }
+    }
+
+    fn set_urls(&self, urls: Option<&str>) {
+        unsafe {
+            match urls {
+                Some(value) => std::env::set_var("DEBUGINFOD_URLS", value),
+                None => std::env::remove_var("DEBUGINFOD_URLS"),
+            }
+        }
+    }
+
+    fn set_cache(&self, path: &std::path::Path) {
+        unsafe {
+            std::env::set_var("DEBUGINFOD_CACHE_PATH", path);
+        }
+    }
+}
+
+impl Drop for DebuginfodEnv {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.urls {
+                Some(value) => std::env::set_var("DEBUGINFOD_URLS", value),
+                None => std::env::remove_var("DEBUGINFOD_URLS"),
+            }
+            match &self.cache {
+                Some(value) => std::env::set_var("DEBUGINFOD_CACHE_PATH", value),
+                None => std::env::remove_var("DEBUGINFOD_CACHE_PATH"),
+            }
+        }
+    }
+}
+
+struct LoopbackDebuginfod {
+    url: String,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LoopbackDebuginfod {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn serve_debuginfod(expect_id: &str, body: Vec<u8>) -> LoopbackDebuginfod {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("debuginfod bind");
+    listener.set_nonblocking(true).expect("debuginfod nonblock");
+    let addr = listener.local_addr().expect("debuginfod addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let want = format!("/buildid/{expect_id}/debuginfo");
+    let join = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                                if buf.len() > 8192 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text.split_whitespace().nth(1).unwrap_or("");
+                    let response = if path == want {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&body);
+                        out
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    };
+                    let _ = stream.write_all(&response);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    LoopbackDebuginfod {
+        url: format!("http://{addr}"),
+        stop,
+        join: Some(join),
+    }
+}
+
+fn gnu_build_id_hex(path: &std::path::Path) -> String {
+    let output = std::process::Command::new("readelf")
+        .args(["-n"])
+        .arg(path)
+        .output()
+        .expect("readelf");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Build ID:") {
+            return id.trim().to_ascii_lowercase();
+        }
+    }
+    panic!("no GNU build-id in {}", path.display());
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect(&text[i..i + 2]))
+        .collect()
+}
+
+#[test]
+fn buildid_resolves_a_symbol_the_stripped_file_omits() {
+    let env = DebuginfodEnv::hold();
+    env.set_urls(None);
+    let path = buildid_bin();
+    let nm = std::process::Command::new("nm").arg(&path).output().expect("nm");
+    let listed = String::from_utf8_lossy(&nm.stdout);
+    assert!(
+        !listed.split_whitespace().any(|word| word == "buildid_note"),
+        "{listed}"
+    );
+    let sections = std::process::Command::new("readelf")
+        .args(["-S"])
+        .arg(&path)
+        .output()
+        .expect("readelf");
+    let section_text = String::from_utf8_lossy(&sections.stdout);
+    assert!(
+        !section_text.contains(".gnu_debuglink"),
+        "stripped fixture should not carry a debuglink:\n{section_text}"
+    );
+    let id = gnu_build_id_hex(&path);
+    let planted = PathBuf::from(env!("OUT_DIR"))
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    assert!(planted.is_file(), "debug file missing at {}", planted.display());
+    assert!(
+        !PathBuf::from(env!("OUT_DIR")).join("buildid.debug").exists(),
+        "debug file must not sit beside the stripped binary"
+    );
+
+    let dbg = fresh();
+    let stop = dbg.launch(&path, &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    let addr = dbg.eval("buildid_note").expect("eval buildid_note");
+    assert_eq!(dbg.symbol("buildid_note").expect("symbol"), addr);
+    let names = dbg.command("names buildid_note").expect("names");
+    assert!(
+        names.split_whitespace().any(|word| word == "buildid_note"),
+        "names should list the static symbol from the build-id file:\n{names}"
+    );
+    let line = dbg.source_line(addr).unwrap_or_default();
+    assert!(line.contains("buildid.c"), "{line} at {addr:#x}");
+
+    let absent_dir = std::env::temp_dir().join(format!("oliverdbg-buildid-absent-{}", stop.pid));
+    let _ = std::fs::remove_dir_all(&absent_dir);
+    std::fs::create_dir_all(&absent_dir).expect("absent dir");
+    let absent = absent_dir.join("buildid");
+    std::fs::copy(&path, &absent).expect("copy absent");
+    let missing = fresh();
+    let missing_stop = missing.launch(&absent, &[]).expect("launch absent");
+    let _missing_bomb = Bomb::arm(missing_stop.pid);
+    assert!(
+        missing.eval("buildid_note").is_err(),
+        "a stripped copy with no .build-id file should not resolve buildid_note"
+    );
+
+    let mismatch_dir = std::env::temp_dir().join(format!("oliverdbg-buildid-mismatch-{}", stop.pid));
+    let _ = std::fs::remove_dir_all(&mismatch_dir);
+    std::fs::create_dir_all(&mismatch_dir).expect("mismatch dir");
+    let mismatch = mismatch_dir.join("buildid");
+    std::fs::copy(&path, &mismatch).expect("copy mismatch");
+    let mismatch_id = gnu_build_id_hex(&mismatch);
+    let mismatch_debug = mismatch_dir
+        .join(".build-id")
+        .join(&mismatch_id[..2])
+        .join(format!("{}.debug", &mismatch_id[2..]));
+    std::fs::create_dir_all(mismatch_debug.parent().unwrap()).expect("mismatch build-id dir");
+    std::fs::copy(&planted, &mismatch_debug).expect("copy debug");
+    let mut debug_bytes = std::fs::read(&mismatch_debug).expect("read planted");
+    let needle = hex_bytes(&mismatch_id);
+    let at = debug_bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .expect("build-id bytes in the debug file");
+    debug_bytes[at] ^= 0xff;
+    std::fs::write(&mismatch_debug, debug_bytes).expect("write mismatched debug");
+    let wrong = fresh();
+    let wrong_stop = wrong.launch(&mismatch, &[]).expect("launch mismatch");
+    let _wrong_bomb = Bomb::arm(wrong_stop.pid);
+    assert!(
+        wrong.eval("buildid_note").is_err(),
+        "a .build-id file whose build-id does not match should be ignored"
+    );
+    let _ = std::fs::remove_dir_all(&absent_dir);
+    let _ = std::fs::remove_dir_all(&mismatch_dir);
+}
+
+#[test]
+fn debuginfod_resolves_a_symbol_the_stripped_file_omits() {
+    let env = DebuginfodEnv::hold();
+    env.set_urls(None);
+    let path = buildid_bin();
+    let nm = std::process::Command::new("nm").arg(&path).output().expect("nm");
+    let listed = String::from_utf8_lossy(&nm.stdout);
+    assert!(
+        !listed.split_whitespace().any(|word| word == "buildid_note"),
+        "{listed}"
+    );
+    let id = gnu_build_id_hex(&path);
+    let planted = PathBuf::from(env!("OUT_DIR"))
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    let debug_bytes = std::fs::read(&planted).expect("saved debug file");
+
+    let isolated = std::env::temp_dir().join(format!(
+        "oliverdbg-debuginfod-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&isolated);
+    std::fs::create_dir_all(&isolated).expect("isolated dir");
+    let stripped = isolated.join("buildid");
+    std::fs::copy(&path, &stripped).expect("copy stripped");
+    assert!(
+        !isolated.join(".build-id").exists(),
+        "the debuginfod copy must omit every local .build-id file"
+    );
+    assert!(
+        !isolated.join("buildid.debug").exists(),
+        "the debuginfod copy must omit a beside-binary debug file"
+    );
+
+    let cache = isolated.join("cache");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    env.set_cache(&cache);
+
+    let missing = fresh();
+    let missing_stop = missing.launch(&stripped, &[]).expect("launch without urls");
+    let _missing_bomb = Bomb::arm(missing_stop.pid);
+    assert!(
+        missing.eval("buildid_note").is_err(),
+        "with DEBUGINFOD_URLS unset a stripped copy should not resolve buildid_note"
+    );
+
+    let server = serve_debuginfod(&id, debug_bytes.clone());
+    env.set_urls(Some(&server.url));
+    let dbg = fresh();
+    let stop = dbg.launch(&stripped, &[]).expect("launch debuginfod");
+    let _bomb = Bomb::arm(stop.pid);
+    let addr = dbg.eval("buildid_note").expect("eval buildid_note");
+    assert_eq!(dbg.symbol("buildid_note").expect("symbol"), addr);
+    let names = dbg.command("names buildid_note").expect("names");
+    assert!(
+        names.split_whitespace().any(|word| word == "buildid_note"),
+        "names should list the static symbol from the debuginfod file:\n{names}"
+    );
+    let line = dbg.source_line(addr).unwrap_or_default();
+    assert!(line.contains("buildid.c"), "{line} at {addr:#x}");
+    drop(server);
+
+    let cached = fresh();
+    let cached_stop = cached.launch(&stripped, &[]).expect("launch cached");
+    let _cached_bomb = Bomb::arm(cached_stop.pid);
+    assert!(
+        cached.eval("buildid_note").is_ok(),
+        "a cached debuginfod file should still resolve buildid_note after the server stops"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).expect("fresh cache");
+    let mut mismatch_bytes = debug_bytes.clone();
+    let needle = hex_bytes(&id);
+    let at = mismatch_bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .expect("build-id bytes in the debug file");
+    mismatch_bytes[at] ^= 0xff;
+    let bad = serve_debuginfod(&id, mismatch_bytes);
+    env.set_urls(Some(&bad.url));
+    let wrong = fresh();
+    let wrong_stop = wrong.launch(&stripped, &[]).expect("launch mismatch");
+    let _wrong_bomb = Bomb::arm(wrong_stop.pid);
+    assert!(
+        wrong.eval("buildid_note").is_err(),
+        "a debuginfod file whose build-id does not match should be ignored"
+    );
+    drop(bad);
+
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).expect("down cache");
+    env.set_urls(Some("http://127.0.0.1:1"));
+    let down = fresh();
+    let down_stop = down.launch(&stripped, &[]).expect("launch down server");
+    let _down_bomb = Bomb::arm(down_stop.pid);
+    assert!(
+        down.eval("buildid_note").is_err(),
+        "a down debuginfod server should leave buildid_note unresolved"
+    );
+
+    env.set_urls(None);
+    let _ = std::fs::remove_dir_all(&isolated);
 }
 
 fn reach_hit(dbg: &Debugger) {
@@ -2636,7 +3491,7 @@ fn trace_limits_marks_unhit_profile_and_range_breakpoints() {
     let listing = dbg.command(&format!("u 0x{:x} 4", seen[0])).expect("u");
     let marked = listing
         .lines()
-        .find(|line| line.contains(&format!("{:016x}", seen[0])))
+        .find(|line| line.contains(&dbg.loc(seen[0])))
         .unwrap_or_else(|| panic!("{listing}"));
     assert!(marked.contains("hits "), "{marked}");
 
@@ -3259,5 +4114,686 @@ fn breakpoints_and_restart_work_while_the_process_runs() {
     assert!(!dbg.is_running(), "restart left the process running: {restarted}");
     let again = dbg.symbol("hit").expect("hit after restart");
     let listed = dbg.command("bl").expect("bl");
-    assert!(listed.contains(&format!("{again:#x}")), "{listed}");
+    assert!(listed.contains(&dbg.loc(again)), "{listed}");
+}
+
+#[test]
+fn hardware_and_memory_breakpoints_take_a_condition_and_a_log() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+
+    dbg.command("bph hit if hits == 2").expect("hw exec condition");
+    let listed = dbg.command("bl").expect("bl hw");
+    assert!(listed.contains("hits == 2"), "{listed}");
+    assert!(listed.contains("hw exec"), "{listed}");
+    let stop = dbg.command("g").expect("second hw exec");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("hw bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(bp.condition, "hits == 2");
+    assert_eq!(u32_at(&dbg, box_addr), 0x11223345);
+
+    dbg.command("bc *").expect("clear hw");
+    dbg.command("bph hit log seen={hits} box={[box]} if hits == 2")
+        .expect("hw log");
+    let stop = dbg.command("g").expect("logged hw exec");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("logged bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert!(bp.log.contains("seen={hits}"), "{bp:?}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("seen=0x2"), "{log}");
+    assert!(!log.contains("seen=0x1"), "{log}");
+
+    dbg.command("bc *").expect("clear log");
+    dbg.command(&format!("bpm {box_addr:x} w 4 if hits == 2"))
+        .expect("hw write condition");
+    let stop = dbg.command("g").expect("second write");
+    assert!(
+        matches!(
+            dbg.stop().expect("write stop").reason,
+            StopReason::Breakpoint { .. }
+        ),
+        "{stop}"
+    );
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == box_addr)
+        .expect("write bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(bp.condition, "hits == 2");
+
+    dbg.command("bc *").expect("clear write");
+    let page = dbg
+        .command(&format!("bpm {box_addr:x} w 3 if hits == 2"))
+        .expect("page condition");
+    assert!(page.contains("page"), "{page}");
+    let stop = dbg.command("g").expect("second page hit");
+    assert!(
+        matches!(
+            dbg.stop().expect("page stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == box_addr)
+        .expect("page bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+
+    dbg.command("bc *").expect("clear page");
+    dbg.command("bph hit if hits == 2").expect("hw before restart");
+    dbg.command("restart").expect("restart");
+    let _restart_bomb = Bomb::arm(dbg.pid().expect("restart pid"));
+    let hit = dbg.symbol("hit").expect("hit after restart");
+    let listed = dbg.command("bl").expect("bl after restart");
+    assert!(listed.contains("hits == 2"), "{listed}");
+    assert!(listed.contains(&dbg.loc(hit)), "{listed}");
+    let stop = dbg.command("g").expect("second hit after restart");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == hit)
+        .expect("restarted bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+}
+
+#[test]
+fn memory_breakpoint_stops_only_inside_the_range() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let marker = dbg.symbol("marker").expect("marker");
+    let touch = dbg.symbol("touch_marker").expect("touch_marker");
+    run_until(&dbg, hit);
+
+    let rows = dbg.disasm(hit, 8).expect("hit listing");
+    assert!(rows.len() >= 3, "{rows:?}");
+    let start = rows[1].addr;
+    let len = rows[2].next.saturating_sub(start).max(2);
+    dbg.command("bc *").expect("clear entry bp");
+    let placed = dbg
+        .command(&format!("bpm {start:x} x {len}"))
+        .expect("exec range");
+    assert!(placed.contains("page exec"), "{placed}");
+    let stop = dbg.command("g").expect("exec range");
+    let rip = reg(&dbg, "rip");
+    assert!(
+        rip >= start && rip < start + len,
+        "rip {rip:#x} range {start:#x}+{len} {stop}"
+    );
+    assert_ne!(rip, hit, "stopped at the function entry, outside the range");
+    assert!(
+        matches!(
+            dbg.stop().expect("exec stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+
+    dbg.command("bc *").expect("clear exec");
+    dbg.command(&format!("bp {hit:x}")).expect("rearm hit");
+    let stop = dbg.command("g").expect("next hit");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+
+    let placed = dbg
+        .command(&format!("bpm {marker:x} w 3"))
+        .expect("range watch");
+    assert!(placed.contains("page write 3"), "{placed}");
+    let stop = dbg.command("g").expect("box write stays outside the marker range");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker bp");
+    assert_eq!(watched.hits, 0, "{watched:?}");
+
+    dbg.command(&format!("set rip {touch:x}")).expect("touch");
+    let stop = dbg.command("g").expect("marker write");
+    assert!(
+        matches!(
+            dbg.stop().expect("marker stop").reason,
+            StopReason::Breakpoint { ref kind, .. } if kind.contains("page")
+        ),
+        "{stop}"
+    );
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker hit");
+    assert_eq!(watched.hits, 1, "{watched:?}");
+
+    dbg.command("bc *").expect("clear marker");
+    dbg.command(&format!("bpm {marker:x} w 3")).expect("range before restart");
+    dbg.command("restart").expect("restart");
+    let _restart = Bomb::arm(dbg.pid().expect("pid"));
+    let hit = dbg.symbol("hit").expect("hit after restart");
+    let marker = dbg.symbol("marker").expect("marker after restart");
+    let reached = run_until(&dbg, hit);
+    assert_eq!(reached.rip, hit, "{reached:?}");
+    let stop = dbg.command("g").expect("box write after restart");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let watched = dbg
+        .breakpoints()
+        .into_iter()
+        .find(|bp| bp.addr == marker)
+        .expect("marker after restart");
+    assert_eq!(watched.hits, 0, "{watched:?}");
+}
+
+fn exportlib() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("exportlib.so")
+}
+
+fn reg(dbg: &Debugger, name: &str) -> u64 {
+    dbg.registers()
+        .expect("regs")
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("{name}"))
+        .value
+}
+
+#[test]
+fn loadlib_stops_after_the_library_is_mapped() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let text = dbg
+        .command(&format!("loadlib {}", exportlib().display()))
+        .expect("loadlib");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    assert!(text.contains("oliver_add"), "{text}");
+    assert!(text.contains("oliver_answer"), "{text}");
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains("exportlib.so"), "{maps}");
+    let ready = dbg.symbol("oliver_loadlib_ready").expect("ready");
+    assert_eq!(reg(&dbg, "rip"), ready);
+    let listed = dbg.command("exports exportlib.so").expect("exports");
+    assert!(listed.contains("oliver_sum7"), "{listed}");
+}
+
+#[test]
+fn call_returns_an_export_and_restores_registers() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    dbg.command(&format!("loadlib {}", exportlib().display()))
+        .expect("loadlib");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    let rip = reg(&dbg, "rip");
+    let rsp = reg(&dbg, "rsp");
+    let rax = reg(&dbg, "rax");
+    let sum = dbg.command("call oliver_add 3 4").expect("add");
+    assert!(sum.contains("0x7"), "{sum}");
+    assert_eq!(reg(&dbg, "rip"), rip);
+    assert_eq!(reg(&dbg, "rsp"), rsp);
+    assert_eq!(reg(&dbg, "rax"), rax);
+    let answer = dbg.command("call oliver_answer").expect("answer");
+    assert!(answer.contains("0x2a"), "{answer}");
+    let wide = dbg.command("call oliver_sum7 1 2 3 4 5 6 7").expect("sum7");
+    assert!(wide.contains("0x1c"), "{wide}");
+    assert_eq!(reg(&dbg, "rip"), rip);
+}
+
+#[test]
+fn loadlib_refuses_a_missing_library_and_a_live_session() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let err = dbg
+        .command("loadlib /tmp/oliverdbg-no-such-library.so")
+        .unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+    assert!(dbg.pid().is_none());
+
+    let (live, _bomb) = launched();
+    live.set_blocking(true);
+    let err = live
+        .command(&format!("loadlib {}", exportlib().display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("kill or detach"), "{err}");
+}
+
+/// Produce an ELF core of the crash fixture.
+/// A host that writes `/tmp/core.<name>.<pid>` keeps that kernel dump.
+/// GitHub runners often leave no core file, so the crash is then traced
+/// and the core is written from the SIGSEGV stop.
+fn write_crash_core() -> (PathBuf, PathBuf) {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("c{}{n}", std::process::id() % 100_000);
+    let dir = std::env::temp_dir();
+    let exe = dir.join(&name);
+    std::fs::copy(crash_bin(), &exe).expect("copy crash");
+    if let Some(core) = dump_kernel_core(&exe, &dir, &name) {
+        return (exe, core);
+    }
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("crash");
+    let pid = child.id() as i32;
+    wait_stop(pid);
+    let rc = unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, 0) };
+    assert_eq!(rc, 0, "continue crash: {}", std::io::Error::last_os_error());
+    let sig = wait_stop(pid);
+    assert_eq!(sig, libc::SIGSEGV, "crash stop signal {sig}");
+    let core = dir.join(format!("{name}.core"));
+    write_elf_core(pid, &exe, &core);
+    unsafe {
+        libc::ptrace(libc::PTRACE_KILL, pid, 0, 0);
+    }
+    let _ = child.wait();
+    (exe, core)
+}
+
+fn dump_kernel_core(exe: &std::path::Path, dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.current_dir(dir);
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("crash");
+    let pid = child.id();
+    let status = child.wait().expect("wait crash");
+    assert!(!status.success(), "crash fixture exited cleanly");
+    let core = dir.join(format!("core.{name}.{pid}"));
+    if core.is_file() {
+        return Some(core);
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&format!("core.{name}.")) {
+                return Some(ent.path());
+            }
+        }
+    }
+    None
+}
+
+fn wait_stop(pid: i32) -> i32 {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(rc, pid, "waitpid: {}", std::io::Error::last_os_error());
+    assert!(libc::WIFSTOPPED(status), "crash did not stop ({status})");
+    libc::WSTOPSIG(status)
+}
+
+fn write_elf_core(pid: i32, exe: &std::path::Path, core: &std::path::Path) {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGS, pid, 0, &mut regs) };
+    assert_eq!(rc, 0, "getregs: {}", std::io::Error::last_os_error());
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETFPREGS, pid, 0, &mut fp) };
+    assert_eq!(rc, 0, "getfpregs: {}", std::io::Error::last_os_error());
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, pid, 0, &mut info) };
+    assert_eq!(rc, 0, "getsiginfo: {}", std::io::Error::last_os_error());
+
+    let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).expect("mem");
+    let mut loads = Vec::new();
+    let mut files = Vec::new();
+    for line in maps_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        let Some(off) = parts.next() else { continue };
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let path = parts.collect::<Vec<_>>().join(" ");
+        let Some((start_s, end_s)) = range.split_once('-') else { continue };
+        let start = u64::from_str_radix(start_s, 16).expect(start_s);
+        let end = u64::from_str_radix(end_s, 16).expect(end_s);
+        let file_off = u64::from_str_radix(off, 16).unwrap_or(0);
+        if end <= start || !perms.starts_with('r') {
+            continue;
+        }
+        let len = (end - start) as usize;
+        if len > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mut bytes = vec![0u8; len];
+        use std::os::unix::fs::FileExt;
+        if mem.read_at(&mut bytes, start).ok() != Some(len) {
+            continue;
+        }
+        let mut flags = 4u32;
+        if perms.as_bytes().get(1) == Some(&b'w') {
+            flags |= 2;
+        }
+        if perms.as_bytes().get(2) == Some(&b'x') {
+            flags |= 1;
+        }
+        loads.push((start, flags, bytes));
+        if !path.is_empty() {
+            files.push((start, end, file_off / 4096, path));
+        }
+    }
+    assert!(!loads.is_empty(), "crash maps had no readable memory");
+
+    let mut prstatus = vec![0u8; 336];
+    prstatus[0..4].copy_from_slice(&libc::SIGSEGV.to_le_bytes());
+    prstatus[12..14].copy_from_slice(&(libc::SIGSEGV as i16).to_le_bytes());
+    prstatus[32..36].copy_from_slice(&pid.to_le_bytes());
+    let greg = [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.rbp, regs.rbx, regs.r11, regs.r10, regs.r9,
+        regs.r8, regs.rax, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.orig_rax, regs.rip, regs.cs,
+        regs.eflags, regs.rsp, regs.ss, regs.fs_base, regs.gs_base, regs.ds, regs.es, regs.fs, regs.gs,
+    ];
+    for (i, value) in greg.iter().enumerate() {
+        let at = 112 + i * 8;
+        prstatus[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let fpregs = unsafe {
+        std::slice::from_raw_parts(
+            &fp as *const libc::user_fpregs_struct as *const u8,
+            std::mem::size_of::<libc::user_fpregs_struct>(),
+        )
+    }
+    .to_vec();
+    let mut siginfo = vec![0u8; 128];
+    siginfo[0..4].copy_from_slice(&info.si_signo.to_le_bytes());
+    siginfo[8..12].copy_from_slice(&info.si_code.to_le_bytes());
+    let fault = unsafe { info.si_addr() } as u64;
+    siginfo[16..24].copy_from_slice(&fault.to_le_bytes());
+    let mut prpsinfo = vec![0u8; 136];
+    let comm = exe.file_name().unwrap().to_string_lossy();
+    let comm_bytes = comm.as_bytes();
+    let n = comm_bytes.len().min(15);
+    prpsinfo[40..40 + n].copy_from_slice(&comm_bytes[..n]);
+    let args = format!("{} ", exe.display());
+    let arg_bytes = args.as_bytes();
+    let n = arg_bytes.len().min(79);
+    prpsinfo[56..56 + n].copy_from_slice(&arg_bytes[..n]);
+    let mut nt_file = Vec::new();
+    nt_file.extend_from_slice(&(files.len() as u64).to_le_bytes());
+    nt_file.extend_from_slice(&4096u64.to_le_bytes());
+    for (start, end, page_off, _) in &files {
+        nt_file.extend_from_slice(&start.to_le_bytes());
+        nt_file.extend_from_slice(&end.to_le_bytes());
+        nt_file.extend_from_slice(&page_off.to_le_bytes());
+    }
+    for (_, _, _, path) in &files {
+        nt_file.extend_from_slice(path.as_bytes());
+        nt_file.push(0);
+    }
+
+    let mut notes = Vec::new();
+    push_note(&mut notes, 1, &prstatus);
+    push_note(&mut notes, 3, &prpsinfo);
+    push_note(&mut notes, 0x5349_4749, &siginfo);
+    push_note(&mut notes, 2, &fpregs);
+    push_note(&mut notes, 0x4649_4c45, &nt_file);
+
+    let phnum = 1 + loads.len();
+    let mut offset = 64 + phnum * 56;
+    let note_off = offset as u64;
+    offset += notes.len();
+    let mut load_offs = Vec::new();
+    for (_, _, bytes) in &loads {
+        offset = (offset + 7) & !7;
+        load_offs.push(offset as u64);
+        offset += bytes.len();
+    }
+
+    let mut out = vec![0u8; offset];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[16..18].copy_from_slice(&4u16.to_le_bytes());
+    out[18..20].copy_from_slice(&62u16.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[32..40].copy_from_slice(&64u64.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    write_phdr(&mut out, 0, 4, 0, note_off, 0, notes.len() as u64, notes.len() as u64);
+    out[note_off as usize..note_off as usize + notes.len()].copy_from_slice(&notes);
+    for (i, ((start, flags, bytes), file_off)) in loads.iter().zip(load_offs.iter()).enumerate() {
+        write_phdr(
+            &mut out,
+            i + 1,
+            1,
+            *flags,
+            *file_off,
+            *start,
+            bytes.len() as u64,
+            bytes.len() as u64,
+        );
+        let at = *file_off as usize;
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    std::fs::write(core, out).expect("write core");
+}
+
+fn push_note(notes: &mut Vec<u8>, ntype: u32, desc: &[u8]) {
+    let name = b"CORE\0";
+    notes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    notes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    notes.extend_from_slice(&ntype.to_le_bytes());
+    notes.extend_from_slice(name);
+    while notes.len() % 4 != 0 {
+        notes.push(0);
+    }
+    notes.extend_from_slice(desc);
+    while notes.len() % 4 != 0 {
+        notes.push(0);
+    }
+}
+
+fn write_phdr(out: &mut [u8], index: usize, p_type: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
+    let at = 64 + index * 56;
+    out[at..at + 4].copy_from_slice(&p_type.to_le_bytes());
+    out[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+    out[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+    out[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+    out[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+    out[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+    out[at + 48..at + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+}
+
+#[test]
+fn core_dump_shows_the_crash_and_refuses_to_run() {
+    let (exe, core) = write_crash_core();
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let stop = dbg
+        .command(&format!("core {}", core.display()))
+        .expect("core");
+    assert!(stop.contains("SIGSEGV"), "{stop}");
+    let crash = dbg.symbol("crash_here").expect("crash_here");
+    let rip = reg(&dbg, "rip");
+    assert!(rip >= crash && rip < crash + 64, "rip {rip:#x} crash {crash:#x}");
+    let marker = dbg.symbol("marker").expect("marker");
+    assert_eq!(u32_at(&dbg, marker), 0xa1b2c3d4);
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains(exe.file_name().unwrap().to_str().unwrap()), "{maps}");
+    let listing = dbg.command(&format!("u {rip:x}")).expect("disasm");
+    assert!(!listing.trim().is_empty(), "{listing}");
+    let run = dbg.command("g").unwrap_err();
+    assert!(run.to_string().contains("read-only"), "{run}");
+    let set = dbg.command("set rax 1").unwrap_err();
+    assert!(set.to_string().contains("read-only"), "{set}");
+    dbg.command("detach").expect("detach");
+    let _ = std::fs::remove_file(&core);
+    let _ = std::fs::remove_file(&exe);
+
+    let (live, _bomb) = launched();
+    let err = live
+        .command(&format!("core {}", core.display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("kill or detach"), "{err}");
+}
+
+#[test]
+fn regs_or_stack_show_the_string_keep_tag_holds() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let keep = dbg.symbol("keep_tag").expect("keep_tag");
+    let tag = dbg.symbol("tag").expect("tag");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main, "{stop:?}");
+    let mut pointed = false;
+    for _ in 0..80 {
+        let bytes = dbg.read_mem(keep, 8).expect("keep_tag");
+        if bytes.len() == 8 && u64::from_le_bytes(bytes.try_into().unwrap()) == tag {
+            pointed = true;
+            break;
+        }
+        dbg.command("t").expect("step");
+    }
+    assert!(pointed, "keep_tag did not point at tag");
+    let regs = dbg.command("regs").expect("regs");
+    let stack = dbg.command("stack 64").expect("stack");
+    let shown = format!("{regs}\n{stack}");
+    assert!(
+        shown.contains("oliverdbg-unique-string"),
+        "regs or stack should show the string keep_tag holds:\n{shown}"
+    );
+    let rip = dbg
+        .registers()
+        .expect("registers")
+        .into_iter()
+        .find(|row| row.name == "rip")
+        .expect("rip");
+    assert!(!rip.text.is_empty(), "rip should stay named: {rip:?}");
+    dbg.command("set rax 0x2a").expect("small rax");
+    let rax = dbg
+        .registers()
+        .expect("registers")
+        .into_iter()
+        .find(|row| row.name == "rax")
+        .expect("rax");
+    assert!(rax.text.is_empty(), "a bare integer should stay uncommented: {rax:?}");
+
+    dbg.command(&format!("set rdi {tag:x}")).expect("rdi");
+    dbg.command("trace 2").expect("trace");
+    let saved = dbg.command("traceview 0").expect("traceview");
+    assert!(saved.contains("trace row 0"), "{saved}");
+    let browsed = dbg.command("regs").expect("saved regs");
+    assert!(
+        browsed.contains("oliverdbg-unique-string"),
+        "a saved register row should still show the string:\n{browsed}"
+    );
+    dbg.command("traceview off").expect("traceview off");
+}
+
+#[test]
+fn listing_shows_the_main_module_and_an_offset() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main, "{stop:?}");
+    let module = dbg
+        .modules()
+        .into_iter()
+        .find(|m| m.contains(main) && !m.name.starts_with('['))
+        .expect("main module");
+    let shown = dbg.loc(main);
+    assert!(
+        shown.starts_with(&format!("{}+", module.short())),
+        "expected module+offset, got {shown}"
+    );
+    let listing = dbg.command("u main 4").expect("u");
+    assert!(
+        listing.contains(&shown),
+        "listing should show {shown}, not only a 16-digit address:\n{listing}"
+    );
+    assert!(
+        !listing.lines().any(|line| line.contains(&format!("{main:016x}"))),
+        "listing still printed the absolute address:\n{listing}"
+    );
+    dbg.command("bp main").expect("bp");
+    let bps = dbg.command("bl").expect("bl");
+    assert!(bps.contains(&shown), "breakpoint list should show {shown}:\n{bps}");
+    let callstack = dbg.command("k").expect("k");
+    assert!(
+        callstack.contains(&format!("{}+", module.short())),
+        "call stack should show a module offset:\n{callstack}"
+    );
+    let stack = dbg.command("stack 8").expect("stack");
+    assert!(!stack.is_empty(), "{stack}");
+    let resolved = dbg.command(&format!("eval {shown}")).expect("eval loc");
+    assert_eq!(dbg.eval(&shown).expect("eval"), main, "{resolved}");
+    let off = main - module.base;
+    let form = format!("{}+{off:#x}", module.short());
+    let again = dbg.command(&format!("eval {form}")).expect("eval module+offset");
+    assert_eq!(dbg.eval(&form).expect("module+offset"), main, "{again}");
+}
+
+#[test]
+fn cxx_names_and_listing_show_the_demangled_signature() {
+    let dbg = fresh();
+    let stop = dbg.launch(&cxx_bin(), &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    let add = dbg.symbol("oliver_add").expect("oliver_add");
+    assert_eq!(dbg.eval("oliver_add").expect("eval oliver_add"), add);
+    assert_eq!(dbg.eval("_Z10oliver_addii").expect("eval mangled"), add);
+    let names = dbg.command("names oliver_add").expect("names");
+    assert!(
+        names.contains("oliver_add(int, int)"),
+        "names should show the demangled signature:\n{names}"
+    );
+    assert!(
+        !names.lines().any(|line| line.split_whitespace().last() == Some("_Z10oliver_addii")),
+        "names still listed only the mangled symbol:\n{names}"
+    );
+    let hit = run_until(&dbg, add);
+    assert_eq!(hit.rip, add, "{hit:?}");
+    let listing = dbg.command("u oliver_add 6").expect("u");
+    assert!(
+        listing.contains("oliver_add(int, int)"),
+        "listing should show the demangled signature:\n{listing}"
+    );
+    assert!(
+        !listing.contains("_Z10oliver_addii"),
+        "listing still showed the mangled name:\n{listing}"
+    );
+    let callstack = dbg.command("k").expect("k");
+    assert!(
+        callstack.contains("oliver_add(int, int)"),
+        "call stack should show the demangled name:\n{callstack}"
+    );
 }

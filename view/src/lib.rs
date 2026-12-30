@@ -48,7 +48,10 @@ enum Line {
         tid: i32,
         running: bool,
         current: bool,
+        held: bool,
         priority: i64,
+        nice: i64,
+        name: String,
         fs_base: u64,
     },
     Watch {
@@ -351,6 +354,44 @@ fn parse_hex(text: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+fn loaded_modules(api: *const ViewApi) -> Vec<Mod> {
+    serde_json::from_value(query_value(api, "modules")).unwrap_or_default()
+}
+
+fn loc_in(mods: &[Mod], addr: u64) -> String {
+    if let Some(m) = mods
+        .iter()
+        .find(|m| m.contains(addr) && !m.name.starts_with('['))
+    {
+        format!("{}+{:#x}", m.name, addr - m.base)
+    } else {
+        format!("{addr:x}")
+    }
+}
+
+fn loc_text(api: *const ViewApi, addr: u64) -> String {
+    loc_in(&loaded_modules(api), addr)
+}
+
+fn parse_loc(mods: &[Mod], text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(addr) = parse_hex(text) {
+        return Some(addr);
+    }
+    let (name, off) = text.split_once('+')?;
+    let off = off.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let off = u64::from_str_radix(off, 16).ok()?;
+    let m = mods.iter().find(|m| m.name == name)?;
+    Some(m.base.wrapping_add(off))
+}
+
+fn parse_addr(api: *const ViewApi, text: &str) -> Option<u64> {
+    parse_loc(&loaded_modules(api), text).or_else(|| {
+        let reply = command(api, &format!("eval {}", text.trim()));
+        reply.split_whitespace().last().and_then(parse_hex)
+    })
+}
+
 fn selected(api: *const ViewApi) -> Option<u64> {
     if get_num(api, "has_sel") == 1 {
         Some(get_num(api, "sel"))
@@ -366,7 +407,7 @@ fn select(api: *const ViewApi, addr: u64) {
 
 fn follow_addr(api: *const ViewApi, addr: u64) {
     select(api, addr);
-    let text = format!("{addr:x}");
+    let text = loc_text(api, addr);
     text_set(api, "disasm", &text);
     text_set(api, "hex_at", &text);
     set_num(api, "disasm_n", 0);
@@ -383,7 +424,7 @@ fn disasm_count(api: *const ViewApi) -> usize {
 
 fn listing(api: *const ViewApi) -> Option<(u64, Vec<Insn>)> {
     let at = text_of(api, "disasm");
-    let addr = parse_hex(&at)?;
+    let addr = parse_addr(api, &at)?;
     let rows = list::<Insn>(api, &format!("disasm {addr:x} {}", disasm_count(api))).ok()?;
     Some((addr, rows))
 }
@@ -437,7 +478,7 @@ fn move_sel(api: *const ViewApi, delta: i32) {
             break;
         };
         origin = prev_addr;
-        text_set(api, "disasm_nav", &format!("{origin:x}"));
+        text_set(api, "disasm_nav", &loc_text(api, origin));
         let n = disasm_count(api).saturating_add(1).min(512);
         set_num(api, "disasm_n", n as u64);
         let Some((_, more)) = listing(api) else {
@@ -543,7 +584,15 @@ struct Word {
 #[derive(Deserialize)]
 struct Mod {
     base: u64,
+    #[serde(default)]
+    end: u64,
     name: String,
+}
+
+impl Mod {
+    fn contains(&self, addr: u64) -> bool {
+        self.end != 0 && addr >= self.base && addr < self.end
+    }
 }
 
 #[derive(Deserialize)]
@@ -567,7 +616,13 @@ struct Thr {
     running: bool,
     current: bool,
     #[serde(default)]
+    held: bool,
+    #[serde(default)]
     priority: i64,
+    #[serde(default)]
+    nice: i64,
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     fs_base: u64,
 }
@@ -756,8 +811,8 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
 
 extern "C" fn disasm_lines(api: *const ViewApi) {
     let at = text_of(api, "disasm");
-    let Some(addr) = parse_hex(&at) else {
-        label(api, "address is hex", DIM);
+    let Some(addr) = parse_addr(api, &at) else {
+        label(api, "address is hex or module+offset", DIM);
         return;
     };
     let rows = match list::<Insn>(api, &format!("disasm {addr:x} {}", disasm_count(api))) {
@@ -780,7 +835,7 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         }
     }
     let sel = selected(api);
-    let modules: Vec<Mod> = serde_json::from_value(query_value(api, "modules")).unwrap_or_default();
+    let modules = loaded_modules(api);
     let mut shown_source = String::new();
     for row in rows {
         if !row.source.is_empty() && row.source != shown_source {
@@ -827,7 +882,11 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         let selected = sel == Some(row.addr);
         DISASM.with(|c| {
             *c.borrow_mut() = Some(DisasmPaint {
-                addr_text: format!("{gutter}{mark}{star}{:016x}  ##dmenu-{:x}-a", row.addr, row.addr),
+                addr_text: format!(
+                    "{gutter}{mark}{star}{:<16}  ##dmenu-{:x}-a",
+                    loc_in(&modules, row.addr),
+                    row.addr
+                ),
                 body_text: format!("{:<22} {}##dmenu-{:x}-b", row.bytes, row.text, row.addr),
                 addr_rgb: dimmer(rgb),
                 body_rgb: rgb,
@@ -891,7 +950,7 @@ extern "C" fn disasm_bar(api: *const ViewApi) {
         let status = query_value(api, "status");
         let rip = status.get("rip").and_then(|v| v.as_u64()).unwrap_or(0);
         if rip != 0 {
-            text_set(api, "disasm", &format!("{rip:x}"));
+            text_set(api, "disasm", &loc_text(api, rip));
         }
     }
     text_edit(api, "goto", "symbol or expr", 140.0);
@@ -979,8 +1038,8 @@ extern "C" fn regs_bar(api: *const ViewApi) {
 
 extern "C" fn hex_lines(api: *const ViewApi) {
     let at = text_of(api, "hex_at");
-    let Some(addr) = parse_hex(&at) else {
-        label(api, "address is hex", DIM);
+    let Some(addr) = parse_addr(api, &at) else {
+        label(api, "address is hex or module+offset", DIM);
         return;
     };
     let mode = text_of(api, "hex_mode");
@@ -1011,6 +1070,7 @@ extern "C" fn hex_lines(api: *const ViewApi) {
         label(api, "unreadable", DIM);
         return;
     }
+    let mods = loaded_modules(api);
     for (i, chunk) in mem.bytes.chunks(16).enumerate() {
         let hex: String = match mode.as_str() {
             "addr" => chunk.chunks(8).map(|word| {
@@ -1038,7 +1098,7 @@ extern "C" fn hex_lines(api: *const ViewApi) {
         HEX.with(|c| {
             *c.borrow_mut() = Some(HexPaint {
                 at: addr,
-                addr: format!("{addr:016x}  "),
+                addr: format!("{:<16}  ", loc_in(&mods, addr)),
                 bytes: format!("{hex:<48} "),
                 ascii,
             });
@@ -1072,8 +1132,14 @@ extern "C" fn stack_body(api: *const ViewApi) {
         label(api, "no stack", DIM);
         return;
     }
+    let mods = loaded_modules(api);
     for row in rows {
-        let line = format!("{:016x}  {:016x}  {}", row.addr, row.value, row.symbol);
+        let line = format!(
+            "{:<16}  {:<16}  {}",
+            loc_in(&mods, row.addr),
+            loc_in(&mods, row.value),
+            row.symbol
+        );
         if selectable(api, &line, false, 0) & 1 != 0 {
             let dest = if row.value != 0 { row.value } else { row.addr };
             follow_addr(api, dest);
@@ -1150,7 +1216,10 @@ extern "C" fn bp_line(api: *const ViewApi) {
     } else {
         format!("  {log}")
     };
-    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}{log}{source}##bmenu-{addr:x}");
+    let line = format!(
+        "{mark} {}  hits {hits}  {kind}  {condition}{log}{source}##bmenu-{addr:x}",
+        loc_text(api, addr)
+    );
     if selectable(
         api,
         &line,
@@ -1214,7 +1283,7 @@ extern "C" fn maps_body(api: *const ViewApi) {
     for r in rows {
         let line = format!("{} {:016x}-{:016x} {} {}", map_kind(&r.path), r.start, r.end, r.perms, r.path);
         if selectable(api, &line, false, 0) & 1 != 0 {
-            text_set(api, "hex_at", &format!("{:x}", r.start));
+            text_set(api, "hex_at", &loc_text(api, r.start));
         }
     }
 }
@@ -1229,7 +1298,10 @@ extern "C" fn threads_body(api: *const ViewApi) {
                 tid: t.tid,
                 running: t.running,
                 current: t.current,
+                held: t.held,
                 priority: t.priority,
+                nice: t.nice,
+                name: t.name,
                 fs_base: t.fs_base,
             }
         });
@@ -1242,17 +1314,37 @@ extern "C" fn thread_line(api: *const ViewApi) {
         tid,
         running,
         current,
+        held,
         priority,
+        nice,
+        name,
         fs_base,
     } = LINE.with(|c| take_line(&c))
     else {
         return;
     };
     let mark = if current { "*" } else { " " };
-    let state = if running { "running" } else { "suspended" };
-    label(api, &format!("{mark}{tid} {state} priority {priority} fs {fs_base:#x}"), 0);
+    let state = if held {
+        "held"
+    } else if running {
+        "running"
+    } else {
+        "suspended"
+    };
+    label(
+        api,
+        &format!("{mark}{tid} {state} priority {priority} nice {nice} {name} fs {fs_base:#x}"),
+        0,
+    );
     if btn(api, "select", &format!("tid-{tid}")) {
         command(api, &format!("thread {tid}"));
+    }
+    if held {
+        if btn(api, "resume", &format!("resume-{tid}")) {
+            command(api, &format!("resume {tid}"));
+        }
+    } else if btn(api, "suspend", &format!("suspend-{tid}")) {
+        command(api, &format!("suspend {tid}"));
     }
 }
 
@@ -1523,8 +1615,9 @@ extern "C" fn k_body(api: *const ViewApi) {
         label(api, "no stack", DIM);
         return;
     }
+    let mods = loaded_modules(api);
     for row in rows {
-        let line = format!("{:016x}  {}  {}", row.addr, row.via, row.symbol);
+        let line = format!("{:<16}  {}  {}", loc_in(&mods, row.addr), row.via, row.symbol);
         if selectable(api, &line, false, 0) & 1 != 0 {
             follow_addr(api, row.addr);
         }

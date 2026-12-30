@@ -2,6 +2,7 @@ pub mod apilib;
 pub mod asmtext;
 pub mod backend;
 pub mod command;
+pub mod corefile;
 pub mod debugger;
 pub mod decomp;
 pub mod disasm;

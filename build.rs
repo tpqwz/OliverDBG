@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=fixtures/loop.c");
+    println!("cargo:rerun-if-changed=fixtures/after.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
     println!("cargo:rerun-if-changed=fixtures/threads.c");
@@ -11,6 +12,12 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/stripped.c");
     println!("cargo:rerun-if-changed=fixtures/xrefstr.c");
     println!("cargo:rerun-if-changed=fixtures/wide.c");
+    println!("cargo:rerun-if-changed=fixtures/sighand.c");
+    println!("cargo:rerun-if-changed=fixtures/loadlib.c");
+    println!("cargo:rerun-if-changed=fixtures/exportlib.c");
+    println!("cargo:rerun-if-changed=fixtures/crash.c");
+    println!("cargo:rerun-if-changed=fixtures/cxx.cpp");
+    println!("cargo:rerun-if-changed=fixtures/buildid.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -51,6 +58,16 @@ fn main() {
         panic!("gcc failed to build fixtures/ctor.c");
     }
 
+    let after = out.join("after");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/after.c", "-o"])
+        .arg(&after)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/after.c");
+    }
+
     let status = Command::new("gcc")
         .args([
             "-O0",
@@ -59,6 +76,7 @@ fn main() {
             "-pthread",
             "-ldl",
             &format!("-DCTOR_SO=\"{}\"", ctor.display()),
+            &format!("-DAFTER_PATH=\"{}\"", after.display()),
             "fixtures/loop.c",
             "-o",
         ])
@@ -141,6 +159,90 @@ fn main() {
         panic!("gcc failed to build fixtures/wide.c");
     }
 
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/sighand.c", "-o"])
+        .arg(out.join("sighand"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/sighand.c");
+    }
+
+    let loadlib = out.join("loadlib");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/loadlib.c", "-ldl", "-o"])
+        .arg(&loadlib)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/loadlib.c");
+    }
+    println!("cargo:rustc-env=OLIVERDBG_LOADLIB={}", loadlib.display());
+
+    let status = Command::new("gcc")
+        .args(["-shared", "-fPIC", "-O0", "-g", "fixtures/exportlib.c", "-o"])
+        .arg(out.join("exportlib.so"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/exportlib.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/crash.c", "-o"])
+        .arg(out.join("crash"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/crash.c");
+    }
+
+    let status = Command::new("g++")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/cxx.cpp", "-o"])
+        .arg(out.join("cxx"))
+        .status()
+        .expect("g++");
+    if !status.success() {
+        panic!("g++ failed to build fixtures/cxx.cpp");
+    }
+
+    let buildid = out.join("buildid");
+    let buildid_debug = out.join("buildid.debug");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/buildid.c", "-o"])
+        .arg(&buildid)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/buildid.c");
+    }
+    let status = Command::new("objcopy")
+        .arg("--only-keep-debug")
+        .arg(&buildid)
+        .arg(&buildid_debug)
+        .status()
+        .expect("objcopy");
+    if !status.success() {
+        panic!("objcopy --only-keep-debug failed");
+    }
+    let status = Command::new("strip")
+        .args(["--strip-unneeded"])
+        .arg(&buildid)
+        .status()
+        .expect("strip");
+    if !status.success() {
+        panic!("strip failed");
+    }
+    let id = gnu_build_id_hex(&buildid);
+    if id.len() < 4 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("buildid fixture has a short GNU build-id: {id}");
+    }
+    let dest_dir = out.join(".build-id").join(&id[..2]);
+    std::fs::create_dir_all(&dest_dir).expect("build-id dir");
+    std::fs::copy(&buildid_debug, dest_dir.join(format!("{}.debug", &id[2..])))
+        .expect("place build-id debug file");
+    std::fs::remove_file(&buildid_debug).expect("remove beside-binary debug file");
+
     for (src, dest) in [
         ("plugins/logplugin.rs", "logplugin.so"),
         ("plugins/evilplugin.rs", "evilplugin.so"),
@@ -154,4 +256,23 @@ fn main() {
             panic!("rustc failed to build {src}");
         }
     }
+}
+
+fn gnu_build_id_hex(path: &std::path::Path) -> String {
+    let output = Command::new("readelf")
+        .args(["-n"])
+        .arg(path)
+        .output()
+        .expect("readelf");
+    if !output.status.success() {
+        panic!("readelf failed for {}", path.display());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Build ID:") {
+            return id.trim().to_ascii_lowercase();
+        }
+    }
+    panic!("no GNU build-id in {}", path.display());
 }
