@@ -27,6 +27,7 @@ impl Target {
     pub fn set_regs(&self, _regs: &RegSet) -> Result<()> { Err(err("no process")) }
     pub fn maps(&self) -> Result<Vec<Region>> { Err(err("no process")) }
     pub fn cont_all(&mut self, _sig: Option<i32>) -> Result<()> { Err(err("no process")) }
+    pub fn cont_only(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn step_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn is_stepping(&self, _tid: i32) -> bool { false }
     pub fn step_requested(&self, _tid: i32) -> bool { false }
