@@ -1110,9 +1110,10 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
         } else {
             String::new()
         };
+        let at = dbg.loc(row.addr);
         out.push_str(&format!(
-            "{mark}{gutter}{:016x} [{:<11}] {bytes}{} {}{hits}{source}\n",
-            row.addr, row.class, row.text, row.comment
+            "{mark}{gutter}{at:<16} [{:<11}] {bytes}{} {}{hits}{source}\n",
+            row.class, row.text, row.comment
         ));
     }
     Ok(out)
@@ -1357,7 +1358,9 @@ fn fmt_stack(dbg: &Debugger, n: usize) -> Result<String> {
     let rows = dbg.stack(n)?;
     let mut out = String::new();
     for row in rows {
-        out.push_str(&format!("{:016x}  {:016x}  {}\n", row.addr, row.value, row.symbol));
+        let slot = dbg.loc(row.addr);
+        let value = dbg.loc(row.value);
+        out.push_str(&format!("{slot:<16}  {value:<16}  {}\n", row.symbol));
     }
     Ok(out)
 }
@@ -1366,7 +1369,8 @@ fn fmt_callstack(dbg: &Debugger) -> Result<String> {
     let rows = dbg.callstack()?;
     let mut out = String::new();
     for row in rows {
-        out.push_str(&format!("{:016x}  {}  {}\n", row.addr, row.via, row.symbol));
+        let at = dbg.loc(row.addr);
+        out.push_str(&format!("{at:<16}  {}  {}\n", row.via, row.symbol));
     }
     Ok(out)
 }
@@ -1390,8 +1394,8 @@ fn fmt_bps(dbg: &Debugger) -> String {
             format!("  {}", bp.log)
         };
         out.push_str(&format!(
-            "{on} {:#x} {} hits {} {}{log}{source}\n",
-            bp.addr, bp.kind, bp.hits, bp.condition
+            "{on} {} {} hits {} {}{log}{source}\n",
+            dbg.loc(bp.addr), bp.kind, bp.hits, bp.condition
         ));
     }
     out
