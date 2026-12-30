@@ -527,6 +527,18 @@ fn quote_arg(text: &str) -> String {
     }
 }
 
+fn launch_command(path: &str, args: &str, cwd: &str) -> String {
+    let cwd = cwd.trim();
+    let cwd = if cwd.is_empty() { "inherit" } else { cwd };
+    let mut line = format!("launch --cwd {} {}", quote_arg(cwd), quote_arg(path));
+    let args = args.trim();
+    if !args.is_empty() {
+        line.push(' ');
+        line.push_str(args);
+    }
+    line
+}
+
 fn follow_disasm(app: &mut App, addr: u64) {
     app.set_disasm(format!("{addr:x}"), true);
     app.nums.insert("sel".into(), addr);
@@ -1115,12 +1127,14 @@ impl App {
         };
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
-            let mut line = format!("launch {}", quote_arg(path));
-            for arg in args.iter().skip(1) {
-                line.push(' ');
-                line.push_str(&quote_arg(arg));
-            }
-            app.run_cmd(&line);
+            let arg_text = args
+                .iter()
+                .skip(1)
+                .map(|arg| quote_arg(arg))
+                .collect::<Vec<_>>()
+                .join(" ");
+            app.texts.insert("args".into(), arg_text.clone());
+            app.run_cmd(&launch_command(path, &arg_text, ""));
         }
         app
     }
@@ -1202,7 +1216,9 @@ impl App {
         }
         self.cmd_browse = None;
         if line == "dialog open" {
-            self.file_dialog = Some(FileDialog::start(self.start_dir()));
+            let args = self.texts.get("args").cloned().unwrap_or_default();
+            let cwd = self.texts.get("cwd").cloned().unwrap_or_default();
+            self.file_dialog = Some(FileDialog::start(self.start_dir(), args, cwd));
             self.proc_dialog = None;
             return "choose a program".into();
         }
@@ -1710,6 +1726,8 @@ struct FileDialog {
     filter: String,
     selected: Option<PathBuf>,
     error: String,
+    args: String,
+    cwd: String,
 }
 
 struct DirRow {
@@ -1719,12 +1737,14 @@ struct DirRow {
 }
 
 impl FileDialog {
-    fn start(dir: PathBuf) -> Self {
+    fn start(dir: PathBuf, args: String, cwd: String) -> Self {
         Self {
             dir,
             filter: String::new(),
             selected: None,
             error: String::new(),
+            args,
+            cwd,
         }
     }
 
@@ -1840,6 +1860,14 @@ impl App {
                     ui.label("filter");
                     ui.add(TextEdit::singleline(&mut dialog.filter).desired_width(180.0).hint_text("name"));
                 });
+                ui.horizontal(|ui| {
+                    ui.label("arguments");
+                    ui.add(TextEdit::singleline(&mut dialog.args).desired_width(360.0).hint_text("arguments"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("directory");
+                    ui.add(TextEdit::singleline(&mut dialog.cwd).desired_width(360.0).hint_text("working directory"));
+                });
                 if !dialog.error.is_empty() {
                     ui.label(RichText::new(&dialog.error).color(Color32::from_rgb(220, 96, 86)));
                 }
@@ -1887,7 +1915,9 @@ impl App {
         if let Some(path) = chosen {
             let shown = path.display().to_string();
             self.texts.insert("path".into(), shown.clone());
-            self.run_cmd(&format!("launch {}", quote_arg(&shown)));
+            self.texts.insert("args".into(), dialog.args.clone());
+            self.texts.insert("cwd".into(), dialog.cwd.clone());
+            self.run_cmd(&launch_command(&shown, &dialog.args, &dialog.cwd));
             self.file_dialog = None;
         } else if keep {
             self.file_dialog = Some(dialog);

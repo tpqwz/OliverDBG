@@ -22,6 +22,10 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
         "launch" | "open" => cmd_launch(dbg, &args[1..]),
+        "cwd" => match args.get(1).map(String::as_str) {
+            None => Ok(dbg.launch_cwd_text()),
+            Some(dir) => dbg.set_launch_cwd(Some(dir)),
+        }
         "attach" => {
             let pid = need(&args, 1)?.parse::<i32>().map_err(|_| err("pid is not an integer"))?;
             if dbg.pid() == Some(pid) {
@@ -599,7 +603,7 @@ fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "quit", "q", "exit", "launch", "open", "attach", "detach", "kill", "restart", "run", "g",
+    "help", "quit", "q", "exit", "launch", "open", "cwd", "attach", "detach", "kill", "restart", "run", "g",
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
@@ -732,9 +736,15 @@ fn resume(dbg: &Debugger, how: Resume) -> Result<String> {
 }
 
 fn cmd_launch(dbg: &Debugger, args: &[String]) -> Result<String> {
-    let path = args.first().ok_or_else(|| err("launch <path> [args...]"))?;
-    let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    let stop = dbg.launch(Path::new(path), &rest)?;
+    let mut rest = args;
+    if rest.first().map(String::as_str) == Some("--cwd") {
+        let dir = rest.get(1).ok_or_else(|| err("launch [--cwd <dir>] <path> [args...]"))?;
+        dbg.set_launch_cwd(Some(dir))?;
+        rest = rest.get(2..).unwrap_or(&[]);
+    }
+    let path = rest.first().ok_or_else(|| err("launch [--cwd <dir>] <path> [args...]"))?;
+    let prog_args = rest.get(1..).unwrap_or(&[]).to_vec();
+    let stop = dbg.launch(Path::new(path), &prog_args)?;
     Ok(fmt_launch(dbg, &stop))
 }
 
@@ -1417,7 +1427,8 @@ fn after_words(line: &str, n: usize) -> String {
 }
 
 const HELP: &str = "\
-launch <path> [args...]    start a program and stop at the loader
+launch [--cwd <dir>] <path> [args...]  start a program and stop at the loader
+cwd [dir|inherit]          working directory for the next launch
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
 detach | kill | restart    restart runs the last launch again. breakpoints stay
 g | run                    continue
@@ -1454,6 +1465,7 @@ lm | maps | threads | thread <tid>
 imports | exports        imported PLT names, and defined symbols of the executable
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
+cwd [dir|inherit]          working directory for the next launch. restart keeps it
 children [on|off]          keep fork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command

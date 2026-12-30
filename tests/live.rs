@@ -2942,3 +2942,49 @@ fn first_pause_can_stop_at_main_or_run() {
     assert!(!run_dbg.is_running(), "pause left the process running");
     assert_ne!(stop.rip, 0, "pause reported no instruction pointer");
 }
+
+#[test]
+fn launch_uses_arguments_and_working_directory() {
+    let dir = std::env::temp_dir().join(format!("oliverdbg-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("cwd dir");
+    let dir = std::fs::canonicalize(&dir).expect("canonical cwd");
+    let dbg = fresh();
+    let shown = dbg
+        .command(&format!("cwd {}", dir.display()))
+        .expect("set cwd");
+    assert!(shown.contains(&dir.display().to_string()), "{shown}");
+    let launched = dbg
+        .command(&format!(
+            "launch --cwd {} {} argone \"two words\"",
+            dir.display(),
+            fixture().display()
+        ))
+        .expect("launch with args and cwd");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
+    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    assert!(args.iter().any(|a| *a == b"argone"), "{launched} {args:?}");
+    assert!(args.iter().any(|a| *a == b"two words"), "{launched} {args:?}");
+    let live_cwd = std::fs::canonicalize(format!("/proc/{pid}/cwd")).expect("proc cwd");
+    assert_eq!(live_cwd, dir, "launch cwd {live_cwd:?}");
+
+    dbg.command("cwd inherit").expect("clear cwd setting");
+    let restarted = dbg.command("restart").expect("restart");
+    let new = dbg.pid().expect("restart pid");
+    let _restart_bomb = Bomb::arm(new);
+    let cmd = std::fs::read(format!("/proc/{new}/cmdline")).expect("restart cmdline");
+    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    assert!(args.iter().any(|a| *a == b"argone"), "{restarted} {args:?}");
+    assert!(args.iter().any(|a| *a == b"two words"), "{restarted} {args:?}");
+    let live_cwd = std::fs::canonicalize(format!("/proc/{new}/cwd")).expect("restart cwd");
+    assert_eq!(live_cwd, dir, "restart cwd {live_cwd:?}");
+
+    let missing = fresh();
+    let err = missing
+        .command("cwd /no/such/oliverdbg-directory")
+        .expect_err("missing directory");
+    assert!(err.to_string().contains("no directory"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,7 +9,7 @@ use nix::unistd::{fork, ForkResult, Pid};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DR_BASE: u64 = 848;
 const EVENT_STOP: i32 = 128;
@@ -47,8 +47,9 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn launch(path: &Path, args: &[String]) -> Result<Self> {
-        let file = CString::new(path.as_os_str().as_encoded_bytes())
+    pub fn launch(path: &Path, args: &[String], cwd: Option<&Path>) -> Result<Self> {
+        let exec_path = exec_file(path)?;
+        let file = CString::new(exec_path.as_os_str().as_encoded_bytes())
             .map_err(|_| err("path contains a NUL"))?;
         let mut owned = Vec::new();
         owned.push(file);
@@ -57,16 +58,28 @@ impl Target {
         }
         let mut argv: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
         argv.push(std::ptr::null());
+        let cwd_c = match cwd {
+            Some(dir) => Some(
+                CString::new(dir.as_os_str().as_encoded_bytes())
+                    .map_err(|_| err("working directory contains a NUL"))?,
+            ),
+            None => None,
+        };
 
-        // SAFETY: the child calls only ptrace traceme, prctl, execvp, and _exit.
+        // SAFETY: the child calls only ptrace traceme, prctl, chdir, execvp, and _exit.
         // Those are the async-signal-safe calls allowed before exec. The argument
-        // vector was built in the parent.
+        // vector and the working directory were built in the parent.
         let forked = unsafe { fork() }.map_err(|e| err(format!("fork: {e}")))?;
         let child = match forked {
             ForkResult::Child => {
                 let _ = ptrace::traceme();
                 unsafe {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                    if let Some(dir) = cwd_c.as_ref() {
+                        if libc::chdir(dir.as_ptr()) != 0 {
+                            libc::_exit(126);
+                        }
+                    }
                     libc::execvp(owned[0].as_ptr(), argv.as_ptr());
                     libc::_exit(127);
                 }
@@ -1039,5 +1052,20 @@ fn ptrace_hint(e: Errno) -> crate::error::Error {
         ))
     } else {
         err(e.to_string())
+    }
+}
+
+/// Resolve a relative executable before the child changes directory.
+/// A bare name stays as written so `execvp` can still search `PATH`.
+fn exec_file(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let text = path.to_string_lossy();
+    if text.contains('/') {
+        let cwd = std::env::current_dir().map_err(|e| err(format!("current directory: {e}")))?;
+        Ok(cwd.join(path))
+    } else {
+        Ok(path.to_path_buf())
     }
 }
