@@ -1,7 +1,10 @@
 use crate::asmtext::assemble_line;
 use crate::backend::{HwSlot, RawKind, RawStop, Target};
 use crate::disasm::{self, Flow};
-use crate::error::{err, Result, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_TRACE};
+use crate::error::{
+    err, Result, MAX_ANALYZE_INSNS, MAX_ANALYZE_MAP, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_SEARCH_BYTES,
+    MAX_SEARCH_HITS, MAX_SEARCH_INSNS, MAX_TRACE,
+};
 use crate::expr::{self, ExprEnv};
 use crate::model::{RegSet, Region};
 use crate::pattern::Pattern;
@@ -3087,6 +3090,43 @@ impl Inner {
         Ok(format!("will deliver {}", sig_name(sig)))
     }
 
+    /// Read up to `want` bytes, in pieces that stay under `MAX_READ`.
+    /// A failed piece ends the read; the bytes already collected are kept.
+    fn read_mapping_bytes(&self, start: u64, want: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut addr = start;
+        while buf.len() < want {
+            let n = (want - buf.len()).min(crate::error::MAX_READ);
+            let mut chunk = vec![0u8; n];
+            if self.read_raw(addr, &mut chunk).is_err() {
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+            addr += n as u64;
+        }
+        buf
+    }
+
+    /// One mapping for a code search. The whole mapping is read unless the
+    /// search-wide byte budget is exhausted.
+    fn read_search_mapping(&self, region: &Region, scanned: &mut usize) -> Option<Vec<u8>> {
+        if *scanned >= MAX_SEARCH_BYTES {
+            return None;
+        }
+        let room = MAX_SEARCH_BYTES - *scanned;
+        let want = ((region.end - region.start) as usize).min(room);
+        if want == 0 {
+            return None;
+        }
+        let buf = self.read_mapping_bytes(region.start, want);
+        *scanned = scanned.saturating_add(buf.len());
+        if buf.is_empty() {
+            None
+        } else {
+            Some(buf)
+        }
+    }
+
     fn find_asm(&self, query: &str) -> Result<String> {
         let query = query.trim().to_ascii_lowercase();
         if query.is_empty() {
@@ -3094,22 +3134,25 @@ impl Inner {
         }
         let mut hits = Vec::new();
         let mut seen = 0usize;
+        let mut scanned = 0usize;
         for region in &self.maps {
-            if !region.executable || !region.readable {
+            if !code_region(region) {
                 continue;
             }
-            if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
+            let Some(buf) = self.read_search_mapping(region, &mut scanned) else {
+                continue;
+            };
+            if buf.is_empty() {
                 continue;
             }
-            let len = ((region.end - region.start) as usize).min(1024 * 1024);
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
-                continue;
-            }
-            for insn in disasm::disassemble(&buf, region.start, 100_000, 64) {
+            let cap = buf.len().max(1);
+            for insn in disasm::disassemble(&buf, region.start, cap, 64) {
                 seen += 1;
-                if seen > 200_000 {
+                if seen > MAX_SEARCH_INSNS {
                     break;
+                }
+                if insn.text.starts_with("db ") {
+                    continue;
                 }
                 let (hay, extra) = self.insn_hay(&insn);
                 if asm_match(&hay, &query) {
@@ -3119,12 +3162,12 @@ impl Inner {
                         format!("{:#x}  {}  {extra}", insn.addr, insn.text)
                     };
                     hits.push(line);
-                    if hits.len() >= 40 {
+                    if hits.len() >= MAX_SEARCH_HITS {
                         break;
                     }
                 }
             }
-            if hits.len() >= 40 || seen > 200_000 {
+            if hits.len() >= MAX_SEARCH_HITS || seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
                 break;
             }
         }
@@ -3162,27 +3205,27 @@ impl Inner {
             return Err(err("findseq accepts at most 8 instructions"));
         }
         let mut hits = Vec::new();
-        // `last` and `up` must see every prologue, including those past the 40-line listing.
-        let full = last_only || upward.is_some();
         let mut chosen: Option<(u64, String)> = None;
         let mut seen = 0usize;
+        let mut scanned = 0usize;
         for region in &self.maps {
-            if !region.executable || !region.readable {
+            if !code_region(region) {
                 continue;
             }
-            if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
+            let Some(buf) = self.read_search_mapping(region, &mut scanned) else {
+                continue;
+            };
+            if buf.is_empty() {
                 continue;
             }
-            let len = ((region.end - region.start) as usize).min(if full { crate::error::MAX_READ } else { 1024 * 1024 });
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
-                continue;
-            }
-            let cap = if full { buf.len().max(1) } else { 100_000 };
+            let cap = buf.len().max(1);
             for insn in disasm::disassemble(&buf, region.start, cap, 64) {
                 seen += 1;
-                if !full && seen > 200_000 {
+                if seen > MAX_SEARCH_INSNS {
                     break;
+                }
+                if insn.text.starts_with("db ") {
+                    continue;
                 }
                 if let Some(row) = self.match_seq(&buf, region.start, &insn, &parts) {
                     if let Some(addr) = row_addr(&row) {
@@ -3201,12 +3244,19 @@ impl Inner {
                         }
                     }
                     hits.push(row);
-                    if hits.len() >= 40 {
+                    if hits.len() >= MAX_SEARCH_HITS {
                         break;
                     }
                 }
             }
-            if !full && (hits.len() >= 40 || seen > 200_000) {
+            // `last` and `up` still walk every mapping so a later prologue can win.
+            if last_only || upward.is_some() {
+                if seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
+                    break;
+                }
+                continue;
+            }
+            if hits.len() >= MAX_SEARCH_HITS || seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
                 break;
             }
         }
@@ -3265,31 +3315,34 @@ impl Inner {
         let want = self.eval(query)?;
         let mut hits = Vec::new();
         let mut seen = 0usize;
+        let mut scanned = 0usize;
         for region in &self.maps {
-            if !region.executable || !region.readable {
+            if !code_region(region) {
                 continue;
             }
-            if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
+            let Some(buf) = self.read_search_mapping(region, &mut scanned) else {
+                continue;
+            };
+            if buf.is_empty() {
                 continue;
             }
-            let len = ((region.end - region.start) as usize).min(1024 * 1024);
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
-                continue;
-            }
-            for insn in disasm::disassemble(&buf, region.start, 100_000, 64) {
+            let cap = buf.len().max(1);
+            for insn in disasm::disassemble(&buf, region.start, cap, 64) {
                 seen += 1;
-                if seen > 200_000 {
+                if seen > MAX_SEARCH_INSNS {
                     break;
+                }
+                if insn.text.starts_with("db ") {
+                    continue;
                 }
                 if disasm::constants(&insn.bytes, insn.addr).contains(&want) {
                     hits.push(format!("{:#x}  {}", insn.addr, insn.text));
-                    if hits.len() >= 40 {
+                    if hits.len() >= MAX_SEARCH_HITS {
                         break;
                     }
                 }
             }
-            if hits.len() >= 40 || seen > 200_000 {
+            if hits.len() >= MAX_SEARCH_HITS || seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
                 break;
             }
         }
@@ -3305,21 +3358,21 @@ impl Inner {
         let main = self.program_module();
         let mut hits = Vec::new();
         let mut seen = 0usize;
+        let mut scanned = 0usize;
         for region in &self.maps {
-            if !region.executable || !region.readable {
+            if !code_region(region) {
                 continue;
             }
-            if region.path.contains("[vdso]") || region.path.contains("[vsyscall]") || region.path.contains("[vvar]") {
+            let Some(buf) = self.read_search_mapping(region, &mut scanned) else {
+                continue;
+            };
+            if buf.is_empty() {
                 continue;
             }
-            let len = ((region.end - region.start) as usize).min(1024 * 1024);
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
-                continue;
-            }
-            for insn in disasm::disassemble(&buf, region.start, 100_000, 64) {
+            let cap = buf.len().max(1);
+            for insn in disasm::disassemble(&buf, region.start, cap, 64) {
                 seen += 1;
-                if seen > 200_000 {
+                if seen > MAX_SEARCH_INSNS {
                     break;
                 }
                 if insn.flow != Flow::Call {
@@ -3336,11 +3389,11 @@ impl Inner {
                     continue;
                 }
                 hits.push(format!("{:#x}  {}  {name}", insn.addr, insn.text));
-                if hits.len() >= 40 {
+                if hits.len() >= MAX_SEARCH_HITS {
                     break;
                 }
             }
-            if hits.len() >= 40 || seen > 200_000 {
+            if hits.len() >= MAX_SEARCH_HITS || seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
                 break;
             }
         }
@@ -5405,14 +5458,24 @@ impl Inner {
         let mut insns = 0usize;
         let mut switch_cases = 0usize;
         for region in &regions {
-            let len = ((region.end - region.start) as usize).min(2 * 1024 * 1024);
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
+            if insns >= MAX_ANALYZE_INSNS {
+                break;
+            }
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if buf.is_empty() {
                 continue;
             }
-            let decoded = disasm::disassemble(&buf, region.start, 200_000, 64);
+            let remain = MAX_ANALYZE_INSNS - insns;
+            let decoded = disasm::disassemble(&buf, region.start, remain, 64);
             for insn in decoded {
                 insns += 1;
+                if insn.text.starts_with("db ") {
+                    if insns >= MAX_ANALYZE_INSNS {
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(target) = insn.target {
                     self.add_xref(target, insn.addr);
                     if insn.flow == Flow::Call {
@@ -5425,7 +5488,7 @@ impl Inner {
                 if let Some(mem) = insn.mem {
                     self.add_data_xref(mem, insn.addr);
                 }
-                if insns >= 200_000 {
+                if insns >= MAX_ANALYZE_INSNS {
                     break;
                 }
             }
@@ -5468,9 +5531,9 @@ impl Inner {
             .cloned()
             .collect();
         for region in data {
-            let len = ((region.end - region.start) as usize).min(1024 * 1024);
-            let mut buf = vec![0u8; len];
-            if self.read_raw(region.start, &mut buf).is_err() {
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if buf.is_empty() {
                 continue;
             }
             collect_strings(&buf, region.start, &mut self.strings);
@@ -5797,6 +5860,14 @@ fn seq_text(text: &str, extra: &str) -> String {
     } else {
         format!("{text}  {extra}")
     }
+}
+
+fn code_region(region: &Region) -> bool {
+    region.executable
+        && region.readable
+        && !region.path.contains("[vdso]")
+        && !region.path.contains("[vsyscall]")
+        && !region.path.contains("[vvar]")
 }
 
 fn decode_at(buf: &[u8], base: u64, addr: u64) -> Option<disasm::Decoded> {
