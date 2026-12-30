@@ -327,6 +327,18 @@ fn quote_arg(text: &str) -> String {
     }
 }
 
+fn launch_command(path: &str, args: &str, cwd: &str) -> String {
+    let cwd = cwd.trim();
+    let cwd = if cwd.is_empty() { "inherit" } else { cwd };
+    let mut line = format!("launch --cwd {} {}", quote_arg(cwd), quote_arg(path));
+    let args = args.trim();
+    if !args.is_empty() {
+        line.push(' ');
+        line.push_str(args);
+    }
+    line
+}
+
 fn parse_hex(text: &str) -> Option<u64> {
     let text = text.trim();
     let hex = text
@@ -656,10 +668,14 @@ extern "C" fn launch_row(api: *const ViewApi) {
     if button(api, "Open") {
         command(api, "dialog open");
     }
-    text_edit(api, "path", "program", 280.0);
+    text_edit(api, "path", "program", 220.0);
+    text_edit(api, "args", "arguments", 160.0);
+    text_edit(api, "cwd", "working directory", 160.0);
     if button(api, "Launch") {
         let path = text_of(api, "path");
-        command(api, &format!("launch {}", quote_arg(&path)));
+        let args = text_of(api, "args");
+        let cwd = text_of(api, "cwd");
+        command(api, &launch_command(&path, &args, &cwd));
     }
     if button(api, "Processes") {
         command(api, "dialog procs");
@@ -1672,8 +1688,9 @@ mod tests {
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
         FIELD.with(|field| field.borrow_mut().labels.push(text));
     }
-    extern "C" fn stub_button(_: *mut c_void, _: *const c_char) -> i32 {
-        0
+    extern "C" fn stub_button(_: *mut c_void, text: *const c_char) -> i32 {
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        FIELD.with(|field| i32::from(field.borrow().click && text == "Launch"))
     }
     extern "C" fn stub_selectable(_: *mut c_void, text: *const c_char, _: i32, _: u32) -> i32 {
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
@@ -1857,6 +1874,31 @@ mod tests {
             let c = CString::new(name).unwrap();
             (view.tab)(&API, c.as_ptr());
         }
+    }
+
+    #[test]
+    fn launch_button_sends_arguments_and_working_directory() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.ran.clear();
+            sim.texts.insert("path".into(), "/tmp/my app".into());
+            sim.texts.insert("args".into(), "argone two".into());
+            sim.texts.insert("cwd".into(), "/tmp/work dir".into());
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.toolbar)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(
+                sim.ran.iter().any(|line| line == "launch --cwd \"/tmp/work dir\" \"/tmp/my app\" argone two"),
+                "{:?}",
+                sim.ran
+            );
+            sim.click = false;
+            sim.texts.clear();
+            sim.ran.clear();
+        });
     }
 
     #[test]

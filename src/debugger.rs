@@ -346,7 +346,9 @@ struct Inner {
     guards: Vec<Guard>,
     pending_bps: Vec<SavedBp>,
     dead: bool,
-    launched: Option<(PathBuf, Vec<String>)>,
+    launched: Option<(PathBuf, Vec<String>, Option<PathBuf>)>,
+    /// Working directory for the next launch. `None` keeps the debugger's directory.
+    launch_cwd: Option<PathBuf>,
     bookmarks: HashSet<u64>,
     sig_act: HashMap<i32, SigAct>,
     mod_break: bool,
@@ -421,6 +423,20 @@ impl Debugger {
             self.emit(plugin::EVENT_STOP, stop.rip);
         }
         Ok(stop)
+    }
+
+    /// Directory the next launch will use. `inherit` or an empty path keeps the debugger's directory.
+    pub fn set_launch_cwd(&self, dir: Option<&str>) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        match dir.map(str::trim) {
+            None | Some("") | Some("inherit") => inner.launch_cwd = None,
+            Some(text) => inner.launch_cwd = Some(resolve_launch_cwd(Path::new(text))?),
+        }
+        Ok(inner.launch_cwd_text())
+    }
+
+    pub fn launch_cwd_text(&self) -> String {
+        self.inner.borrow().launch_cwd_text()
     }
 
     pub fn attach(&self, pid: i32) -> Result<StopInfo> {
@@ -1167,7 +1183,7 @@ impl Debugger {
             .borrow()
             .launched
             .as_ref()
-            .map(|(path, _)| path.clone())
+            .map(|(path, _, _)| path.clone())
             .ok_or_else(|| err("no program"))?;
         symbols::elf_dump(&path)
     }
@@ -1535,6 +1551,7 @@ impl Inner {
             recursive: HashSet::new(),
             kept_refs: Vec::new(),
             first_pause: FirstPause::Loader,
+            launch_cwd: None,
             note: String::new(),
             speed_factor: 1.0,
             speed_site: None,
@@ -1566,12 +1583,20 @@ impl Inner {
         self.launch_program(path, args, true)
     }
 
+    fn launch_cwd_text(&self) -> String {
+        match &self.launch_cwd {
+            Some(dir) => format!("cwd {}", dir.display()),
+            None => "cwd inherit".into(),
+        }
+    }
+
     fn launch_program(&mut self, path: &Path, args: &[String], restore: bool) -> Result<StopInfo> {
         if restore {
             self.begin_auto_session();
         }
-        let target = Target::launch(path, args)?;
-        self.launched = Some((path.to_path_buf(), args.to_vec()));
+        let cwd = self.launch_cwd.clone();
+        let target = Target::launch(path, args, cwd.as_deref())?;
+        self.launched = Some((path.to_path_buf(), args.to_vec(), cwd));
         self.target = Some(target);
         self.dead = false;
         self.running = false;
@@ -1638,13 +1663,14 @@ impl Inner {
     }
 
     fn restart(&mut self) -> Result<StopInfo> {
-        let (path, args) = self
+        let (path, args, cwd) = self
             .launched
             .clone()
             .ok_or_else(|| err("no program to restart"))?;
         if self.running {
             return Err(err("pause before restart"));
         }
+        self.launch_cwd = cwd;
         let session = self.user_session();
         let kept_patches: Vec<(String, Vec<u8>)> = self
             .patches
@@ -2052,7 +2078,7 @@ impl Inner {
                 out.push(PathBuf::from(symbols::mapped_path(&text)));
             }
         }
-        if let Some((path, _)) = &self.launched {
+        if let Some((path, _, _)) = &self.launched {
             out.push(path.clone());
             if let Ok(canonical) = std::fs::canonicalize(path) {
                 out.push(canonical);
@@ -2068,7 +2094,7 @@ impl Inner {
                 return Ok(mapped);
             }
         }
-        if let Some((path, _)) = &self.launched {
+        if let Some((path, _, _)) = &self.launched {
             if path.is_file() {
                 return Ok(path.clone());
             }
@@ -6173,7 +6199,7 @@ impl Inner {
         if let Some(key) = &self.session_key {
             return Some(key.clone());
         }
-        self.launched.as_ref().map(|(path, _)| path.clone())
+        self.launched.as_ref().map(|(path, _, _)| path.clone())
     }
 
     fn auto_session_path(&self) -> Option<PathBuf> {
@@ -7000,6 +7026,20 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("backend.windows", "open"),
     ("backend.macos", "open"),
 ];
+
+fn resolve_launch_cwd(dir: &Path) -> Result<PathBuf> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| err(format!("current directory: {e}")))?
+            .join(dir)
+    };
+    if !abs.is_dir() {
+        return Err(err(format!("no directory {}", abs.display())));
+    }
+    Ok(abs)
+}
 
 fn task_priority(pid: i32, tid: i32) -> i64 {
     let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {

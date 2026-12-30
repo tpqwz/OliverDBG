@@ -6,7 +6,7 @@ use std::path::Path;
 pub struct Target;
 
 impl Target {
-    pub fn launch(_path: &Path, _args: &[String]) -> Result<Self> {
+    pub fn launch(_path: &Path, _args: &[String], _cwd: Option<&Path>) -> Result<Self> {
         Err(err(
             "this build's debug backend is Linux x86_64. The UI and command language are shared; the OS backend is the piece that changes.",
         ))
