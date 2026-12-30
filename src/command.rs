@@ -17,6 +17,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         return Ok(String::new());
     }
     let cmd = args[0].to_ascii_lowercase();
+    dbg.script().guard_command(&cmd, args.get(1).map(String::as_str))?;
     match cmd.as_str() {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
@@ -164,11 +165,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             }
             dbg.select_child(index - 1)
         }
-        "lua" => {
-            let path = need(&args, 1)?;
-            let source = std::fs::read_to_string(path).map_err(|e| err(format!("lua: {e}")))?;
-            crate::lua::run(&source, |line| execute(dbg, line))
-        }
+        "lua" => crate::lua::command(dbg, &args[1..], after_words(line, 2).trim()),
         "threadbreak" => cmd_threadbreak(dbg, &args[1..]),
         "thread" => {
             let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
@@ -1046,7 +1043,7 @@ fn cmd_session(dbg: &Debugger, args: &[String]) -> Result<String> {
     }
 }
 
-fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
+pub(crate) fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
     let why = match &stop.reason {
         StopReason::Entry => "entry".to_string(),
         StopReason::Breakpoint { addr, kind } => format!("{kind} breakpoint {addr:#x}"),
@@ -1357,7 +1354,7 @@ mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause on|off          launch stops at the main executable entry
 children [on|off]          keep fork children stopped and list them
 child <n>                  registers and memory then use that child
-lua <path>                 run a script. command() runs one debugger command
+lua <path> [args] | -e <code> | --reset | --help  run Lua. lua --help lists the API
 threadbreak [on|off]       stop when a thread is created
 only <tid>                 continue one thread. the others stay stopped
 modbreak [on|off]          stop when a new ELF is mapped, a constructor runs, or one is unmapped
