@@ -804,6 +804,21 @@ pub fn backward_loops(bytes: &[u8], ip: u64) -> Vec<LoopSpan> {
     out
 }
 
+/// A string instruction with a repeat prefix. One single step finishes one
+/// element and leaves the instruction pointer on that same instruction while
+/// the count is still running. `rep ret` and `pause` are not string instructions.
+pub fn repeated_string(bytes: &[u8], ip: u64, bitness: u32) -> bool {
+    let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return false;
+    }
+    let instr = decoder.decode();
+    if instr.is_invalid() || !instr.is_string_instruction() {
+        return false;
+    }
+    instr.has_rep_prefix() || instr.has_repe_prefix() || instr.has_repne_prefix()
+}
+
 pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Decoded> {
     let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
@@ -1117,5 +1132,17 @@ mod tests {
         assert_eq!(found[0].at, 0x1013);
         assert_eq!(found[0].cases, vec![table, table + 2, table + 4]);
         assert_eq!(found[0].default_target, Some(0x1015));
+    }
+
+    #[test]
+    fn repeated_string_is_only_a_prefixed_string_instruction() {
+        // rep movsb, repe cmpsb, repne scasb. movsb alone, rep ret, and pause are not.
+        assert!(repeated_string(&[0xf3, 0xa4], 0x1000, 64));
+        assert!(repeated_string(&[0xf3, 0xa6], 0x1000, 64));
+        assert!(repeated_string(&[0xf2, 0xae], 0x1000, 64));
+        assert!(!repeated_string(&[0xa4], 0x1000, 64));
+        assert!(!repeated_string(&[0xf3, 0xc3], 0x1000, 64));
+        assert!(!repeated_string(&[0xf3, 0x90], 0x1000, 64));
+        assert!(!repeated_string(&[0x90], 0x1000, 64));
     }
 }

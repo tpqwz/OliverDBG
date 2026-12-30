@@ -1455,7 +1455,7 @@ pause                      interrupt a running target
 t | si                     step into
 ss | srcstep               step until the source line changes
 sn | srcnext               step over calls until the source line changes
-p | so                     step over
+p | so                     step over a call or a repeated string instruction
 rtr                        run until this function returns to its caller
 rtu | tilluser             run until the instruction pointer leaves system code
 sysmod [name system|user|auto]  list or mark a module as system or user
@@ -1507,7 +1507,7 @@ findaccess <expr> [cap]    log the access and continue, then stop at the cap
 sym <name> | label <expr> <name> | comment <expr> <text>
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
-trace [over] <count>       steps. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
+trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
 trace save|diff <path>     write the trace, or name an address only one side has
 tracefind <text>           trace rows whose address or text contains that
 traceview <row>            show that row's saved registers. live registers stay
