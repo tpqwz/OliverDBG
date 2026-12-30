@@ -151,7 +151,9 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
     let bias = bias(&obj, group);
     let mut syms = syms_of(&obj, bias);
     let mut lines = load_lines(path, bias);
-    let separate = debuglink_file(path, &obj).or_else(|| build_id_file(path, &obj));
+    let separate = debuglink_file(path, &obj)
+        .or_else(|| build_id_file(path, &obj))
+        .or_else(|| debuginfod_file(&obj));
     if let Some(debug_path) = separate {
         apply_separate_debug(&debug_path, bias, &mut syms, &mut lines);
     }
@@ -315,6 +317,145 @@ fn build_id_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBu
         }
     }
     None
+}
+
+/// Separate debug file fetched from `DEBUGINFOD_URLS` by GNU build-id.
+///
+/// Tried only after the local debuglink and `.build-id` searches miss.
+/// The request path is `buildid/<hex>/debuginfo`. A matching cached file is
+/// reused. The file is used only when its own build-id matches. A missing
+/// URL list, a failed fetch, or a mismatched file leaves the caller without
+/// a path.
+fn debuginfod_file(obj: &object::File<'_>) -> Option<std::path::PathBuf> {
+    let id = obj.build_id().ok().flatten()?;
+    if id.len() < 2 {
+        return None;
+    }
+    let hex = hex_bytes(id);
+    let urls = debuginfod_urls();
+    if urls.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cached_debuginfod_file(&hex, id) {
+        return Some(cached);
+    }
+    for base in urls {
+        let url = debuginfod_debuginfo_url(&base, &hex);
+        let Some(bytes) = fetch_debuginfod(&url) else {
+            continue;
+        };
+        if !debug_bytes_match_id(&bytes, id) {
+            continue;
+        }
+        if let Some(path) = store_debuginfod_bytes(&hex, &bytes) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn debuginfod_urls() -> Vec<String> {
+    let Ok(raw) = std::env::var("DEBUGINFOD_URLS") else {
+        return Vec::new();
+    };
+    raw.split_whitespace()
+        .filter(|token| token.starts_with("http://") || token.starts_with("https://"))
+        .map(|token| token.to_string())
+        .collect()
+}
+
+fn debuginfod_debuginfo_url(base: &str, hex: &str) -> String {
+    format!("{}/buildid/{hex}/debuginfo", base.trim_end_matches('/'))
+}
+
+fn debuginfod_timeout() -> std::time::Duration {
+    let secs = std::env::var("DEBUGINFOD_TIMEOUT")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+fn debuginfod_cache_root() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("DEBUGINFOD_CACHE_PATH") {
+        if !path.is_empty() {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(std::path::PathBuf::from(xdg).join("debuginfod_client"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(home).join(".cache").join("debuginfod_client"))
+}
+
+fn cached_debuginfod_file(hex: &str, id: &[u8]) -> Option<std::path::PathBuf> {
+    let path = debuginfod_cache_root()?.join(hex).join("debuginfo");
+    let data = std::fs::read(&path).ok()?;
+    if data.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    debug_bytes_match_id(&data, id).then_some(path)
+}
+
+fn store_debuginfod_bytes(hex: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    if let Some(root) = debuginfod_cache_root() {
+        let dir = root.join(hex);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let dest = dir.join("debuginfo");
+            let tmp = dir.join(format!("debuginfo.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+                return Some(dest);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    let fallback = std::env::temp_dir().join(format!(
+        "oliverdbg-debuginfod-{}-{}",
+        std::process::id(),
+        hex
+    ));
+    std::fs::write(&fallback, bytes).ok()?;
+    Some(fallback)
+}
+
+fn debug_bytes_match_id(data: &[u8], id: &[u8]) -> bool {
+    let Ok(debug) = object::File::parse(data) else {
+        return false;
+    };
+    debug.build_id().ok().flatten() == Some(id)
+}
+
+fn fetch_debuginfod(url: &str) -> Option<Vec<u8>> {
+    let timeout = debuginfod_timeout();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", "oliverdbg")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()
+        .ok()?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
