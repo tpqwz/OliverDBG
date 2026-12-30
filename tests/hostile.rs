@@ -64,6 +64,19 @@ fn wrong_plugin_abi_does_not_run_init() {
 }
 
 #[test]
+fn loadlib_does_not_use_a_shell() {
+    let marker = Path::new("/tmp/oliverdbg-loadlib-pwned");
+    let _ = std::fs::remove_file(marker);
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let err = dbg
+        .command("loadlib /tmp/oliverdbg-no-such-library.so && touch /tmp/oliverdbg-loadlib-pwned")
+        .unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+    assert!(!marker.exists(), "loadlib passed the path through a shell");
+}
+
+#[test]
 fn missing_plugin_is_an_error() {
     let dbg = fresh();
     let err = dbg

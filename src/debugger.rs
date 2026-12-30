@@ -17,6 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::raw::{c_char, c_void};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const PAGE: u64 = 4096;
 /// `si_code` values of a SIGTRAP: a finished single step, and an int3.
@@ -399,6 +400,8 @@ struct Inner {
     session_dir: PathBuf,
     /// Program path the automatic session is keyed by. Kept after detach so a later save still finds the file.
     session_key: Option<PathBuf>,
+    /// Scratch page used as the return trap for `call`. Cleared when the process changes.
+    call_scratch: Option<u64>,
 }
 
 struct CheatEntry {
@@ -777,7 +780,18 @@ impl Debugger {
         self.inner.borrow().imports_text()
     }
     pub fn exports_text(&self) -> String {
-        self.inner.borrow().exports_text()
+        self.inner.borrow().exports_text(None)
+    }
+    pub fn exports_named(&self, module: &str) -> String {
+        self.inner.borrow().exports_text(Some(module))
+    }
+    /// Launch the library host, map `path`, and stop after `dlopen` returns.
+    pub fn load_library(&self, path: &Path) -> Result<String> {
+        self.inner.borrow_mut().load_library(path)
+    }
+    /// Call `addr` with integer arguments and restore the registers when it returns.
+    pub fn call_function(&self, addr: u64, args: &[u64]) -> Result<String> {
+        self.inner.borrow_mut().call_function(addr, args)
     }
     pub fn dump_map(&self, addr: u64, path: &Path) -> Result<String> {
         self.inner.borrow().dump_map(addr, path)
@@ -1642,6 +1656,7 @@ impl Inner {
             auto_session: crate::session::sessions_dir().is_some(),
             session_dir: crate::session::sessions_dir().unwrap_or_else(|| PathBuf::from(".")),
             session_key: None,
+            call_scratch: None,
         }
     }
 
@@ -1854,6 +1869,7 @@ impl Inner {
         self.speed_wait = None;
         self.speed_real = None;
         self.speed_shown = None;
+        self.call_scratch = None;
         self.dead = false;
     }
 
@@ -4479,6 +4495,147 @@ impl Inner {
         Ok(new_tid)
     }
 
+    /// Start the library host with `path`, run until the library is mapped, and list its exports.
+    fn load_library(&mut self, path: &Path) -> Result<String> {
+        if self.target.is_some() && !self.dead {
+            return Err(err("kill or detach before loading a library"));
+        }
+        if self.dead {
+            self.target = None;
+            self.reset_run();
+        }
+        let lib = resolve_library(path)?;
+        symbols::check_elf(&lib)?;
+        let host = loadlib_host()?;
+        let saved_pause = self.first_pause;
+        self.first_pause = FirstPause::Loader;
+        let launched = self.launch_program(&host, &[lib.display().to_string()], true);
+        self.first_pause = saved_pause;
+        let stop = launched?;
+        let ready = symbols::find_name(&self.modules, "oliver_loadlib_ready")
+            .ok_or_else(|| err("library loader has no ready symbol"))?;
+        let stop = self.stop_at_address(stop, ready)?;
+        if matches!(stop.reason, StopReason::Exit { .. } | StopReason::Signal { .. })
+            || self.dead
+        {
+            return Err(err(format!(
+                "library did not load ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        let rip = self.rip().unwrap_or(stop.rip);
+        if rip != ready {
+            return Err(err(format!(
+                "library load stopped at {rip:#x} ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        let _ = self.refresh();
+        let module = self
+            .modules
+            .iter()
+            .find(|module| symbols::path_matches_map(&module.name, &lib))
+            .ok_or_else(|| err(format!("{} is not mapped", lib.display())))?;
+        let short = module.short();
+        let name = module.name.clone();
+        let exports = self.exports_text(Some(&name));
+        Ok(format!("loaded {short}\n{exports}"))
+    }
+
+    /// Run `addr` on the current thread. Integer arguments follow the SysV AMD64 convention.
+    fn call_function(&mut self, addr: u64, args: &[u64]) -> Result<String> {
+        if self.running {
+            return Err(err("already running"));
+        }
+        if args.len() > 16 {
+            return Err(err("call takes at most 16 arguments"));
+        }
+        let saved = self.regs.clone().ok_or_else(|| err("no registers"))?;
+        let pad = self.call_return_pad()?;
+        self.add_soft(pad, None, false, None, true, false)?;
+        let prepared = self.prepare_call(addr, args, pad, &saved);
+        if let Err(e) = prepared {
+            let _ = self.drop_call_pad(pad);
+            let _ = self.restore_regs(&saved);
+            return Err(e);
+        }
+        if let Err(e) = self.start_run() {
+            let _ = self.drop_call_pad(pad);
+            let _ = self.restore_regs(&saved);
+            return Err(e);
+        }
+        self.running = true;
+        let stop = self.wait_loop()?;
+        let rip = self.rip().unwrap_or(stop.rip);
+        let returned = !self.dead && (rip == pad || rip == pad.wrapping_add(1));
+        let rax = self.regs.as_ref().map(|regs| regs.rax).unwrap_or(0);
+        let _ = self.drop_call_pad(pad);
+        if !returned {
+            return Err(err(format!(
+                "call stopped at {rip:#x} ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        self.restore_regs(&saved)?;
+        self.running = false;
+        Ok(format!("returned {rax:#x}"))
+    }
+
+    fn prepare_call(&mut self, addr: u64, args: &[u64], pad: u64, saved: &crate::model::RegSet) -> Result<()> {
+        let extra = args.len().saturating_sub(6) as u64;
+        let mut rsp = saved.rsp.saturating_sub(256 + extra.saturating_mul(8)) & !0xf;
+        // Function entry wants [rsp] as the return address and rsp ≡ 8 (mod 16).
+        if rsp % 16 == 0 {
+            rsp = rsp.saturating_sub(8);
+        }
+        self.write_bytes(rsp, &pad.to_le_bytes(), false)?;
+        for (i, arg) in args.iter().skip(6).enumerate() {
+            let slot = rsp + 8 + (i as u64) * 8;
+            self.write_bytes(slot, &arg.to_le_bytes(), false)?;
+        }
+        let mut next = saved.clone();
+        next.rip = addr;
+        next.rsp = rsp;
+        next.rdi = args.first().copied().unwrap_or(0);
+        next.rsi = args.get(1).copied().unwrap_or(0);
+        next.rdx = args.get(2).copied().unwrap_or(0);
+        next.rcx = args.get(3).copied().unwrap_or(0);
+        next.r8 = args.get(4).copied().unwrap_or(0);
+        next.r9 = args.get(5).copied().unwrap_or(0);
+        self.tgt()?.set_regs(&next)?;
+        self.regs = Some(next);
+        Ok(())
+    }
+
+    fn call_return_pad(&mut self) -> Result<u64> {
+        if let Some(page) = self.call_scratch {
+            if self.maps.iter().any(|region| region.contains(page)) {
+                return Ok(page + 0x20);
+            }
+        }
+        let page = self.map_alloc(0x1000)?;
+        self.map_prot(page, "rwx")?;
+        self.call_scratch = Some(page);
+        Ok(page + 0x20)
+    }
+
+    fn drop_call_pad(&mut self, pad: u64) -> Result<()> {
+        self.bps.retain(|bp| !(bp.temporary && bp.addr == pad));
+        if let Ok(mut original) = self.read_vec(pad, 1) {
+            if original.first() == Some(&0xcc) {
+                original[0] = 0x90;
+                let _ = self.write_raw(pad, &original);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_regs(&mut self, saved: &crate::model::RegSet) -> Result<()> {
+        self.tgt()?.set_regs(saved)?;
+        self.regs = Some(saved.clone());
+        Ok(())
+    }
+
     fn set_speed(&mut self, factor: f64) -> Result<String> {
         if !(0.1..=100.0).contains(&factor) {
             return Err(err("speed factor is between 0.1 and 100"));
@@ -6115,8 +6272,18 @@ impl Inner {
         }
     }
 
-    fn exports_text(&self) -> String {
-        let Some(module) = self.program_module() else {
+    fn exports_text(&self, wanted: Option<&str>) -> String {
+        let module = if let Some(wanted) = wanted {
+            let needle = wanted.to_ascii_lowercase();
+            self.modules.iter().find(|module| {
+                let path = module.name.to_ascii_lowercase();
+                let short = module.short().to_ascii_lowercase();
+                path == needle || short == needle || path.ends_with(&needle) || short.contains(&needle)
+            })
+        } else {
+            self.program_module()
+        };
+        let Some(module) = module else {
             return "no module".into();
         };
         let imported: HashSet<&str> = module.imports.values().map(String::as_str).collect();
@@ -7596,6 +7763,69 @@ const XMM_NAMES: [&str; 16] = [
 ];
 
 const SIGNATURES: &[(&str, &[u8])] = &[("dec_ecx", &[0xff, 0xc9])];
+
+const LOADLIB_C: &str = include_str!("../fixtures/loadlib.c");
+
+fn resolve_library(path: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| err(format!("cwd: {e}")))?
+            .join(path)
+    };
+    joined
+        .canonicalize()
+        .map_err(|e| err(format!("{}: {e}", joined.display())))
+}
+
+/// The host that maps a library for `loadlib`. A built copy is preferred.
+/// If none is present, the host is compiled from the embedded source.
+fn loadlib_host() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("OLIVERDBG_LOADLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Some(path) = option_env!("OLIVERDBG_LOADLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["oliverdbg-loadlib", "loadlib"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    compile_loadlib_host()
+}
+
+fn compile_loadlib_host() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("oliverdbg-loadlib");
+    std::fs::create_dir_all(&dir).map_err(|e| err(format!("loadlib host: {e}")))?;
+    let src = dir.join("loadlib.c");
+    let bin = dir.join("loadlib");
+    std::fs::write(&src, LOADLIB_C).map_err(|e| err(format!("loadlib host: {e}")))?;
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer"])
+        .arg(&src)
+        .arg("-ldl")
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .map_err(|e| err(format!("gcc: {e}")))?;
+    if !status.success() {
+        return Err(err("could not build the library loader"));
+    }
+    Ok(bin)
+}
 
 const CORE_CAPS: &[(&str, &str)] = &[
     ("step.in", "core"),

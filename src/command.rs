@@ -22,6 +22,11 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
         "launch" | "open" => cmd_launch(dbg, &args[1..]),
+        "loadlib" => {
+            let path = need(&args, 1)?;
+            dbg.load_library(Path::new(path))
+        }
+        "call" => cmd_call(dbg, &args[1..]),
         "cwd" => match args.get(1).map(String::as_str) {
             None => Ok(dbg.launch_cwd_text()),
             Some(dir) => dbg.set_launch_cwd(Some(dir)),
@@ -139,7 +144,13 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "modules" | "lm" => Ok(fmt_modules(dbg)),
         "sysmod" => cmd_sysmod(dbg, &args[1..]),
         "imports" => Ok(dbg.imports_text()),
-        "exports" => Ok(dbg.exports_text()),
+        "exports" => {
+            if args.len() > 1 {
+                Ok(dbg.exports_named(&after_words(line, 1)))
+            } else {
+                Ok(dbg.exports_text())
+            }
+        }
         "maps" => {
             let _ = dbg.refresh_maps();
             Ok(fmt_maps(dbg))
@@ -628,7 +639,7 @@ fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "quit", "q", "exit", "launch", "open", "cwd", "attach", "detach", "kill", "restart", "run", "g",
+    "help", "quit", "q", "exit", "launch", "open", "loadlib", "call", "cwd", "attach", "detach", "kill", "restart", "run", "g",
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
@@ -758,6 +769,15 @@ fn resume(dbg: &Debugger, how: Resume) -> Result<String> {
     } else {
         Ok(dbg.stop().map(|s| fmt_stop(dbg, &s)).unwrap_or_else(|| "stopped".into()))
     }
+}
+
+fn cmd_call(dbg: &Debugger, args: &[String]) -> Result<String> {
+    let target = dbg.eval(args.first().ok_or_else(|| err("call <expr> [args...]"))?)?;
+    let mut values = Vec::new();
+    for arg in args.iter().skip(1) {
+        values.push(dbg.eval(arg)?);
+    }
+    dbg.call_function(target, &values)
 }
 
 fn cmd_launch(dbg: &Debugger, args: &[String]) -> Result<String> {
@@ -1508,6 +1528,8 @@ fn after_words(line: &str, n: usize) -> String {
 
 const HELP: &str = "\
 launch [--cwd <dir>] <path> [args...]  start a program and stop at the loader
+loadlib <path>             map a shared library and stop after it is loaded
+call <expr> [args...]      call that address. integer arguments, hex by default. prints the return
 cwd [dir|inherit]          working directory for the next launch
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
 detach | kill | restart    restart runs the last launch again, including while it is running. breakpoints stay
@@ -1544,7 +1566,7 @@ eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
-imports | exports        imported PLT names, and defined symbols of the executable
+imports | exports [module]  imported PLT names, and defined symbols of the executable or a module
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 cwd [dir|inherit]          working directory for the next launch. restart keeps it
