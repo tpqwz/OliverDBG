@@ -829,7 +829,10 @@ impl Debugger {
         Ok(format!("child {child}"))
     }
     pub fn imports_text(&self) -> String {
-        self.inner.borrow().imports_text()
+        self.inner.borrow().imports_text(None)
+    }
+    pub fn imports_named(&self, module: &str) -> String {
+        self.inner.borrow().imports_text(Some(module))
     }
     pub fn exports_text(&self) -> String {
         self.inner.borrow().exports_text(None)
@@ -7037,8 +7040,21 @@ impl Inner {
         Ok(out)
     }
 
-    fn imports_text(&self) -> String {
-        let Some(module) = self.program_module() else {
+    fn named_module(&self, wanted: Option<&str>) -> Option<&symbols::Module> {
+        if let Some(wanted) = wanted {
+            let needle = wanted.to_ascii_lowercase();
+            self.modules.iter().find(|module| {
+                let path = module.name.to_ascii_lowercase();
+                let short = module.short().to_ascii_lowercase();
+                path == needle || short == needle || path.ends_with(&needle) || short.contains(&needle)
+            })
+        } else {
+            self.program_module()
+        }
+    }
+
+    fn imports_text(&self, wanted: Option<&str>) -> String {
+        let Some(module) = self.named_module(wanted) else {
             return "no module".into();
         };
         let mut names: Vec<&str> = module.imports.values().map(String::as_str).collect();
@@ -7052,17 +7068,7 @@ impl Inner {
     }
 
     fn exports_text(&self, wanted: Option<&str>) -> String {
-        let module = if let Some(wanted) = wanted {
-            let needle = wanted.to_ascii_lowercase();
-            self.modules.iter().find(|module| {
-                let path = module.name.to_ascii_lowercase();
-                let short = module.short().to_ascii_lowercase();
-                path == needle || short == needle || path.ends_with(&needle) || short.contains(&needle)
-            })
-        } else {
-            self.program_module()
-        };
-        let Some(module) = module else {
+        let Some(module) = self.named_module(wanted) else {
             return "no module".into();
         };
         let imported: HashSet<&str> = module.imports.values().map(String::as_str).collect();

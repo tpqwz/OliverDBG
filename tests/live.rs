@@ -4325,6 +4325,10 @@ fn exportlib() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("exportlib.so")
 }
 
+fn importlib() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("importlib.so")
+}
+
 fn reg(dbg: &Debugger, name: &str) -> u64 {
     dbg.registers()
         .expect("regs")
@@ -4351,6 +4355,47 @@ fn loadlib_stops_after_the_library_is_mapped() {
     assert_eq!(reg(&dbg, "rip"), ready);
     let listed = dbg.command("exports exportlib.so").expect("exports");
     assert!(listed.contains("oliver_sum7"), "{listed}");
+}
+
+#[test]
+fn imports_lists_a_named_module() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp");
+    dbg.command("g").expect("run");
+    let program = dbg.command("imports").expect("imports");
+    assert!(program.lines().any(|line| line == "usleep"), "{program}");
+    let named = dbg.command("imports loop").expect("imports program");
+    assert_eq!(named, program, "{named}");
+    let libc = dbg.command("imports libc.so.6").expect("imports libc");
+    assert_ne!(libc, "no module", "{libc}");
+    assert_ne!(libc, program, "{libc}");
+    assert!(
+        libc.lines().any(|line| line == "calloc" || line == "__tls_get_addr"),
+        "{libc}"
+    );
+    assert!(!libc.lines().any(|line| line == "usleep"), "{libc}");
+    let missing = dbg.command("imports no-such-module.so").expect("missing");
+    assert_eq!(missing, "no module", "{missing}");
+    let exports = dbg.command("exports libc.so.6").expect("exports libc");
+    assert!(exports.lines().any(|line| line.starts_with("malloc ")), "{exports}");
+}
+
+#[test]
+fn imports_lists_a_loaded_library() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    dbg.command(&format!("loadlib {}", importlib().display()))
+        .expect("loadlib");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    let host = dbg.command("imports").expect("host imports");
+    let listed = dbg.command("imports importlib.so").expect("imports lib");
+    assert!(listed.lines().any(|line| line == "usleep"), "{listed}");
+    assert!(listed.lines().any(|line| line == "malloc"), "{listed}");
+    assert_ne!(listed, host, "host {host}\nlib {listed}");
+    let exports = dbg.command("exports importlib.so").expect("exports lib");
+    assert!(exports.contains("oliver_import_probe"), "{exports}");
 }
 
 #[test]

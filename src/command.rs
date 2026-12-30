@@ -144,7 +144,13 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "locals" => dbg.locals(),
         "modules" | "lm" => Ok(fmt_modules(dbg)),
         "sysmod" => cmd_sysmod(dbg, &args[1..]),
-        "imports" => Ok(dbg.imports_text()),
+        "imports" => {
+            if args.len() > 1 {
+                Ok(dbg.imports_named(&after_words(line, 1)))
+            } else {
+                Ok(dbg.imports_text())
+            }
+        }
         "exports" => {
             if args.len() > 1 {
                 Ok(dbg.exports_named(&after_words(line, 1)))
@@ -1792,7 +1798,7 @@ eb <expr> <hex bytes>
 stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
-imports | exports [module]  imported PLT names, and defined symbols of the executable or a module
+imports [module] | exports [module]  imported PLT names, and defined symbols of the executable or a module
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 cwd [dir|inherit]          working directory for the next launch. restart keeps it
@@ -1874,6 +1880,7 @@ mod tests {
         assert!(help.contains("bpm"));
         assert!(help.contains("findnext"));
         assert!(help.contains("utf16"));
+        assert!(help.contains("imports [module]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
