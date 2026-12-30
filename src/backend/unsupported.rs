@@ -21,6 +21,10 @@ impl Target {
     pub fn traced_ids(&self) -> Vec<i32> { Vec::new() }
     pub fn is_foreign(&self, _tid: i32) -> bool { false }
     pub fn is_running(&self, _tid: i32) -> bool { false }
+    pub fn is_held(&self, _tid: i32) -> bool { false }
+    pub fn set_held(&mut self, _tid: i32, _held: bool) -> Result<()> { Err(err("no process")) }
+    pub fn exit_thread(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn set_comm(&mut self, _tid: i32, _name: &str) -> Result<()> { Err(err("no process")) }
     pub fn all_stopped(&self) -> bool { true }
     pub fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<()> { Err(err("no process")) }
     pub fn write_mem(&self, _addr: u64, _buf: &[u8]) -> Result<()> { Err(err("no process")) }

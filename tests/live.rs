@@ -1586,6 +1586,93 @@ fn one_thread_runs_while_the_other_stays_stopped() {
     assert!(matches!(state(other), 'R' | 'S' | 'D'), "running thread is {}", state(other));
 }
 
+fn thread_state(pid: i32, tid: i32) -> char {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).unwrap();
+    text.rsplit(')').next().unwrap().trim().chars().next().unwrap()
+}
+
+#[test]
+fn suspend_priority_name_and_kill_a_worker_thread() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    reach_hit(&dbg);
+    let pid = dbg.pid().expect("pid");
+    let threads = dbg.threads();
+    assert!(threads.len() >= 2, "{threads:?}");
+    let main_tid = threads.iter().find(|thread| thread.tid == pid).expect("main").tid;
+    let worker = threads.iter().find(|thread| thread.tid != pid).expect("worker").tid;
+    let listed = dbg.command("threads").expect("threads");
+    assert!(listed.contains("suspended"), "{listed}");
+    assert!(listed.contains(&format!("nice {}", threads.iter().find(|t| t.tid == worker).unwrap().nice)), "{listed}");
+
+    let named = dbg.command(&format!("threadname {worker} ollie")).expect("name");
+    assert_eq!(named.trim(), "ollie", "{named}");
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/task/{worker}/comm")).unwrap();
+    assert_eq!(comm.trim(), "ollie", "{comm}");
+    let listed = dbg.command("threads").expect("threads after name");
+    assert!(listed.contains("ollie"), "{listed}");
+
+    let before = dbg.threads().into_iter().find(|thread| thread.tid == worker).unwrap().priority;
+    let set = dbg.command(&format!("priority {worker} 5")).expect("priority");
+    assert!(set.contains("nice 5"), "{set}");
+    let after = dbg.threads().into_iter().find(|thread| thread.tid == worker).unwrap();
+    assert_eq!(after.nice, 5, "{after:?}");
+    assert_ne!(after.priority, before, "priority stayed {before}");
+
+    let held = dbg.command(&format!("suspend {worker}")).expect("suspend");
+    assert_eq!(held, format!("suspended {worker}"));
+    let listed = dbg.command("threads").expect("held list");
+    assert!(listed.lines().any(|line| line.contains(&worker.to_string()) && line.contains("held")), "{listed}");
+    let only = dbg.command(&format!("only {worker}")).unwrap_err();
+    assert!(only.to_string().contains("suspended"), "{only}");
+
+    dbg.command(&format!("thread {main_tid}")).expect("select main");
+    dbg.begin(Resume::Continue).expect("run");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        matches!(thread_state(pid, worker), 't' | 'T'),
+        "held worker is {}",
+        thread_state(pid, worker)
+    );
+    assert!(
+        matches!(thread_state(pid, main_tid), 'R' | 'S' | 'D'),
+        "main is {}",
+        thread_state(pid, main_tid)
+    );
+    dbg.command("pause").expect("pause");
+    let stop = dbg.wait().expect("paused");
+    assert!(matches!(stop.reason, StopReason::Interrupt | StopReason::Breakpoint { .. } | StopReason::Signal { .. }), "{stop:?}");
+
+    dbg.command(&format!("resume {worker}")).expect("resume");
+    let listed = dbg.command("threads").expect("resumed list");
+    assert!(
+        listed.lines().any(|line| line.contains(&worker.to_string()) && !line.contains("held")),
+        "{listed}"
+    );
+
+    let ended = dbg.command(&format!("killthread {worker}")).expect("kill worker");
+    assert_eq!(ended, format!("ended thread {worker}"));
+    assert!(
+        dbg.threads().iter().all(|thread| thread.tid != worker),
+        "{:?}",
+        dbg.threads()
+    );
+    assert!(std::fs::read_to_string(format!("/proc/{pid}/task/{worker}/stat")).is_err());
+    let leader = dbg.command(&format!("killthread {main_tid}")).unwrap_err();
+    assert!(leader.to_string().contains("last thread") || leader.to_string().contains("thread-group leader"), "{leader}");
+    // Pause stops with SIGSTOP. Swallow it so the next continue is not that signal again.
+    dbg.command("signal swallow").expect("swallow");
+    dbg.begin(Resume::Continue).expect("main still runs");
+    assert!(dbg.is_running(), "main stopped after the worker ended");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok(),
+        "process died when the worker ended"
+    );
+    dbg.command("pause").expect("pause again");
+    let _ = dbg.wait().expect("still alive");
+}
+
 #[test]
 fn threadbreak_stops_on_the_worker() {
     let (dbg, _bomb) = launched();

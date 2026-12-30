@@ -1427,7 +1427,7 @@ impl App {
                 .dbg
                 .threads()
                 .iter()
-                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "suspended": t.suspended, "fs_base": t.fs_base}))
+                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "nice": t.nice, "suspended": t.suspended, "held": t.held, "name": t.name, "fs_base": t.fs_base}))
                 .collect::<Vec<_>>()),
             "hits" => {
                 let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
