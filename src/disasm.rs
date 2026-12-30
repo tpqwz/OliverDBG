@@ -1,5 +1,6 @@
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind,
+    Register,
 };
 use std::collections::VecDeque;
 
@@ -353,7 +354,15 @@ fn as_bytes(addr: u64, raw: &[u8]) -> Decoded {
 
 /// One sentence for the instruction at `ip`. `reg` reads a live register by its
 /// Intel name. `name` turns an address into a symbol, or returns empty.
-pub fn explain(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>, name: impl Fn(u64) -> String) -> Option<String> {
+/// `mem` reads `len` bytes at an address. Extra lines list live operand values
+/// and, for a conditional jump, whether the current flags take it.
+pub fn explain(
+    bytes: &[u8],
+    ip: u64,
+    reg: impl Fn(&str) -> Option<u64>,
+    name: impl Fn(u64) -> String,
+    mem: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<String> {
     let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     if !decoder.can_decode() {
         return None;
@@ -363,7 +372,16 @@ pub fn explain(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>, name: i
     if instr.is_invalid() {
         return None;
     }
-    Some(explain_instr(&instr, &reg, &name))
+    let mut text = explain_instr(&instr, &reg, &name);
+    if let Some(ops) = operand_line(&instr, &reg, &mem) {
+        text.push('\n');
+        text.push_str(&ops);
+    }
+    if let Some(jump) = jump_line(&instr, &reg) {
+        text.push('\n');
+        text.push_str(jump);
+    }
+    Some(text)
 }
 
 fn explain_instr(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>, name: &impl Fn(u64) -> String) -> String {
@@ -476,6 +494,103 @@ fn call_text(instr: &Instruction, name: &impl Fn(u64) -> String, verb: &str) -> 
 
 fn cond_jump(instr: &Instruction, name: &impl Fn(u64) -> String, when: &str) -> String {
     format!("{} if {when}", call_text(instr, name, "jumps to"))
+}
+
+fn operand_line(
+    instr: &Instruction,
+    reg: &impl Fn(&str) -> Option<u64>,
+    mem: &impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut saw_mem = false;
+    for i in 0..instr.op_count() {
+        match instr.op_kind(i) {
+            OpKind::Register => {
+                let name = reg_name(instr.op_register(i));
+                if let Some(value) = reg(&name) {
+                    parts.push(format!("{name}={value:#x}"));
+                }
+            }
+            OpKind::Memory if !saw_mem => {
+                saw_mem = true;
+                let Some(addr) = mem_addr(instr, reg) else { continue };
+                if instr.mnemonic() == Mnemonic::Lea {
+                    parts.push(format!("[{addr:#x}]"));
+                    continue;
+                }
+                let size = instr.memory_size().size();
+                if size == 0 {
+                    parts.push(format!("[{addr:#x}]"));
+                    continue;
+                }
+                match mem(addr, size) {
+                    Some(bytes) if bytes.len() == size => {
+                        parts.push(format!("[{addr:#x}]={}", mem_value(&bytes)));
+                    }
+                    _ => parts.push(format!("[{addr:#x}]")),
+                }
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn mem_value(bytes: &[u8]) -> String {
+    if bytes.len() <= 8 {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        format!("{:#x}", u64::from_le_bytes(buf))
+    } else {
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+    }
+}
+
+fn jump_line(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>) -> Option<&'static str> {
+    let taken = jump_taken(instr, reg)?;
+    Some(if taken { "jump is taken" } else { "jump is not taken" })
+}
+
+fn jump_taken(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>) -> Option<bool> {
+    match instr.mnemonic() {
+        Mnemonic::Jrcxz => return Some(reg("rcx")? == 0),
+        Mnemonic::Jecxz => return Some(reg("ecx")? == 0),
+        Mnemonic::Jcxz => return Some(reg("cx")? == 0),
+        Mnemonic::Loop => return Some(reg("rcx")? != 1),
+        Mnemonic::Loope => return Some(reg("rcx")? != 1 && flag(reg, "zf")?),
+        Mnemonic::Loopne => return Some(reg("rcx")? != 1 && !flag(reg, "zf")?),
+        _ => {}
+    }
+    if instr.flow_control() != FlowControl::ConditionalBranch {
+        return None;
+    }
+    Some(match instr.condition_code() {
+        ConditionCode::o => flag(reg, "of")?,
+        ConditionCode::no => !flag(reg, "of")?,
+        ConditionCode::b => flag(reg, "cf")?,
+        ConditionCode::ae => !flag(reg, "cf")?,
+        ConditionCode::e => flag(reg, "zf")?,
+        ConditionCode::ne => !flag(reg, "zf")?,
+        ConditionCode::be => flag(reg, "cf")? || flag(reg, "zf")?,
+        ConditionCode::a => !flag(reg, "cf")? && !flag(reg, "zf")?,
+        ConditionCode::s => flag(reg, "sf")?,
+        ConditionCode::ns => !flag(reg, "sf")?,
+        ConditionCode::p => flag(reg, "pf")?,
+        ConditionCode::np => !flag(reg, "pf")?,
+        ConditionCode::l => flag(reg, "sf")? != flag(reg, "of")?,
+        ConditionCode::ge => flag(reg, "sf")? == flag(reg, "of")?,
+        ConditionCode::le => flag(reg, "zf")? || flag(reg, "sf")? != flag(reg, "of")?,
+        ConditionCode::g => !flag(reg, "zf")? && flag(reg, "sf")? == flag(reg, "of")?,
+        ConditionCode::None => return None,
+    })
+}
+
+fn flag(reg: &impl Fn(&str) -> Option<u64>, name: &str) -> Option<bool> {
+    Some(reg(name)? != 0)
 }
 
 fn op_reg_name(instr: &Instruction, operand: u32) -> Option<String> {
@@ -605,8 +720,8 @@ fn mem_addr(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>) -> Option<u
     let base = instr.memory_base();
     let index = instr.memory_index();
     let disp = instr.memory_displacement64();
-    if base.is_ip() {
-        return Some(instr.next_ip().wrapping_add(disp));
+    if instr.is_ip_rel_memory_operand() || base.is_ip() {
+        return Some(instr.ip_rel_memory_address());
     }
     let mut addr = 0u64;
     let mut any = false;
@@ -852,13 +967,48 @@ mod tests {
 
     #[test]
     fn explain_mov_immediate_and_add() {
-        let mov = explain(&[0xbf, 0x20, 0x4e, 0x00, 0x00], 0x1000, |_| None, |_| String::new()).unwrap();
-        assert_eq!(mov, "edi becomes 0x4e20");
-        let add = explain(&[0x83, 0xc2, 0x01], 0x1000, |name| (name == "edx").then_some(7), |_| String::new()).unwrap();
+        let none = |_: u64, _: usize| None;
+        let mov = explain(&[0xbf, 0x20, 0x4e, 0x00, 0x00], 0x1000, |_| None, |_| String::new(), none).unwrap();
+        assert!(mov.starts_with("edi becomes 0x4e20"), "{mov}");
+        let add = explain(&[0x83, 0xc2, 0x01], 0x1000, |name| (name == "edx").then_some(7), |_| String::new(), none).unwrap();
         assert!(add.contains("edx becomes edx + 0x1"), "{add}");
         assert!(add.contains("= 0x8"), "{add}");
-        let call = explain(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, |_| None, |_| "usleep".into()).unwrap();
+        assert!(add.contains("edx=0x7"), "{add}");
+        let call = explain(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, |_| None, |_| "usleep".into(), none).unwrap();
         assert_eq!(call, "calls usleep");
+    }
+
+    #[test]
+    fn explain_reads_a_memory_operand_and_a_conditional_jump() {
+        // mov eax, [rip+0]
+        let load = explain(
+            &[0x8b, 0x05, 0x00, 0x00, 0x00, 0x00],
+            0x1000,
+            |_| None,
+            |_| String::new(),
+            |addr, len| (addr == 0x1006 && len == 4).then(|| 0x11223344u32.to_le_bytes().to_vec()),
+        )
+        .unwrap();
+        assert!(load.contains("[0x1006]=0x11223344"), "{load}");
+        // jz +0
+        let taken = explain(
+            &[0x74, 0x00],
+            0x1000,
+            |name| (name == "zf").then_some(1),
+            |_| String::new(),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(taken.contains("jump is taken"), "{taken}");
+        let skipped = explain(
+            &[0x74, 0x00],
+            0x1000,
+            |name| matches!(name, "cf" | "zf" | "sf" | "of" | "pf").then_some(0),
+            |_| String::new(),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(skipped.contains("jump is not taken"), "{skipped}");
     }
 
     #[test]

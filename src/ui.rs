@@ -1224,6 +1224,13 @@ impl App {
         if let Some(query) = dec_query(line) {
             return self.start_decompile(query);
         }
+        let owned;
+        let line = if line.eq_ignore_ascii_case("explain") && self.nums.get("has_sel").copied() == Some(1) {
+            owned = format!("explain {:x}", self.num("sel"));
+            owned.as_str()
+        } else {
+            line
+        };
         match self.dbg.command(line) {
             Ok(text) => {
                 self.reload_prefs();
@@ -1423,10 +1430,19 @@ impl App {
             },
             "decompile" => serde_json::json!({"text": self.dbg.last_decompile()}),
             "graph" => serde_json::json!({"text": self.dbg.last_graph()}),
-            "explain" => match self.dbg.explain() {
-                Ok(text) => serde_json::json!({"text": text}),
-                Err(e) => err(e.to_string()),
-            },
+            "explain" => {
+                let addr = rest.first().and_then(|s| parse_hex(s)).or_else(|| {
+                    (self.nums.get("has_sel").copied() == Some(1)).then(|| self.num("sel"))
+                });
+                let result = match addr {
+                    Some(addr) if addr != 0 => self.dbg.explain_at(addr),
+                    _ => self.dbg.explain(),
+                };
+                match result {
+                    Ok(text) => serde_json::json!({"text": text}),
+                    Err(e) => err(e.to_string()),
+                }
+            }
             "source" => match self.dbg.source_pane() {
                 Some(pane) => serde_json::json!({
                     "file": pane.file,

@@ -939,7 +939,11 @@ impl Debugger {
             + &format!("\nfcw {:#x}\nfsw {:#x}\nftw {:#x}", regs.fcw, regs.fsw, regs.ftw)
     }
     pub fn explain(&self) -> Result<String> {
-        self.inner.borrow().explain_text()
+        self.inner.borrow().explain_text(None)
+    }
+    /// Same text as `explain`, for the instruction at `addr`.
+    pub fn explain_at(&self, addr: u64) -> Result<String> {
+        self.inner.borrow().explain_text(Some(addr))
     }
     pub fn locals(&self) -> Result<String> {
         self.inner.borrow().locals_text()
@@ -4767,35 +4771,58 @@ impl Inner {
         Some((ra, cfa, rbp))
     }
 
-    fn explain_text(&self) -> Result<String> {
+    fn explain_text(&self, at: Option<u64>) -> Result<String> {
         let regs = self.regs.as_ref().ok_or_else(|| err("no registers"))?.clone();
-        let bytes = self.read_vec(regs.rip, 15)?;
+        let ip = at.unwrap_or(regs.rip);
+        let bytes = self.read_vec(ip, 15)?;
         let mut text = disasm::explain(
             &bytes,
-            regs.rip,
-            |name| regs.get(name),
+            ip,
+            |name| live_reg(&regs, name),
             |addr| self.plt_symbol(addr).unwrap_or_else(|| self.name_of(addr)),
+            |addr, len| {
+                let len = len.min(16);
+                self.read_vec(addr, len).ok().filter(|bytes| bytes.len() == len)
+            },
         )
         .ok_or_else(|| err("no instruction"))?;
-        let insn = self.decode_one(regs.rip).ok();
-        if let Some(insn) = insn.as_ref().filter(|insn| insn.flow == Flow::Call) {
-            let note = self.call_note(insn, true);
-            if !note.is_empty() {
-                text = format!("calls {note}");
-            }
-            let named = self
-                .resolved_call_target(insn)
-                .map(|target| self.call_name(target))
-                .is_some_and(|name| crate::apilib::prototype(&name).is_some());
-            if !named {
-                if let Some(args) = self.call_arg_text() {
-                    text.push(' ');
-                    text.push_str(&args);
+        let insn = self.decode_one(ip).ok();
+        // Call arguments belong to the stop. A call the user only selected
+        // still shows its operands, and not the registers of a different stop.
+        if ip == regs.rip {
+            if let Some(insn) = insn.as_ref().filter(|insn| insn.flow == Flow::Call) {
+                let note = self.call_note(insn, true);
+                if !note.is_empty() {
+                    let rest = text.split_once('\n').map(|(_, rest)| rest.to_string());
+                    text = format!("calls {note}");
+                    if let Some(rest) = rest {
+                        text.push('\n');
+                        text.push_str(&rest);
+                    }
                 }
+                let named = self
+                    .resolved_call_target(insn)
+                    .map(|target| self.call_name(target))
+                    .is_some_and(|name| crate::apilib::prototype(&name).is_some());
+                if !named {
+                    if let Some(args) = self.call_arg_text() {
+                        text = append_call_args(&text, &args);
+                    }
+                }
+            } else if let Some(args) = self.call_arg_text() {
+                text = append_call_args(&text, &args);
             }
-        } else if let Some(args) = self.call_arg_text() {
-            text.push(' ');
-            text.push_str(&args);
+        }
+        if let Some(froms) = self.xrefs.get(&ip) {
+            if !froms.is_empty() {
+                let mut list = froms.clone();
+                list.sort_unstable();
+                list.dedup();
+                let shown: Vec<String> = list.iter().take(16).map(|addr| format!("{addr:#x}")).collect();
+                text.push('\n');
+                text.push_str("incoming ");
+                text.push_str(&shown.join(" "));
+            }
         }
         Ok(text)
     }
@@ -6860,6 +6887,67 @@ fn collect_strings(buf: &[u8], base: u64, out: &mut Vec<(u64, String)>) {
                 out.push((base + start as u64, text.to_string()));
             }
         }
+    }
+}
+
+/// Live value of a register name from the disassembler, including the 32-bit,
+/// 16-bit, and 8-bit views `RegSet::get` does not list.
+fn live_reg(regs: &RegSet, name: &str) -> Option<u64> {
+    let n = name.to_ascii_lowercase();
+    if let Some(value) = regs.get(&n) {
+        return Some(value);
+    }
+    let (base, mask) = match n.as_str() {
+        "r8d" => ("r8", 0xffff_ffff),
+        "r9d" => ("r9", 0xffff_ffff),
+        "r10d" => ("r10", 0xffff_ffff),
+        "r11d" => ("r11", 0xffff_ffff),
+        "r12d" => ("r12", 0xffff_ffff),
+        "r13d" => ("r13", 0xffff_ffff),
+        "r14d" => ("r14", 0xffff_ffff),
+        "r15d" => ("r15", 0xffff_ffff),
+        "si" => ("rsi", 0xffff),
+        "di" => ("rdi", 0xffff),
+        "bp" => ("rbp", 0xffff),
+        "sp" => ("rsp", 0xffff),
+        "r8w" => ("r8", 0xffff),
+        "r9w" => ("r9", 0xffff),
+        "r10w" => ("r10", 0xffff),
+        "r11w" => ("r11", 0xffff),
+        "r12w" => ("r12", 0xffff),
+        "r13w" => ("r13", 0xffff),
+        "r14w" => ("r14", 0xffff),
+        "r15w" => ("r15", 0xffff),
+        "sil" => ("rsi", 0xff),
+        "dil" => ("rdi", 0xff),
+        "bpl" => ("rbp", 0xff),
+        "spl" => ("rsp", 0xff),
+        "r8b" => ("r8", 0xff),
+        "r9b" => ("r9", 0xff),
+        "r10b" => ("r10", 0xff),
+        "r11b" => ("r11", 0xff),
+        "r12b" => ("r12", 0xff),
+        "r13b" => ("r13", 0xff),
+        "r14b" => ("r14", 0xff),
+        "r15b" => ("r15", 0xff),
+        "ch" => ("rcx", 0xff00),
+        "dh" => ("rdx", 0xff00),
+        "bh" => ("rbx", 0xff00),
+        _ => return None,
+    };
+    let value = regs.get(base)?;
+    if mask == 0xff00 {
+        Some((value & mask) >> 8)
+    } else {
+        Some(value & mask)
+    }
+}
+
+fn append_call_args(text: &str, args: &str) -> String {
+    if let Some((first, rest)) = text.split_once('\n') {
+        format!("{first} {args}\n{rest}")
+    } else {
+        format!("{text} {args}")
     }
 }
 

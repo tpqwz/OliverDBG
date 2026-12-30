@@ -739,9 +739,15 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         label(api, "no instructions", DIM);
         return;
     }
-    if let Some(text) = query_value(api, "explain").get("text").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            label(api, text, BLUE);
+    let explain = match selected(api) {
+        Some(addr) => format!("explain {addr:x}"),
+        None => "explain".into(),
+    };
+    if let Some(text) = query_value(api, &explain).get("text").and_then(|v| v.as_str()) {
+        for line in text.lines() {
+            if !line.is_empty() {
+                label(api, line, BLUE);
+            }
         }
     }
     let sel = selected(api);
@@ -1903,6 +1909,35 @@ mod tests {
             sim.key.clear();
             sim.disasm.clear();
             sim.follow.clear();
+        });
+    }
+
+    #[test]
+    fn listing_asks_explain_for_the_selected_instruction() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.queries.clear();
+            sim.texts.insert("disasm".into(), "1000".into());
+            sim.disasm = sample_listing();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 4101);
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("disasm").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(
+                sim.queries.iter().any(|q| q == "explain 1005"),
+                "{:?}",
+                sim.queries
+            );
+        });
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.disasm.clear();
+            sim.queries.clear();
+            sim.nums.clear();
         });
     }
 

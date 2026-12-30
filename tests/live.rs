@@ -448,6 +448,50 @@ fn explain_the_usleep_setup() {
 }
 
 #[test]
+fn selected_instruction_shows_memory_and_jump() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+    let stop = run_until(&dbg, hit);
+    assert_eq!(stop.rip, hit);
+    let rows = dbg.disasm(hit, 16).expect("hit");
+    let load = rows
+        .iter()
+        .find(|row| row.mem == Some(box_addr))
+        .unwrap_or_else(|| panic!("no memory operand for box in {rows:?}"));
+    let mem = dbg.command(&format!("explain {:x}", load.addr)).expect("explain mem");
+    assert!(mem.contains("0x11223344"), "{mem}");
+    assert!(mem.contains(&format!("[{box_addr:#x}]")), "{mem}");
+
+    let trick = dbg.symbol("trick").expect("trick");
+    let branch = dbg
+        .disasm(trick, 8)
+        .expect("trick")
+        .into_iter()
+        .find(|row| {
+            let word = row.text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            word == "jz" || word == "je"
+        })
+        .expect("conditional jump in trick");
+    dbg.command("set zf 1").expect("zf");
+    let taken = dbg.command(&format!("explain {:x}", branch.addr)).expect("taken");
+    assert!(taken.contains("jump is taken"), "{taken}");
+    dbg.command("set zf 0").expect("zf clear");
+    let skipped = dbg.command(&format!("explain {:x}", branch.addr)).expect("not taken");
+    assert!(skipped.contains("jump is not taken"), "{skipped}");
+
+    dbg.command("analyze").expect("analyze");
+    let info = dbg.command(&format!("explain {hit:x}")).expect("incoming");
+    assert!(info.contains("incoming"), "{info}");
+    let froms = dbg.xrefs(hit);
+    assert!(
+        froms.iter().any(|from| info.contains(&format!("{from:#x}"))),
+        "{info} from {froms:?}"
+    );
+}
+
+#[test]
 fn call_shows_register_and_stack_arguments() {
     let (dbg, _bomb) = launched();
     reach_hit(&dbg);
