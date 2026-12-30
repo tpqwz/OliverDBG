@@ -50,6 +50,10 @@ fn largesym_bin() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("largesym")
 }
 
+fn gotcall() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("gotcall")
+}
+
 /// Extend `path` so its size is past 64 MiB. Trailing bytes stay unread by the ELF parser.
 fn pad_past_64_mib(path: &std::path::Path) {
     let file = std::fs::OpenOptions::new()
@@ -4389,6 +4393,70 @@ fn imports_lists_a_named_module() {
     assert_eq!(missing, "no module", "{missing}");
     let exports = dbg.command("exports libc.so.6").expect("exports libc");
     assert!(exports.lines().any(|line| line.starts_with("malloc ")), "{exports}");
+}
+
+#[test]
+fn got_names_cover_glob_dat_slots() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp");
+    dbg.command("g").expect("run");
+    let program = dbg.command("imports").expect("imports");
+    assert!(program.lines().any(|line| line == "usleep"), "{program}");
+    assert!(
+        program.lines().any(|line| line == "__libc_start_main"),
+        "{program}"
+    );
+    let inter = dbg.command("findinter __libc_start_main").expect("findinter");
+    assert!(
+        inter.to_ascii_lowercase().contains("__libc_start_main"),
+        "{inter}"
+    );
+    let libc = dbg.command("imports libc.so.6").expect("imports libc");
+    assert!(libc.lines().any(|line| line == "stdout"), "{libc}");
+    assert!(libc.lines().any(|line| line == "calloc"), "{libc}");
+    let exports = dbg.command("exports libc.so.6").expect("exports libc");
+    assert!(exports.lines().any(|line| line.starts_with("malloc ")), "{exports}");
+
+    let dbg = fresh();
+    let stop = dbg.launch(&gotcall(), &[]).expect("launch gotcall");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp");
+    dbg.command("g").expect("run");
+    let imports = dbg.command("imports").expect("imports");
+    assert!(imports.lines().any(|line| line == "getpid"), "{imports}");
+    assert_ne!(imports, "no imports", "{imports}");
+    let main = dbg.symbol("main").expect("main");
+    let listing = dbg.command(&format!("u {main:x} 8")).expect("listing");
+    assert!(listing.to_ascii_lowercase().contains("getpid"), "{listing}");
+    let rows = dbg.disasm(main, 8).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.to_ascii_lowercase().starts_with("call"))
+        .expect("call");
+    assert!(call.mem.is_some(), "{call:?}");
+    let named = dbg
+        .disasm(main, 8)
+        .expect("disasm")
+        .into_iter()
+        .find(|row| row.addr == call.addr)
+        .expect("call row");
+    assert!(
+        named.comment.to_ascii_lowercase().contains("getpid"),
+        "{}",
+        named.comment
+    );
+    let inter = dbg.command("findinter getpid").expect("findinter");
+    assert!(
+        inter.lines().any(|line| line.contains(&format!("{:#x}", call.addr))),
+        "{inter}"
+    );
+    let found = dbg.command("findasm call getpid").expect("findasm");
+    assert!(
+        found.lines().any(|line| line.contains(&format!("{:#x}", call.addr))),
+        "{found}"
+    );
 }
 
 #[test]

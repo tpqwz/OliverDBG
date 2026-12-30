@@ -4668,8 +4668,7 @@ impl Inner {
                         continue;
                     }
                 }
-                let Some(target) = insn.target else { continue };
-                let Some(name) = self.plt_symbol(target) else { continue };
+                let Some(name) = self.call_import(&insn) else { continue };
                 if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
                     continue;
                 }
@@ -4697,14 +4696,16 @@ impl Inner {
         let mut hay = insn.text.to_ascii_lowercase();
         let mut extra = String::new();
         if insn.flow == Flow::Call {
-            if let Some(target) = insn.target {
-                let name = self.plt_symbol(target).unwrap_or_else(|| self.name_of(target));
-                if !name.is_empty() {
-                    hay.push(' ');
-                    hay.push_str(&name.to_ascii_lowercase());
-                    if !insn.text.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
-                        extra = name;
-                    }
+            let name = self.call_import(insn).unwrap_or_else(|| {
+                insn.target
+                    .map(|target| self.name_of(target))
+                    .unwrap_or_default()
+            });
+            if !name.is_empty() {
+                hay.push(' ');
+                hay.push_str(&name.to_ascii_lowercase());
+                if !insn.text.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
+                    extra = name;
                 }
             }
         }
@@ -6117,6 +6118,16 @@ impl Inner {
                         comment.push_str(&format!("loop {target:#x}-{:#x}", d.next));
                     }
                 }
+                if d.flow != Flow::Call {
+                    if let Some(name) = d.mem.and_then(|slot| self.got_name(slot)) {
+                        if !comment.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) {
+                            if !comment.is_empty() {
+                                comment.push_str("  ");
+                            }
+                            comment.push_str(&name);
+                        }
+                    }
+                }
                 if let Some(name) = self.constant_symbol(&d.text) {
                     if !comment.is_empty() {
                         comment.push(' ');
@@ -6166,7 +6177,22 @@ impl Inner {
     fn plt_symbol(&self, addr: u64) -> Option<String> {
         let bytes = self.read_vec(addr, 16).ok()?;
         let got = disasm::plt_got(&bytes, addr)?;
-        self.modules.iter().find_map(|module| module.imports.get(&got).cloned())
+        self.got_name(got)
+    }
+
+    /// Name of a `JUMP_SLOT` or `GLOB_DAT` slot, when `addr` is that slot.
+    fn got_name(&self, addr: u64) -> Option<String> {
+        self.modules.iter().find_map(|module| module.imports.get(&addr).cloned())
+    }
+
+    /// Import reached by this call: a PLT stub, or an indirect call through a GOT slot.
+    fn call_import(&self, insn: &disasm::Decoded) -> Option<String> {
+        if let Some(target) = insn.target {
+            if let Some(name) = self.plt_symbol(target) {
+                return Some(name);
+            }
+        }
+        insn.mem.and_then(|slot| self.got_name(slot))
     }
 
     fn call_name(&self, target: u64) -> String {
@@ -6229,10 +6255,17 @@ impl Inner {
     /// Comment for a call. At the stopped instruction a known prototype shows
     /// live argument values. Elsewhere it stays the name-only prototype.
     fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool) -> String {
-        let Some(target) = self.resolved_call_target(insn) else {
-            return String::new();
+        let sym = if let Some(name) = self.call_import(insn) {
+            name
+        } else {
+            let Some(target) = self.resolved_call_target(insn) else {
+                return String::new();
+            };
+            self.call_name(target)
         };
-        let sym = self.call_name(target);
+        if sym.is_empty() {
+            return String::new();
+        }
         if stopped_here {
             if let Some(text) = self.decoded_prototype(&sym) {
                 return text;
@@ -6244,6 +6277,9 @@ impl Inner {
     fn name_of(&self, addr: u64) -> String {
         if let Some(name) = self.labels.get(&addr) {
             return name.clone();
+        }
+        if let Some(name) = self.got_name(addr) {
+            return name;
         }
         symbols::symbolize(&self.modules, addr).unwrap_or_default()
     }
@@ -7078,11 +7114,12 @@ impl Inner {
         let Some(module) = self.named_module(wanted) else {
             return "no module".into();
         };
-        let imported: HashSet<&str> = module.imports.values().map(String::as_str).collect();
+        // A defined symbol stays an export even when a GOT slot names it too.
+        // Undefined PLT names are not in `symbols`, so they stay off this list.
         let mut names: Vec<&symbols::Sym> = module
             .symbols
             .iter()
-            .filter(|sym| !sym.name.is_empty() && !sym.name.contains('.') && !imported.contains(sym.name.as_str()))
+            .filter(|sym| !sym.name.is_empty() && !sym.name.contains('.'))
             .collect();
         names.sort_by(|a, b| a.name.cmp(&b.name).then(a.addr.cmp(&b.addr)));
         names.dedup_by(|a, b| a.name == b.name);
