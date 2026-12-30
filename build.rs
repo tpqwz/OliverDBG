@@ -6,6 +6,26 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/loop.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
+    println!("cargo:rerun-if-changed=fixtures/threads.c");
+    println!("cargo:rerun-if-changed=fixtures/cloneguard.c");
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
+        .arg(out.join("threads"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/threads.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-shared", "-fPIC", "-O2", "fixtures/cloneguard.c", "-ldl", "-o"])
+        .arg(out.join("cloneguard.so"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/cloneguard.c");
+    }
     println!("cargo:rerun-if-changed=plugins/logplugin.rs");
     println!("cargo:rerun-if-changed=plugins/evilplugin.rs");
 

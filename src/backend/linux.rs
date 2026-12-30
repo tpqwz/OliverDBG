@@ -516,16 +516,18 @@ impl Target {
             || ev == libc::PTRACE_EVENT_VFORK
         {
             let new = ptrace::getevent(Pid::from_raw(tid)).map_err(|e| err(e.to_string()))? as i32;
+            if !wait_first_stop(new)? {
+                self.notes.push(format!("thread {new} exited before its first stop"));
+                self.cont_tid(tid, None)?;
+                return Ok(None);
+            }
             self.threads.insert(new, false);
             let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
             if ev == libc::PTRACE_EVENT_FORK && self.follow_fork {
-                // The child is stopped already. Collect that stop before reading it.
-                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
                 self.notes.push(format!("fork child {new} from {tid}"));
                 return Ok(Some(RawStop { tid: new, kind: RawKind::Fork }));
             }
             if ev == libc::PTRACE_EVENT_FORK && self.keep_children {
-                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
                 self.threads.remove(&new);
                 if !self.children.contains(&new) {
                     self.children.push(new);
@@ -763,6 +765,24 @@ impl Drop for Target {
                 let _ = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::__WALL));
             }
             self.kill_on_drop = false;
+        }
+    }
+}
+
+/// Collect the initial stop of a child reported by a clone or fork event.
+/// The kernel can report that event before the child has stopped, and ptrace
+/// answers ESRCH until it has. `Target::wait` polls only known threads, so
+/// this stop is still waiting here. Returns false when the child is gone.
+fn wait_first_stop(tid: i32) -> Result<bool> {
+    loop {
+        match waitpid(Pid::from_raw(tid), Some(WaitPidFlag::__WALL)) {
+            Ok(WaitStatus::Stopped(..) | WaitStatus::PtraceEvent(..)) => return Ok(true),
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD) => {
+                return Ok(false);
+            }
+            Err(Errno::EINTR) => {}
+            Ok(other) => return Err(err(format!("unexpected stop of new thread {tid}: {other:?}"))),
+            Err(e) => return Err(err(format!("wait for new thread {tid}: {e}"))),
         }
     }
 }

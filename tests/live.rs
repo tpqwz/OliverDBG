@@ -2177,3 +2177,32 @@ fn time_of(text: &str, addr: u64) -> u128 {
         .and_then(|n| n.parse().ok())
         .unwrap_or(0)
 }
+
+#[test]
+fn new_threads_are_stopped_before_ptrace_touches_them() {
+    const GUARDED: &str = "OLIVERDBG_TEST_CLONEGUARD";
+    if std::env::var_os(GUARDED).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "new_threads_are_stopped_before_ptrace_touches_them", "--nocapture"])
+            .env(GUARDED, "1")
+            .env("LD_PRELOAD", plugin("cloneguard.so"))
+            .output()
+            .expect("rerun under the guard");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+        return;
+    }
+    let dbg = Debugger::new();
+    let stop = dbg.launch(&plugin("threads"), &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    let done = dbg.symbol("done").expect("done");
+    dbg.command("threadbreak on").expect("on");
+    dbg.begin(Resume::Continue).expect("run");
+    let stop = dbg.wait().expect("first thread");
+    assert!(matches!(stop.reason, StopReason::NewThread { .. }), "{:?}", stop.reason);
+    dbg.command("threadbreak off").expect("off");
+    let stop = run_until(&dbg, done);
+    assert_eq!(stop.rip, done, "{:?}", stop.reason);
+    assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
+}
