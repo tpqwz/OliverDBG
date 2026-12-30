@@ -1154,6 +1154,9 @@ impl Debugger {
     pub fn restore_patches(&self) -> Result<usize> {
         self.inner.borrow_mut().restore_patches()
     }
+    pub fn restore_patch(&self, addr: u64) -> Result<()> {
+        self.inner.borrow_mut().restore_patch(addr)
+    }
     pub fn signal_policy(&self, swallow: bool) -> Result<String> {
         self.inner.borrow_mut().signal_policy(swallow)
     }
@@ -3108,10 +3111,36 @@ impl Inner {
     fn restore_patches(&mut self) -> Result<usize> {
         let patches = std::mem::take(&mut self.patches);
         let n = patches.len();
-        for patch in patches {
+        for patch in patches.into_iter().rev() {
             self.write_bytes(patch.addr, &patch.original, false)?;
         }
         Ok(n)
+    }
+
+    fn restore_patch(&mut self, addr: u64) -> Result<()> {
+        let Some(index) = self.patches.iter().rposition(|patch| patch.addr == addr) else {
+            return Err(err(format!("no patch at {addr:#x}")));
+        };
+        // Later patches stored the bytes that were live after this one. Peel
+        // them and this patch, then write the later patches again.
+        let peel: Vec<(u64, Vec<u8>)> = self.patches[index..]
+            .iter()
+            .rev()
+            .map(|patch| (patch.addr, patch.original.clone()))
+            .collect();
+        for (at, original) in peel {
+            self.write_bytes(at, &original, false)?;
+        }
+        self.patches.remove(index);
+        for i in index..self.patches.len() {
+            let at = self.patches[i].addr;
+            let len = self.patches[i].current.len();
+            let original = self.read_vec(at, len)?;
+            let current = self.patches[i].current.clone();
+            self.patches[i].original = original;
+            self.write_bytes(at, &current, false)?;
+        }
+        Ok(())
     }
 
     fn only_thread(&mut self, tid: i32) -> Result<()> {

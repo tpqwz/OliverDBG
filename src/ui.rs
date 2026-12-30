@@ -1435,8 +1435,9 @@ impl App {
                 .patches()
                 .iter()
                 .map(|p| {
+                    let original = p.original.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     let current = p.current.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-                    serde_json::json!({"addr": p.addr, "current": current})
+                    serde_json::json!({"addr": p.addr, "original": original, "current": current})
                 })
                 .collect::<Vec<_>>()),
             "callstack" => match self.dbg.callstack() {
