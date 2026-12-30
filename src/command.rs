@@ -112,7 +112,14 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "u" | "disasm" => cmd_disasm(dbg, &args[1..]),
         "listing" => cmd_listing(dbg, &args[1..]),
-        "explain" => dbg.explain(),
+        "explain" => {
+            if args.len() > 1 {
+                let addr = dbg.eval(need(&args, 1)?)?;
+                dbg.explain_at(addr)
+            } else {
+                dbg.explain()
+            }
+        }
         "db" => cmd_db(dbg, &args[1..]),
         "dump" => cmd_dump(dbg, &args[1..]),
         "elf" => dbg.elf_dump(),
@@ -1410,7 +1417,7 @@ fpu                        ST0–ST7 and the MMX view of those registers
 u [expr] [count]           disassemble. file:line when DWARF has it
 back | fwd                 earlier or later disassembly address. the window keeps 64
 bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
-explain                    what the instruction at the pointer does
+explain [expr]             selected instruction: operands, jump, incoming
 db <expr> [len]            hex dump
 dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
 elf                        ELF sections and relocations of the program file
