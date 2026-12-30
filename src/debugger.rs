@@ -1123,7 +1123,6 @@ impl Debugger {
         self.inner.borrow().find_asm(query)
     }
     pub fn find_seq(&self, query: &str) -> Result<String> {
-        // Stops do not refresh maps, so a search after libc is loaded must read them itself.
         self.inner.borrow_mut().refresh()?;
         self.inner.borrow().find_seq(query)
     }
@@ -1474,9 +1473,9 @@ impl Inner {
 
     fn main_entry(&self) -> Result<u64> {
         let module = self.program_module().ok_or_else(|| err("no program module"))?;
-        let path = module.name.clone();
+        let path = self.program_elf_path()?;
         let bias = module.bias;
-        let facts = symbols::module_facts(&path).ok_or_else(|| err("no executable entry"))?;
+        let facts = symbols::module_facts(&path.to_string_lossy()).ok_or_else(|| err("no executable entry"))?;
         Ok(facts.entry.wrapping_add(bias))
     }
 
@@ -1862,16 +1861,59 @@ impl Inner {
         }
     }
 
+    /// The executable, from the launch path and `/proc/<pid>/maps`.
+    /// A stripped binary has no `main` symbol, so the module is the mapping
+    /// whose path is that file, including a PIE load.
     fn program_module(&self) -> Option<&symbols::Module> {
-        let main = self.modules.iter().find_map(|module| {
-            module.symbols.iter().find(|sym| sym.name == "main").map(|sym| sym.addr)
-        })?;
-        self.modules.iter().find(|module| module.contains(main))
+        let wanted = self.program_wanted_paths();
+        if wanted.is_empty() {
+            return None;
+        }
+        self.modules.iter().find(|module| {
+            wanted.iter().any(|path| symbols::path_matches_map(&module.name, path))
+        })
+    }
+
+    fn program_wanted_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(target) = self.target.as_ref() {
+            if let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", target.pid())) {
+                let text = link.to_string_lossy();
+                out.push(PathBuf::from(symbols::mapped_path(&text)));
+            }
+        }
+        if let Some((path, _)) = &self.launched {
+            out.push(path.clone());
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                out.push(canonical);
+            }
+        }
+        out
+    }
+
+    fn program_elf_path(&self) -> Result<PathBuf> {
+        if let Some(module) = self.program_module() {
+            let mapped = PathBuf::from(symbols::mapped_path(&module.name));
+            if mapped.is_file() {
+                return Ok(mapped);
+            }
+        }
+        if let Some((path, _)) = &self.launched {
+            if path.is_file() {
+                return Ok(path.clone());
+            }
+        }
+        for path in self.program_wanted_paths() {
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+        Err(err("no program module"))
     }
 
     fn file_diffs(&self) -> Result<Vec<symbols::FileDiff>> {
         let module = self.program_module().ok_or_else(|| err("no program module"))?;
-        let path = std::path::PathBuf::from(&module.name);
+        let path = self.program_elf_path()?;
         let bias = module.bias;
         let start = module.base;
         let end = module.end;
@@ -1883,8 +1925,7 @@ impl Inner {
     }
 
     fn write_patch_file(&self, dest: &std::path::Path) -> Result<usize> {
-        let module = self.program_module().ok_or_else(|| err("no program module"))?;
-        let src = std::path::PathBuf::from(&module.name);
+        let src = self.program_elf_path()?;
         let diffs = self.file_diffs()?;
         let edits: Vec<(u64, u8)> = diffs.iter().map(|d| (d.file_off, d.live_byte)).collect();
         let n = edits.len();
@@ -2305,6 +2346,7 @@ impl Inner {
             RawKind::Interrupt => {
                 self.source_left = 0;
                 self.capture()?;
+                self.refresh_stop();
                 let rip = self.rip().unwrap_or(0);
                 self.drop_until();
                 let info = self.make_stop(StopReason::Interrupt, rip);
@@ -2316,6 +2358,7 @@ impl Inner {
             RawKind::NewThread => {
                 self.source_left = 0;
                 self.capture()?;
+                self.refresh_stop();
                 let rip = self.rip().unwrap_or(0);
                 let info = self.make_stop(StopReason::NewThread { tid: raw.tid }, rip);
                 self.last = Some(info.clone());
@@ -2353,6 +2396,7 @@ impl Inner {
                 let rip = self.rip()?;
                 self.source_left = 0;
                 self.record_trace_row();
+                self.refresh_stop();
                 let info = self.make_stop(
                     StopReason::Breakpoint { addr: fault, kind: "page".into() },
                     rip,
@@ -2711,7 +2755,14 @@ impl Inner {
         Ok(None)
     }
 
+    fn refresh_stop(&mut self) {
+        if self.target.is_some() && !self.dead {
+            let _ = self.refresh();
+        }
+    }
+
     fn show(&mut self, reason: StopReason, rip: u64) -> Result<Option<StopInfo>> {
+        self.refresh_stop();
         if !matches!(reason, StopReason::Step) {
             self.animate_left = 0;
             self.animate_over = false;
@@ -3234,7 +3285,7 @@ impl Inner {
 
     fn find_inter(&self, query: &str) -> Result<String> {
         let query = query.trim().to_ascii_lowercase();
-        let main = self.modules.iter().find(|module| module.symbols.iter().any(|sym| sym.name == "main"));
+        let main = self.program_module();
         let mut hits = Vec::new();
         let mut seen = 0usize;
         for region in &self.maps {

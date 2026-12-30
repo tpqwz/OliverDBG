@@ -509,6 +509,40 @@ fn bias(obj: &object::File<'_>, group: &[&Region]) -> u64 {
     region.start
 }
 
+/// Path from a maps line, without the kernel's ` (deleted)` suffix.
+pub fn mapped_path(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
+}
+
+/// True when a maps path names the same file as `wanted`.
+///
+/// Relative launch paths and canonical maps paths compare by inode when both
+/// files are still on disk. A maps line is never a bracket name such as `[heap]`.
+pub fn path_matches_map(mapped: &str, wanted: &Path) -> bool {
+    let mapped = mapped_path(mapped);
+    if mapped.is_empty() || mapped.starts_with('[') {
+        return false;
+    }
+    let mapped = Path::new(mapped);
+    if mapped == wanted {
+        return true;
+    }
+    if let (Ok(left), Ok(right)) = (std::fs::canonicalize(mapped), std::fs::canonicalize(wanted)) {
+        if left == right {
+            return true;
+        }
+    }
+    same_inode(mapped, wanted)
+}
+
+fn same_inode(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
 pub fn find_name(mods: &[Module], name: &str) -> Option<u64> {
     for m in mods {
         if let Some(s) = m.symbols.iter().find(|s| s.name == name) {
@@ -745,6 +779,17 @@ mod tests {
     fn gnu_crc32_matches_the_iso_check_value() {
         assert_eq!(super::gnu_crc32(b""), 0);
         assert_eq!(super::gnu_crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn maps_path_matches_the_launch_file() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
+        let shown = path.to_string_lossy();
+        assert!(super::path_matches_map(&shown, &path));
+        assert!(super::path_matches_map(&format!("{shown} (deleted)"), &path));
+        assert!(!super::path_matches_map("[heap]", &path));
+        let relative = std::path::Path::new("fixtures/loop.c");
+        assert!(super::path_matches_map("fixtures/loop.c", relative));
     }
 
     #[test]
