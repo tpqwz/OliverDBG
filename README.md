@@ -93,7 +93,9 @@ print(dbg.hex(dbg.reg("rip")))
 
 Globals and callbacks stay for the life of the debugger, so callbacks also fire when you later run from the window or the command line. Callbacks follow their breakpoints across `restart`. `lua --reset` clears the Lua state and removes the breakpoints scripts created. Callbacks are not saved in session files.
 
-Scripts are not sandboxed. They have the standard `io` and `os` libraries, except `os.exit`, and can run any debugger command. A script is stopped after about a billion Lua instructions (100 million in a callback), and the interpreter is limited to 256 MiB.
+Scripts are not sandboxed. They have the standard `io` and `os` libraries, except `os.exit`, and can run any debugger command. A script may spend 10 seconds running Lua, and a callback 1 second. Time spent waiting for the process or inside `command()` does not count. `pcall` cannot catch this limit. The interpreter is limited to 256 MiB.
+
+In the window, a script runs in short slices and the window stays responsive. While it runs, **Stop script**, Esc, F12, or the pause button ends the script and pauses the process it was waiting for. Other commands wait until the script ends. A call that waits for the process has to be made from the script body, where `pcall` is fine, and not from inside a coroutine, a metamethod, or a C callback such as a `table.sort` comparator. Code in those places is stopped after 2 seconds. One long debugger command, such as `dec`, or a blocking `os` or `io` call finishes before the window responds again.
 
 ## Test
 

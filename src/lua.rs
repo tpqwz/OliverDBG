@@ -6,17 +6,16 @@
 use crate::debugger::{Debugger, Resume, StopInfo, StopReason};
 use crate::error::{err, Result, MAX_CSTR, MAX_READ};
 use mlua::chunk::ChunkMode;
-use mlua::{FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, MultiValue, RegistryKey, Scope, Table, Value, VmState};
+use mlua::{FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, MultiValue, RegistryKey, Scope, Table, Thread, Value, VmState};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 type LResult<T> = mlua::Result<T>;
 
 const HOST_KEY: &str = "oliverdbg.host";
-const TICK: u32 = 10_000;
-const SCRIPT_BUDGET: u64 = 1_000_000_000;
-const CALLBACK_BUDGET: u64 = 100_000_000;
+const TICK: u32 = 2_000;
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_SCRIPT: u64 = 8 * 1024 * 1024;
@@ -56,7 +55,7 @@ fn lua_err(e: mlua::Error) -> crate::Error {
         mlua::Error::CallbackError { cause, traceback } => {
             let inner = lua_err((**cause).clone()).0;
             let inner = inner.strip_prefix("lua: ").unwrap_or(&inner).to_string();
-            let at = traceback.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("stack traceback") && !l.starts_with("[C]"));
+            let at = traceback.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("stack traceback") && !l.starts_with("[C]") && !l.starts_with(PRELUDE_NAME) && !l.starts_with("(...tail"));
             match at {
                 Some(at) if !matches!(**cause, mlua::Error::CallbackError { .. }) => format!("{inner} ({at})"),
                 _ => inner,
@@ -73,7 +72,7 @@ fn lua_err(e: mlua::Error) -> crate::Error {
 pub fn run(source: &str, command: impl FnMut(&str) -> Result<String>) -> Result<String> {
     let vm = Vm::new().map_err(lua_err)?;
     let command = RefCell::new(command);
-    vm.exec(SCRIPT_BUDGET, |scope, api| {
+    vm.exec(SCRIPT_LIMIT, |scope, api| {
         bind(scope, api, "command", |_, line: String| (command.borrow_mut())(&line).map_err(fail))
     }, |lua| load(lua, source, "=lua")?.call::<MultiValue>(()))
     .map_err(lua_err)
@@ -86,7 +85,7 @@ pub fn command(dbg: &Debugger, args: &[String], rest: &str) -> Result<String> {
     if first == "--help" {
         return Ok(HELP.into());
     }
-    if host.active.get() {
+    if host.active.get() || host.job.borrow().is_some() {
         return Err(err("lua: a script is already running"));
     }
     match first.as_str() {
@@ -137,89 +136,275 @@ fn join(args: &MultiValue) -> LResult<String> {
     Ok(args.iter().map(show).collect::<LResult<Vec<_>>>()?.join("\t"))
 }
 
+/// Active Lua time allowed. Waiting for the process does not count.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(10);
+const CALLBACK_LIMIT: Duration = Duration::from_secs(1);
+/// How long a window script runs before it hands back to the window.
+const SLICE: Duration = Duration::from_millis(15);
+/// Longest stretch a window script may run where it cannot yield.
+const STUCK_LIMIT: Duration = Duration::from_secs(2);
+const PRELUDE_NAME: &str = "oliverdbg";
+
+/// Protected calls pass an abort on, and calls that wait for the process
+/// yield to the driver.
+const PRELUDE: &str = r#"
+local call, check = ...
+local pcall0, xpcall0, error = pcall, xpcall, error
+local co = coroutine
+local isyieldable = co.isyieldable
+local yield, resume0, running, close = co.yield, co.resume, co.running, co.close
+local root
+
+local function guard(ok, ...)
+  if not ok then check() end
+  return ok, ...
+end
+pcall = function(f, ...) return guard(pcall0(f, ...)) end
+xpcall = function(f, h, ...) return guard(xpcall0(f, h, ...)) end
+co.resume = function(c, ...) return guard(resume0(c, ...)) end
+co.close = function(c) return guard(close(c)) end
+local function pass(...) return ... end
+co.yield = function(...)
+  if root and running() == root then error("attempt to yield from outside a coroutine", 2) end
+  return pass(yield(...))
+end
+
+local function after(wait, ...)
+  if wait == 1 then return pass(yield()) end
+  if wait == 2 then yield() end
+  return ...
+end
+local function wrap(name)
+  return function(...)
+    local free = root ~= nil and running() == root and isyieldable()
+    return pass(after(call(name, free, ...)))
+  end
+end
+local function start(c) root = c end
+return wrap, start
+"#;
+
+/// Tracks how long the current entry has run.
+struct Guard {
+    since: Cell<Instant>,
+    spent: Cell<Duration>,
+    limit: Cell<Duration>,
+    aborted: Cell<Option<String>>,
+    /// The coroutine the window drives, or null.
+    root: Cell<*mut mlua::ffi::lua_State>,
+    /// The API call in progress may yield once it returns.
+    free: Cell<bool>,
+}
+
+#[derive(Clone)]
+struct Saved {
+    since: Instant,
+    spent: Duration,
+    limit: Duration,
+    aborted: Option<String>,
+    root: *mut mlua::ffi::lua_State,
+    free: bool,
+}
+
+impl Guard {
+    fn new() -> Self {
+        Guard {
+            since: Cell::new(Instant::now()),
+            spent: Cell::new(Duration::ZERO),
+            limit: Cell::new(CALLBACK_LIMIT),
+            aborted: Cell::new(None),
+            root: Cell::new(std::ptr::null_mut()),
+            free: Cell::new(false),
+        }
+    }
+
+    fn save(&self) -> Saved {
+        Saved { since: self.since.get(), spent: self.spent.get(), limit: self.limit.get(), aborted: self.aborted.take(), root: self.root.get(), free: self.free.get() }
+    }
+
+    fn restore(&self, s: Saved) {
+        self.since.set(s.since);
+        self.spent.set(s.spent);
+        self.limit.set(s.limit);
+        self.aborted.set(s.aborted);
+        self.root.set(s.root);
+        self.free.set(s.free);
+    }
+
+    fn begin(&self, limit: Duration, spent: Duration, root: *mut mlua::ffi::lua_State) -> Saved {
+        let outer = self.save();
+        self.restore(Saved { since: Instant::now(), spent, limit, aborted: None, root, free: false });
+        outer
+    }
+
+    fn total(&self) -> Duration {
+        self.spent.get() + self.since.get().elapsed()
+    }
+
+    /// Leave time spent inside the debugger out of the count.
+    fn uncounted<R>(&self, f: impl FnOnce() -> R) -> R {
+        let start = Instant::now();
+        let out = f();
+        self.since.set(self.since.get() + start.elapsed());
+        out
+    }
+
+    fn abort(&self, why: String) -> mlua::Error {
+        self.aborted.set(Some(why.clone()));
+        fail(why)
+    }
+
+    fn check(&self) -> LResult<()> {
+        if let Some(why) = self.aborted.take() {
+            return Err(self.abort(why));
+        }
+        let limit = self.limit.get();
+        if self.total() > limit {
+            return Err(self.abort(format!("time limit of {} s reached", limit.as_secs_f32())));
+        }
+        if !self.root.get().is_null() && self.since.get().elapsed() > STUCK_LIMIT {
+            return Err(self.abort(format!(
+                "ran {} s without yielding (inside a coroutine, metamethod, or C callback)",
+                STUCK_LIMIT.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
+    fn slice_over(&self) -> bool {
+        !self.root.get().is_null() && self.since.get().elapsed() > SLICE
+    }
+
+    fn can_yield(&self, lua: &Lua) -> bool {
+        let root = self.root.get();
+        // SAFETY: `root` is the state of the thread being resumed right now.
+        !root.is_null() && lua.current_thread().state() == root && unsafe { mlua::ffi::lua_isyieldable(root) } != 0
+    }
+}
+
 struct Vm {
     lua: Lua,
-    /// Hook ticks left in the current entry.
-    ticks: Rc<Cell<u64>>,
+    guard: Rc<Guard>,
     output: Rc<RefCell<String>>,
+    /// Set by a call that has to wait for the process.
+    waiting: Rc<Cell<bool>>,
+    wrap: Function,
+    start: Function,
+}
+
+fn host_call(lua: &Lua, name: &str, args: MultiValue) -> LResult<MultiValue> {
+    let f = match lua.named_registry_value::<Option<Table>>(HOST_KEY)? {
+        Some(api) => api.raw_get::<Option<Function>>(name)?,
+        None => None,
+    };
+    f.ok_or_else(|| fail(format!("{name} is not available here")))?.call::<MultiValue>(args)
 }
 
 impl Vm {
     fn new() -> LResult<Self> {
         let lua = Lua::new();
         lua.set_memory_limit(MEMORY_LIMIT)?;
-        let ticks = Rc::new(Cell::new(0u64));
-        let left = ticks.clone();
-        lua.set_global_hook(HookTriggers::new().every_nth_instruction(TICK), move |_, _| {
-            let n = left.get();
-            if n == 0 {
-                return Err(fail("instruction limit reached"));
+        let guard = Rc::new(Guard::new());
+        let g = guard.clone();
+        lua.set_global_hook(HookTriggers::new().every_nth_instruction(TICK), move |lua, _| {
+            if g.slice_over() && g.can_yield(lua) {
+                g.check()?;
+                return Ok(VmState::Yield);
             }
-            left.set(n - 1);
+            g.check()?;
             Ok(VmState::Continue)
         })?;
-        let vm = Vm { lua, ticks, output: Rc::default() };
-        let globals = vm.lua.globals();
+        let globals = lua.globals();
         let os: Table = globals.get("os")?;
-        os.set("exit", vm.lua.create_function(|_, _: MultiValue| -> LResult<()> { Err(fail("os.exit is disabled")) })?)?;
-        let output = vm.output.clone();
-        globals.set("print", vm.lua.create_function(move |_, args: MultiValue| {
+        os.set("exit", lua.create_function(|_, _: MultiValue| -> LResult<()> { Err(fail("os.exit is disabled")) })?)?;
+        let output: Rc<RefCell<String>> = Rc::default();
+        let out = output.clone();
+        globals.set("print", lua.create_function(move |_, args: MultiValue| {
             let line = join(&args)?;
-            let mut out = output.borrow_mut();
+            let mut out = out.borrow_mut();
             if out.len() + line.len() < MAX_OUTPUT {
                 out.push_str(&line);
                 out.push('\n');
             }
             Ok(())
         })?)?;
+        let waiting: Rc<Cell<bool>> = Rc::default();
+        let (g, w) = (guard.clone(), waiting.clone());
+        let call = lua.create_function(move |lua, mut args: MultiValue| {
+            g.check()?;
+            let name = match args.pop_front() {
+                Some(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            g.free.set(args.pop_front() == Some(Value::Boolean(true)));
+            let mut values = host_call(lua, &name, args)?;
+            let wait = if w.replace(false) {
+                1
+            } else if g.slice_over() && g.free.get() {
+                2
+            } else {
+                0
+            };
+            values.push_front(Value::Integer(wait));
+            Ok(values)
+        })?;
+        let g = guard.clone();
+        let check = lua.create_function(move |_, ()| g.check())?;
+        let (wrap, start): (Function, Function) =
+            lua.load(PRELUDE).set_name(format!("={PRELUDE_NAME}")).call((call, check))?;
+        let vm = Vm { lua, guard, output, waiting, wrap, start };
         globals.set("command", vm.forward("command")?)?;
         Ok(vm)
     }
 
     /// A lasting function that calls whatever the current entry bound.
     fn forward(&self, name: &'static str) -> LResult<Function> {
-        self.lua.create_function(move |lua, args: MultiValue| {
-            let f = match lua.named_registry_value::<Option<Table>>(HOST_KEY)? {
-                Some(api) => api.raw_get::<Option<Function>>(name)?,
-                None => None,
-            };
-            f.ok_or_else(|| fail(format!("{name} is not available here")))?.call::<MultiValue>(args)
-        })
+        self.wrap.call(name)
     }
 
     fn invoke<'env, R>(
         &self,
-        budget: u64,
+        limit: Duration,
         binder: impl for<'s> FnOnce(&'s Scope<'s, 'env>, &Table) -> LResult<()>,
         body: impl FnOnce(&Lua) -> LResult<R>,
     ) -> LResult<R> {
-        let outer: Option<Table> = self.lua.named_registry_value(HOST_KEY)?;
-        let outer_ticks = self.ticks.replace(budget / u64::from(TICK));
-        let result = self.lua.scope(|scope| {
+        self.invoke_in(limit, Duration::ZERO, std::ptr::null_mut(), binder, body).0
+    }
+
+    /// Also returns the active time used so far.
+    fn invoke_in<'env, R>(
+        &self,
+        limit: Duration,
+        spent: Duration,
+        root: *mut mlua::ffi::lua_State,
+        binder: impl for<'s> FnOnce(&'s Scope<'s, 'env>, &Table) -> LResult<()>,
+        body: impl FnOnce(&Lua) -> LResult<R>,
+    ) -> (LResult<R>, Duration) {
+        let outer: Option<Table> = match self.lua.named_registry_value(HOST_KEY) {
+            Ok(t) => t,
+            Err(e) => return (Err(e), spent),
+        };
+        let saved = self.guard.begin(limit, spent, root);
+        let mut result = self.lua.scope(|scope| {
             let api = self.lua.create_table()?;
             binder(scope, &api)?;
             self.lua.set_named_registry_value(HOST_KEY, api)?;
             body(&self.lua)
         });
-        self.ticks.set(outer_ticks);
-        self.lua.set_named_registry_value(HOST_KEY, outer)?;
-        result
+        if let Some(why) = self.guard.aborted.take() {
+            result = Err(fail(why));
+        }
+        let total = self.guard.total();
+        self.guard.restore(saved);
+        if let Err(e) = self.lua.set_named_registry_value(HOST_KEY, outer) {
+            result = Err(e);
+        }
+        (result, total)
     }
 
-    /// Run a chunk. The reply is what it printed, then what it returned.
-    fn exec<'env>(
-        &self,
-        budget: u64,
-        binder: impl for<'s> FnOnce(&'s Scope<'s, 'env>, &Table) -> LResult<()>,
-        body: impl FnOnce(&Lua) -> LResult<MultiValue>,
-    ) -> LResult<String> {
-        self.output.borrow_mut().clear();
-        let result = self.invoke(budget, binder, |lua| {
-            let values = body(lua)?;
-            if values.is_empty() { Ok(None) } else { join(&values).map(Some) }
-        });
+    fn finish(&self, values: Option<String>) -> String {
         let mut out = std::mem::take(&mut *self.output.borrow_mut());
-        match result? {
+        match values {
             Some(values) => out.push_str(&values),
             None => {
                 if out.ends_with('\n') {
@@ -227,8 +412,25 @@ impl Vm {
                 }
             }
         }
-        Ok(out)
+        out
     }
+
+    /// Run a chunk. The reply is what it printed, then what it returned.
+    fn exec<'env>(
+        &self,
+        limit: Duration,
+        binder: impl for<'s> FnOnce(&'s Scope<'s, 'env>, &Table) -> LResult<()>,
+        body: impl FnOnce(&Lua) -> LResult<MultiValue>,
+    ) -> LResult<String> {
+        self.output.borrow_mut().clear();
+        let result = self.invoke(limit, binder, |lua| returned(&body(lua)?));
+        let out = self.finish(result.as_ref().ok().cloned().flatten());
+        result.map(|_| out)
+    }
+}
+
+fn returned(values: &MultiValue) -> LResult<Option<String>> {
+    if values.is_empty() { Ok(None) } else { join(values).map(Some) }
 }
 
 struct Callback {
@@ -243,7 +445,13 @@ struct Callback {
 /// Script state of one debugger.
 #[derive(Default)]
 pub(crate) struct Host {
+    /// Before `vm`, so the suspended coroutine is dropped first.
+    job: RefCell<Option<Job>>,
     vm: RefCell<Option<Rc<Vm>>>,
+    /// Run scripts in slices that the window drives.
+    cooperative: Cell<bool>,
+    pending: Cell<Option<Wait>>,
+    limit: Cell<Option<Duration>>,
     callbacks: RefCell<Vec<Callback>>,
     active: Cell<bool>,
     in_callback: Cell<bool>,
@@ -300,29 +508,94 @@ impl Host {
         Ok(vm)
     }
 
+    fn script_limit(&self) -> Duration {
+        self.limit.get().unwrap_or(SCRIPT_LIMIT)
+    }
+
+    fn callback_limit(&self) -> Duration {
+        self.limit.get().unwrap_or(CALLBACK_LIMIT).min(CALLBACK_LIMIT)
+    }
+
     fn exec(&self, dbg: &Debugger, source: &str, name: &str, path: Option<&Path>, args: &[String]) -> Result<String> {
+        let vm = self.vm().map_err(lua_err)?;
+        let chunk = prepare(&vm.lua, source, name, path, args).map_err(lua_err)?;
+        if self.cooperative.get() {
+            let thread = vm.lua.create_thread(chunk).map_err(lua_err)?;
+            vm.start.call::<()>(thread.clone()).map_err(lua_err)?;
+            vm.output.borrow_mut().clear();
+            let first: MultiValue = args.iter().map(|a| vm_string(&vm, a.clone())).collect::<LResult<_>>().map_err(lua_err)?;
+            let mut job = Job { thread, vm, spent: Duration::ZERO, wait: None, started: Instant::now(), left: None };
+            return match self.drive(dbg, &mut job, first) {
+                Some(done) => done,
+                None => {
+                    *self.job.borrow_mut() = Some(job);
+                    Ok("lua script running".into())
+                }
+            };
+        }
         let _active = Flag::set(&self.active);
         let _blocking = Blocking(dbg, dbg.blocking());
         dbg.set_blocking(true);
-        let vm = self.vm().map_err(lua_err)?;
-        vm.exec(SCRIPT_BUDGET, |scope, api| self.bind_api(dbg, scope, api), |lua| {
-            let chunk = match path {
-                Some(path) => {
-                    let chunk = load(lua, source, name)?;
-                    add_search_path(lua, path)?;
-                    let arg = lua.create_sequence_from(args.iter().map(String::as_str))?;
-                    arg.raw_set(0, path.to_string_lossy().into_owned())?;
-                    lua.globals().set("arg", arg)?;
-                    chunk
+        vm.exec(self.script_limit(), |scope, api| self.bind_api(dbg, &vm, scope, api), |_| chunk.call::<MultiValue>(mlua::Variadic::from_iter(args.iter().cloned())))
+            .map_err(lua_err)
+    }
+
+    /// Advance a window script. `Some` when it has ended.
+    fn drive(&self, dbg: &Debugger, job: &mut Job, mut args: MultiValue) -> Option<Result<String>> {
+        let _active = Flag::set(&self.active);
+        let slice = Instant::now();
+        let vm = job.vm.clone();
+        // Gaps between computing slices count, so a slow window does not stretch the limit.
+        if let Some(left) = job.left.take() {
+            job.spent += left.elapsed();
+        }
+        loop {
+            if let Some(wait) = job.wait {
+                let stop = match poll_stop(dbg) {
+                    Ok(Some(stop)) => stop,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        halt(dbg);
+                        return Some(Err(err(format!("lua: {e}"))));
+                    }
+                };
+                job.wait = None;
+                let value = match wait {
+                    Wait::Text => vm_string(&vm, crate::command::fmt_stop(dbg, &stop)),
+                    Wait::Table => stop_table(&vm.lua, &stop).map(Value::Table),
+                };
+                match value {
+                    Ok(v) => args = MultiValue::from_vec(vec![v]),
+                    Err(e) => return Some(Err(lua_err(e))),
                 }
-                None => match load(lua, &format!("return {source}"), name) {
-                    Ok(chunk) => chunk,
-                    Err(_) => load(lua, source, name)?,
-                },
-            };
-            chunk.call::<MultiValue>(mlua::Variadic::from_iter(args.iter().cloned()))
-        })
-        .map_err(lua_err)
+            }
+            if slice.elapsed() > SLICE && job.spent > Duration::ZERO {
+                // Keep a reply that has not been delivered yet.
+                if args.is_empty() {
+                    job.left = Some(Instant::now());
+                    return None;
+                }
+            }
+            self.pending.set(None);
+            let input = std::mem::take(&mut args);
+            let (result, spent) = vm.invoke_in(self.script_limit(), job.spent, job.thread.state(), |scope, api| self.bind_api(dbg, &vm, scope, api), |_| {
+                let values = job.thread.resume::<MultiValue>(input)?;
+                if job.thread.is_resumable() { Ok(None) } else { returned(&values).map(Some) }
+            });
+            job.spent = spent;
+            job.wait = self.pending.take();
+            vm.waiting.set(false);
+            match result {
+                Ok(Some(values)) => return Some(Ok(vm.finish(values))),
+                Ok(None) => {}
+                Err(e) => {
+                    if job.wait.is_some() {
+                        halt(dbg);
+                    }
+                    return Some(Err(lua_err(e)));
+                }
+            }
+        }
     }
 
     fn reset(&self, dbg: &Debugger) {
@@ -380,7 +653,7 @@ impl Host {
                 let _active = Flag::set(&self.active);
                 let _inside = Flag::set(&self.in_callback);
                 let outer = vm.output.take();
-                let result = vm.invoke(CALLBACK_BUDGET, |scope, api| self.bind_api(dbg, scope, api), |lua| {
+                let result = vm.invoke(self.callback_limit(), |scope, api| self.bind_api(dbg, &vm, scope, api), |lua| {
                     let hit = stop_table(lua, stop)?;
                     hit.raw_set("hits", hits)?;
                     let value: Value = func?.call(hit)?;
@@ -405,6 +678,103 @@ impl Host {
         dbg.script_continue()?;
         Ok(true)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Wait {
+    Text,
+    Table,
+}
+
+/// A script the window runs a slice at a time.
+struct Job {
+    thread: Thread,
+    vm: Rc<Vm>,
+    spent: Duration,
+    wait: Option<Wait>,
+    started: Instant,
+    /// When a computing script last handed back to the window.
+    left: Option<Instant>,
+}
+
+fn vm_string(vm: &Vm, text: String) -> LResult<Value> {
+    vm.lua.create_string(text).map(Value::String)
+}
+
+fn prepare(lua: &Lua, source: &str, name: &str, path: Option<&Path>, args: &[String]) -> LResult<Function> {
+    let Some(path) = path else {
+        return load(lua, &format!("return {source}"), name).or_else(|_| load(lua, source, name));
+    };
+    let chunk = load(lua, source, name)?;
+    add_search_path(lua, path)?;
+    let arg = lua.create_sequence_from(args.iter().map(String::as_str))?;
+    arg.raw_set(0, path.to_string_lossy().into_owned())?;
+    lua.globals().set("arg", arg)?;
+    Ok(chunk)
+}
+
+fn busy(dbg: &Debugger) -> bool {
+    dbg.is_running() || dbg.animating()
+}
+
+fn poll_stop(dbg: &Debugger) -> Result<Option<StopInfo>> {
+    let start = Instant::now();
+    loop {
+        if let Some(stop) = dbg.poll()? {
+            if !(dbg.animating() && stop.reason == StopReason::Step) {
+                return Ok(Some(stop));
+            }
+        } else if !busy(dbg) {
+            return dbg.stop().map(Some).ok_or_else(|| err("not running"));
+        }
+        if start.elapsed() > Duration::from_millis(5) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Stop the process a script left running.
+fn halt(dbg: &Debugger) {
+    dbg.script_halt();
+}
+
+/// Make `lua` commands return while a script is still going. The caller then
+/// drives it with [`poll`] and may end it with [`interrupt`].
+pub fn set_cooperative(dbg: &Debugger) {
+    dbg.script().cooperative.set(true);
+}
+
+/// How long the driven script has run and whether it waits for the process.
+pub fn running(dbg: &Debugger) -> Option<(Duration, bool)> {
+    dbg.script().job.borrow().as_ref().map(|job| (job.started.elapsed(), job.wait.is_some()))
+}
+
+/// What the driven script has printed so far.
+pub fn output(dbg: &Debugger) -> String {
+    dbg.script().job.borrow().as_ref().map(|job| job.vm.output.borrow().clone()).unwrap_or_default()
+}
+
+/// Advance the driven script. `Some` with its result when it ends.
+pub fn poll(dbg: &Debugger) -> Option<Result<String>> {
+    let host = dbg.script();
+    let mut job = host.job.take()?;
+    let done = host.drive(dbg, &mut job, MultiValue::new());
+    if done.is_none() {
+        *host.job.borrow_mut() = Some(job);
+    }
+    done
+}
+
+/// End the driven script and pause the process if the script was waiting on it.
+pub fn interrupt(dbg: &Debugger) -> String {
+    let host = dbg.script();
+    let Some(job) = host.job.take() else { return String::new() };
+    if job.wait.is_some() {
+        halt(dbg);
+    }
+    dbg.log_line("lua: interrupted".into());
+    job.vm.finish(Some("lua: interrupted".into()))
 }
 
 fn add_search_path(lua: &Lua, path: &Path) -> LResult<()> {
@@ -577,15 +947,36 @@ impl Host {
         Ok(())
     }
 
-    fn bind_api<'s>(&'s self, dbg: &'s Debugger, scope: &'s Scope<'s, '_>, api: &Table) -> LResult<()> {
+    /// True when the call should wait for the process without yielding.
+    fn defer(&self, vm: &Vm, wait: Wait) -> LResult<bool> {
+        if vm.guard.root.get().is_null() {
+            return Ok(false);
+        }
+        if !vm.guard.free.get() {
+            return Err(fail("cannot wait for the process inside a coroutine, metamethod, or C callback"));
+        }
+        self.pending.set(Some(wait));
+        vm.waiting.set(true);
+        Ok(true)
+    }
+
+    fn bind_api<'s>(&'s self, dbg: &'s Debugger, vm: &'s Vm, scope: &'s Scope<'s, '_>, api: &Table) -> LResult<()> {
         macro_rules! def {
             ($name:expr, |$lua:pat_param $(, $arg:ident : $ty:ty)*| $body:expr) => {
                 bind(scope, api, $name, move |$lua, ($($arg,)*): ($($ty,)*)| $body)?;
             };
         }
-        let resume = move |lua: &Lua, how: Resume| -> LResult<Table> {
-            dbg.begin(how).map_err(fail)?;
-            stop_table(lua, &dbg.wait().map_err(fail)?)
+        let resume = move |lua: &Lua, how: Resume| -> LResult<Option<Table>> {
+            let deferred = self.defer(vm, Wait::Table)?;
+            if let Err(e) = dbg.begin(how) {
+                self.pending.set(None);
+                vm.waiting.set(false);
+                return Err(fail(e));
+            }
+            if deferred {
+                return Ok(None);
+            }
+            stop_table(lua, &vm.guard.uncounted(|| dbg.wait()).map_err(fail)?).map(Some)
         };
 
         def!("command", |_, line: String| {
@@ -597,7 +988,15 @@ impl Host {
                     return Err(fail(format!("{word} is not allowed in a breakpoint callback")));
                 }
             }
-            dbg.command(&line).map_err(fail)
+            let idle = !busy(dbg);
+            let text = vm.guard.uncounted(|| dbg.command(&line)).map_err(fail)?;
+            if idle && busy(dbg) {
+                if let Err(e) = self.defer(vm, Wait::Text) {
+                    halt(dbg);
+                    return Err(e);
+                }
+            }
+            Ok(text)
         });
         bind(scope, api, "log", move |_, args: MultiValue| {
             dbg.log_line(join(&args)?);
@@ -765,8 +1164,62 @@ mod tests {
     #[test]
     fn a_runaway_loop_is_stopped() {
         let vm = Vm::new().unwrap();
-        let e = vm.exec(1_000_000, |_, _| Ok(()), |lua| load(lua, "while true do end", "=lua")?.call(())).unwrap_err();
-        assert!(lua_err(e).to_string().contains("instruction limit"));
+        for source in [
+            "while true do end",
+            "while true do pcall(function() while true do end end) end",
+            "while true do xpcall(function() while true do end end, function(e) return e end) end",
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+            "while true do pcall(coroutine.wrap(function() while true do end end)) end",
+        ] {
+            let start = Instant::now();
+            let e = vm.exec(Duration::from_millis(50), |_, _| Ok(()), |lua| load(lua, source, "=lua")?.call(())).unwrap_err();
+            assert!(lua_err(e).to_string().contains("time limit"), "{source}");
+            assert!(start.elapsed() < Duration::from_secs(5), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_nested_call_keeps_the_outer_call_yieldable() {
+        let vm = Vm::new().unwrap();
+        vm.guard.free.set(true);
+        vm.invoke(CALLBACK_LIMIT, |scope, api| bind(scope, api, "command", |_, ()| Ok(())), |lua| {
+            lua.load("command()").exec()
+        })
+        .unwrap();
+        assert!(vm.guard.free.get());
+    }
+
+    fn drive_all(dbg: &Debugger) -> Result<String> {
+        let start = Instant::now();
+        loop {
+            if let Some(done) = poll(dbg) {
+                return done;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn driven_scripts_yield_and_can_be_interrupted() {
+        let dbg = Debugger::new();
+        set_cooperative(&dbg);
+        assert_eq!(dbg.command("lua -e 1 + 1").unwrap(), "2");
+        assert!(running(&dbg).is_none());
+        dbg.command("lua -e print('going') while true do end").unwrap();
+        assert_eq!(running(&dbg).map(|r| r.1), Some(false));
+        assert!(poll(&dbg).is_none());
+        assert_eq!(output(&dbg), "going\n");
+        assert!(dbg.command("lua -e 1").is_err());
+        assert_eq!(interrupt(&dbg), "going\nlua: interrupted");
+        assert!(running(&dbg).is_none());
+
+        dbg.command("lua -e local t = os.clock() while os.clock() - t < 0.1 do end return 'done'").unwrap();
+        assert_eq!(drive_all(&dbg).unwrap(), "done");
+        dbg.script().limit.set(Some(Duration::from_millis(400)));
+        let out = dbg.command("lua -e while true do pcall(function() while true do end end) end");
+        let out = if running(&dbg).is_some() { drive_all(&dbg) } else { out };
+        assert!(out.unwrap_err().to_string().contains("time limit"));
+        assert!(dbg.command("lua -e do coroutine.yield() end").unwrap_err().to_string().contains("outside a coroutine"));
     }
 
     #[test]
@@ -794,6 +1247,7 @@ mod live {
     /// Single-threaded, with fixed labels around the call, so the tests do
     /// not depend on compiler output or on thread start-up timing.
     const FIXTURE: &str = r#"
+#include <pthread.h>
 #include <stdint.h>
 #include <unistd.h>
 volatile uint32_t box = 0x11223344;
@@ -802,7 +1256,10 @@ const char tag[] = "oliverdbg-unique-string";
 __attribute__((noinline)) void hit(void) { box += 1; }
 __attribute__((noinline)) void wide(void) { marker += 1; }
 __attribute__((noinline)) void leaf(void) { marker += 2; }
-int main(void) {
+static void *idle(void *p) { for (;;) pause(); return p; }
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) { pthread_t t; pthread_create(&t, 0, idle, 0); usleep(200000); }
     (void)*(volatile const char *)tag;
     leaf();
     wide();
@@ -827,7 +1284,7 @@ int main(void) {
         let bin = PathBuf::from(env!("OUT_DIR")).join(format!("lua-{name}"));
         let src = bin.with_extension("c");
         std::fs::write(&src, FIXTURE).unwrap();
-        let status = std::process::Command::new("gcc").args(["-O0", "-o"]).arg(&bin).arg(&src).status().unwrap();
+        let status = std::process::Command::new("gcc").args(["-O0", "-pthread", "-o"]).arg(&bin).arg(&src).status().unwrap();
         let _ = std::fs::remove_file(&src);
         assert!(status.success());
         let dbg = Debugger::new();
@@ -940,6 +1397,77 @@ int main(void) {
             local stop = dbg.step_over()
             assert(seen == 8 and stop.rip == dbg.symbol("after_call") and stop.reason == "step")
         "#);
+    }
+
+    fn drive_until_done(dbg: &Debugger) -> Result<String> {
+        let start = Instant::now();
+        loop {
+            if let Some(done) = poll(dbg) {
+                return done;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn driven_scripts_wait_for_the_process() {
+        let live = launched();
+        let dbg = &live.0;
+        set_cooperative(dbg);
+        for line in ["lua -e command('g')", "lua -e dbg.run()"] {
+dbg.command(line).unwrap();
+            assert_eq!(running(dbg).map(|r| r.1), Some(true));
+            assert!(dbg.is_running());
+            assert!(poll(dbg).is_none());
+            assert_eq!(interrupt(dbg), "lua: interrupted");
+            assert!(!dbg.is_running());
+        }
+        let start = |src: &str| {
+            let out = exec(dbg, src);
+            if running(dbg).is_some() { drive_until_done(dbg).unwrap() } else { out }
+        };
+        let out = start(r#"
+            n = 0
+            dbg.breakpoint("hit", function(hit) n = n + 1; return n == 3 end)
+            local ok, text = pcall(command, "g")
+            assert(ok and text:find("breakpoint"), text)
+            for _ = 1, 20 do assert(dbg.step().reason == "step") end
+            command("ai 5")
+            local co = coroutine.wrap(function() return pcall(command, "g") end)
+            assert(not co())
+            return n
+        "#);
+        assert_eq!(out, "3");
+        assert!(!dbg.is_running());
+
+        // A runaway callback stops the process.
+        start("dbg.breakpoint('hit', function() while true do end end)");
+        dbg.script().limit.set(Some(Duration::from_millis(200)));
+        dbg.begin(Resume::Continue).unwrap();
+        let stop = dbg.wait().unwrap();
+        assert_eq!(stop.rip, dbg.symbol("hit").unwrap());
+        assert!(dbg.log().iter().any(|l| l.contains("time limit") && l.contains("callback")));
+    }
+
+    #[test]
+    fn interrupting_leaves_other_threads_runnable() {
+        let live = launched();
+        let dbg = &live.0;
+        dbg.kill().unwrap();
+        dbg.launch(&live.1, &["thread".into()]).unwrap();
+        exec(dbg, "dbg.run_to('hit')");
+        assert_eq!(dbg.threads().len(), 2);
+        set_cooperative(dbg);
+        for _ in 0..3 {
+            dbg.command("lua -e command('g')").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(poll(dbg).is_none());
+            interrupt(dbg);
+            assert!(!dbg.is_running());
+        }
+        let out = exec(dbg, "return dbg.run_to('hit').reason");
+        let out = if running(dbg).is_some() { drive_until_done(dbg).unwrap() } else { out };
+        assert_eq!(out, "step");
     }
 
     #[test]

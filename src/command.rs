@@ -1042,7 +1042,7 @@ fn cmd_session(dbg: &Debugger, args: &[String]) -> Result<String> {
     }
 }
 
-fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
+pub(crate) fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
     let why = match &stop.reason {
         StopReason::Entry => "entry".to_string(),
         StopReason::Breakpoint { addr, kind } => format!("{kind} breakpoint {addr:#x}"),

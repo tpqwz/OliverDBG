@@ -1074,6 +1074,7 @@ impl App {
             cmd_draft: String::new(),
             prefs,
         };
+        oliverdbg::lua::set_cooperative(&app.dbg);
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
             let mut line = format!("launch {}", quote_arg(path));
@@ -1154,6 +1155,9 @@ impl App {
         let line = line.trim();
         if line.is_empty() {
             return String::new();
+        }
+        if oliverdbg::lua::running(&self.dbg).is_some() {
+            return self.cmd_during_script(line);
         }
         if self.cmd_history.last().map(String::as_str) != Some(line) {
             self.cmd_history.push(line.to_string());
@@ -1490,8 +1494,65 @@ impl App {
         }
     }
 
+    fn cmd_during_script(&mut self, line: &str) -> String {
+        let word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match word.as_str() {
+            "pause" | "break" => self.stop_script(),
+            // The hex pane asks for this on every frame.
+            "dump" | "eval" | "complete" => return self.dbg.command(line).unwrap_or_else(|e| e.to_string()),
+            _ => "a Lua script is running. Esc stops it".into(),
+        }
+    }
+
+    fn script_ended(&mut self, text: String) {
+        self.output = text;
+        if self.dbg.is_running() {
+            self.status = "running".into();
+        } else if let Some(stop) = self.dbg.stop() {
+            self.note_stop(&stop);
+        } else {
+            self.status = "no process".into();
+        }
+    }
+
+    fn stop_script(&mut self) -> String {
+        let text = oliverdbg::lua::interrupt(&self.dbg);
+        self.script_ended(text.clone());
+        text
+    }
+
+    fn script_bar(&mut self, ui: &mut egui::Ui) {
+        let Some((time, waiting)) = oliverdbg::lua::running(&self.dbg) else { return };
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let what = if waiting { "waiting for the process" } else { "running" };
+            ui.label(format!("Lua script {what} ({:.1} s)", time.as_secs_f32()));
+            if ui.button("Stop script (Esc)").clicked() {
+                self.stop_script();
+            }
+        });
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.take_decompile();
+        if oliverdbg::lua::running(&self.dbg).is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) || i.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
+                self.stop_script();
+            } else if let Some(done) = oliverdbg::lua::poll(&self.dbg) {
+                self.script_ended(done.unwrap_or_else(|e| e.to_string()));
+            } else {
+                let printed = oliverdbg::lua::output(&self.dbg);
+                if !printed.is_empty() {
+                    self.output = printed;
+                }
+                if self.dbg.is_running() {
+                    self.status = "running".into();
+                    let _ = self.dbg.apply_freezes();
+                }
+                ctx.request_repaint_after(Duration::from_millis(10));
+                return;
+            }
+        }
         let decompiling = self.dec_job.is_some();
         if self.dbg.is_running() && !decompiling {
             match self.dbg.poll() {
@@ -1884,7 +1945,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let _ctx = CtxGuard::set(ui.ctx());
-        egui::Panel::top("bar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::top("bar").show(ui, |ui| {
+            self.toolbar(ui);
+            self.script_bar(ui);
+        });
         egui::Panel::bottom("cmd").show(ui, |ui| self.bottom(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Disasm]));

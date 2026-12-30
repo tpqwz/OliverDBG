@@ -1306,6 +1306,30 @@ impl Debugger {
             .is_some_and(|addr| g.bps.iter().any(|bp| bp.addr == addr && !bp.temporary))
     }
 
+    /// Pause the process an interrupted script was waiting for.
+    pub(crate) fn script_halt(&self) {
+        let mut g = self.inner.borrow_mut();
+        g.animate_left = 0;
+        g.animate_over = false;
+        if !g.running {
+            return;
+        }
+        // Signal one thread. `settle` stops the rest, and a second SIGSTOP
+        // would stay queued and stop the next resume.
+        let Ok(t) = g.tgt() else { return };
+        let current = t.current();
+        let tid = if t.is_running(current) { Some(current) } else { t.thread_ids().into_iter().find(|id| t.is_running(*id)) };
+        if let Some(tid) = tid {
+            let _ = t.interrupt_one(tid);
+        }
+        if let Ok(stop) = g.wait_loop() {
+            if matches!(stop.reason, StopReason::Signal { signo: libc::SIGSTOP, .. }) {
+                g.pending_signal = None;
+                g.trace_left = 0;
+            }
+        }
+    }
+
     /// Carry on with the run a script callback interrupted.
     pub(crate) fn script_continue(&self) -> Result<()> {
         let mut g = self.inner.borrow_mut();
