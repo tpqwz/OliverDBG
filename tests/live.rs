@@ -32,6 +32,10 @@ fn crash_bin() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("crash")
 }
 
+fn cxx_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("cxx")
+}
+
 fn u32_at(dbg: &Debugger, addr: u64) -> u32 {
     let b = dbg.read_mem(addr, 4).expect("read");
     u32::from_le_bytes(b.try_into().unwrap())
@@ -4405,4 +4409,40 @@ fn listing_shows_the_main_module_and_an_offset() {
     let form = format!("{}+{off:#x}", module.short());
     let again = dbg.command(&format!("eval {form}")).expect("eval module+offset");
     assert_eq!(dbg.eval(&form).expect("module+offset"), main, "{again}");
+}
+
+#[test]
+fn cxx_names_and_listing_show_the_demangled_signature() {
+    let dbg = fresh();
+    let stop = dbg.launch(&cxx_bin(), &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    let add = dbg.symbol("oliver_add").expect("oliver_add");
+    assert_eq!(dbg.eval("oliver_add").expect("eval oliver_add"), add);
+    assert_eq!(dbg.eval("_Z10oliver_addii").expect("eval mangled"), add);
+    let names = dbg.command("names oliver_add").expect("names");
+    assert!(
+        names.contains("oliver_add(int, int)"),
+        "names should show the demangled signature:\n{names}"
+    );
+    assert!(
+        !names.lines().any(|line| line.split_whitespace().last() == Some("_Z10oliver_addii")),
+        "names still listed only the mangled symbol:\n{names}"
+    );
+    let hit = run_until(&dbg, add);
+    assert_eq!(hit.rip, add, "{hit:?}");
+    let listing = dbg.command("u oliver_add 6").expect("u");
+    assert!(
+        listing.contains("oliver_add(int, int)"),
+        "listing should show the demangled signature:\n{listing}"
+    );
+    assert!(
+        !listing.contains("_Z10oliver_addii"),
+        "listing still showed the mangled name:\n{listing}"
+    );
+    let callstack = dbg.command("k").expect("k");
+    assert!(
+        callstack.contains("oliver_add(int, int)"),
+        "call stack should show the demangled name:\n{callstack}"
+    );
 }

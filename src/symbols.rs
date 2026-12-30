@@ -8,6 +8,8 @@ use std::path::Path;
 pub struct Sym {
     pub addr: u64,
     pub name: String,
+    /// ELF symbol name before demangling. Empty when it is the same as `name`.
+    pub raw: String,
     pub size: u64,
 }
 
@@ -166,7 +168,7 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
         }
     }
     syms.sort_by_key(|s| s.addr);
-    syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+    syms.dedup_by(|a, b| a.addr == b.addr && a.raw == b.raw && a.name == b.name);
     (syms, jump_slots(&obj, bias), lines, bias)
 }
 
@@ -191,15 +193,46 @@ fn push_syms<'a>(syms: &mut Vec<Sym>, table: impl Iterator<Item = object::Symbol
         if sym.address() == 0 && addr == bias {
             continue;
         }
-        let demangled = rustc_demangle::try_demangle(name)
-            .map(|d| d.to_string())
-            .unwrap_or_else(|_| name.to_string());
+        let demangled = demangle_name(name);
+        let raw = if demangled == name { String::new() } else { name.to_string() };
         syms.push(Sym {
             addr,
             name: demangled,
+            raw,
             size: sym.size(),
         });
     }
+}
+
+/// Rust names first, then Itanium C++ names that start with `_Z`.
+/// A name that neither demangler accepts stays as it is.
+pub fn demangle_name(name: &str) -> String {
+    if let Ok(demangled) = rustc_demangle::try_demangle(name) {
+        return demangled.to_string();
+    }
+    let mangled = name.split('@').next().unwrap_or(name);
+    if mangled.starts_with("_Z") {
+        if let Ok(parsed) = cpp_demangle::Symbol::new(mangled) {
+            if let Ok(demangled) = parsed.demangle() {
+                if !demangled.is_empty() {
+                    return demangled;
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
+pub fn name_matches(sym: &Sym, query: &str) -> bool {
+    if sym.name == query || (!sym.raw.is_empty() && sym.raw == query) {
+        return true;
+    }
+    if let Some((ident, _)) = sym.name.split_once('(') {
+        if ident == query {
+            return true;
+        }
+    }
+    false
 }
 
 fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBuf> {
@@ -545,7 +578,7 @@ fn same_inode(left: &Path, right: &Path) -> bool {
 
 pub fn find_name(mods: &[Module], name: &str) -> Option<u64> {
     for m in mods {
-        if let Some(s) = m.symbols.iter().find(|s| s.name == name) {
+        if let Some(s) = m.symbols.iter().find(|s| name_matches(s, name)) {
             return Some(s.addr);
         }
     }
@@ -808,5 +841,41 @@ mod tests {
         let bias = 0x7f00_0000u64;
         let moved = super::init_array_addrs(&path, bias);
         assert_eq!(moved, vec![bias + vaddr], "{moved:#x?}");
+    }
+
+    #[test]
+    fn rust_and_cxx_names_demangle_and_unknown_names_stay() {
+        assert_eq!(super::demangle_name("main"), "main");
+        assert_eq!(super::demangle_name("_Znotreal"), "_Znotreal");
+        assert_eq!(super::demangle_name("_Z10oliver_addii"), "oliver_add(int, int)");
+        let rust = super::demangle_name("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
+        assert!(rust.contains("drop_in_place"), "{rust}");
+        assert!(!rust.starts_with("_Z"), "{rust}");
+    }
+
+    #[test]
+    fn cxx_fixture_stores_the_demangled_oliver_add() {
+        use object::{Object, ObjectSymbol};
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("cxx");
+        let data = std::fs::read(&path).expect("cxx");
+        let obj = object::File::parse(&*data).expect("parse");
+        let mangled = obj
+            .symbols()
+            .find_map(|sym| {
+                let name = sym.name().ok()?;
+                (name == "_Z10oliver_addii").then_some(name.to_string())
+            })
+            .expect("mangled oliver_add");
+        assert_eq!(super::demangle_name(&mangled), "oliver_add(int, int)");
+        let mut syms = super::syms_of(&obj, 0);
+        let add = syms
+            .iter()
+            .find(|sym| super::name_matches(sym, "oliver_add") || super::name_matches(sym, &mangled))
+            .expect("loaded oliver_add");
+        assert_eq!(add.name, "oliver_add(int, int)");
+        assert_eq!(add.raw, mangled);
+        assert!(super::name_matches(add, "oliver_add(int, int)"));
+        syms.retain(|sym| super::name_matches(sym, "main"));
+        assert!(syms.iter().any(|sym| sym.name == "main"), "{syms:?}");
     }
 }

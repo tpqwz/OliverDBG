@@ -2473,7 +2473,10 @@ impl Inner {
                 if sym.name.is_empty() {
                     continue;
                 }
-                if !filter.is_empty() && !sym.name.to_ascii_lowercase().contains(&filter) {
+                if !filter.is_empty()
+                    && !sym.name.to_ascii_lowercase().contains(&filter)
+                    && (sym.raw.is_empty() || !sym.raw.to_ascii_lowercase().contains(&filter))
+                {
                     continue;
                 }
                 rows.push(NameInfo {
@@ -5851,7 +5854,11 @@ impl Inner {
                 .find(|m| m.contains(addr))
                 .ok_or_else(|| err("address is not in a module"))?;
             (module.name.clone(), format!("{}\n{query}", module.name))
-        } else if let Some(module) = self.modules.iter().find(|module| module.symbols.iter().any(|sym| sym.name == query)) {
+        } else if let Some(module) = self
+            .modules
+            .iter()
+            .find(|module| module.symbols.iter().any(|sym| symbols::name_matches(sym, query)))
+        {
             (module.name.clone(), format!("{}\n{query}", module.name))
         } else {
             return Err(err(format!("no symbol {query}")));
@@ -5888,7 +5895,9 @@ impl Inner {
         if let Some(addr) = parse_user_hex(query) {
             return Some(addr);
         }
-        self.modules.iter().find_map(|m| m.symbols.iter().find(|s| s.name == query).map(|s| s.addr))
+        self.modules
+            .iter()
+            .find_map(|m| m.symbols.iter().find(|s| symbols::name_matches(s, query)).map(|s| s.addr))
     }
 
     fn clear_trace_filter(&mut self) {
