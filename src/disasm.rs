@@ -274,6 +274,8 @@ pub struct Decoded {
     pub text: String,
     pub flow: Flow,
     pub target: Option<u64>,
+    /// RIP-relative memory address, the usual x86_64 data reference.
+    pub mem: Option<u64>,
     pub next: u64,
 }
 
@@ -344,6 +346,7 @@ fn as_bytes(addr: u64, raw: &[u8]) -> Decoded {
         text: format!("db {text}"),
         flow: Flow::Other,
         target: None,
+        mem: None,
         next: addr.wrapping_add(raw.len().max(1) as u64),
     }
 }
@@ -637,6 +640,11 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
             }
             _ => None,
         };
+        let mem = if instr.is_ip_rel_memory_operand() {
+            Some(instr.ip_rel_memory_address())
+        } else {
+            None
+        };
         let len = instr.len();
         let start = instr.ip() as usize - ip as usize;
         let raw = if start + len <= bytes.len() {
@@ -652,6 +660,7 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
             text,
             flow,
             target,
+            mem,
             next,
         });
     }
@@ -698,6 +707,17 @@ mod tests {
         assert_eq!(show(&[0xe8, 0x00, 0x00, 0x00, 0x00]), "call 0000000000001005h");
         assert_eq!(show(&[0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00]), "lea rax,[1007h]");
         assert_eq!(show(&[0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00]), "mov [1007h],rax");
+    }
+
+    #[test]
+    fn rip_relative_lea_and_load_report_the_data_address() {
+        let lea = disassemble(&[0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00], 0x1000, 1, 64);
+        assert_eq!(lea[0].mem, Some(0x1007));
+        assert_eq!(lea[0].target, None);
+        let load = disassemble(&[0x8b, 0x05, 0x10, 0x00, 0x00, 0x00], 0x2000, 1, 64);
+        assert_eq!(load[0].mem, Some(0x2016));
+        let plain = disassemble(&[0x90], 0x1000, 1, 64);
+        assert_eq!(plain[0].mem, None);
     }
 
     use super::*;

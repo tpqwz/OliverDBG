@@ -1394,7 +1394,8 @@ findseq <insn> ; <insn>    instructions in order. one invalid byte may sit betwe
 findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import
 find <text>
-xref <expr> | analyze
+xref <expr>                callers, jumps, and RIP-relative data references
+analyze                    functions, xrefs, and referenced strings
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
 nextscan <mode> [value] [hi] | scanlist
 freeze <expr> [len] | unfreeze <expr> | freezes

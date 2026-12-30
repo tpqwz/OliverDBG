@@ -12,6 +12,10 @@ fn stripped() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("stripped")
 }
 
+fn xrefstr() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("xrefstr")
+}
+
 fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
 }
@@ -254,6 +258,38 @@ fn pointer_and_string_and_xref() {
     assert!(dbg.strings().iter().any(|(_, s)| s.contains("oliverdbg-unique-string")));
     let xs = dbg.xrefs(hit);
     assert!(!xs.is_empty(), "no xrefs to hit. disasm of main:\n{}", disasm_text(&dbg, "main"));
+}
+
+#[test]
+fn analyze_lists_referenced_strings_and_rip_relative_data() {
+    let dbg = Debugger::new();
+    let stop = dbg.launch(&xrefstr(), &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    let report = dbg.command("analyze").expect("analyze");
+    assert!(report.contains("referenced strings"), "{report}");
+    assert!(report.contains("oliverdbg-xref-ascii"), "{report}");
+    assert!(report.contains("oliverdbg-xref-utf8-caf\u{e9}"), "{report}");
+    assert!(
+        dbg.strings().iter().any(|(_, text)| text.contains("oliverdbg-xref-utf8-caf\u{e9}")),
+        "collector missed the UTF-8 string"
+    );
+    let word = dbg.symbol("xref_word").expect("xref_word");
+    let listed = dbg.command(&format!("xref {word:x}")).expect("xref");
+    assert!(!listed.starts_with("no xrefs"), "{listed}");
+    let load = dbg.symbol("load_word").expect("load_word");
+    let froms = dbg.xrefs(word);
+    assert!(
+        froms.iter().any(|from| *from >= load && *from < load.saturating_add(64)),
+        "RIP-relative load of xref_word was not recorded: {froms:?} load {load:#x}\n{listed}\n{}",
+        disasm_text(&dbg, "load_word")
+    );
+    let ascii = dbg.symbol("xref_ascii").expect("xref_ascii");
+    let ascii_from = dbg.xrefs(ascii);
+    assert!(
+        !ascii_from.is_empty(),
+        "no RIP-relative xref to the ASCII string at {ascii:#x}\n{}",
+        disasm_text(&dbg, "load_ascii")
+    );
 }
 
 #[test]
