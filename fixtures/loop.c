@@ -358,6 +358,22 @@ __attribute__((noinline, used)) void rep_copy(void) {
         : "rsi", "rdi", "rcx", "memory");
 }
 
+/* Known argument registers, then a library call. 0x1234 is not the live
+   value at main. Kept at the end so the source lines the tests name do not move. */
+__attribute__((noinline, used)) void predict_nap(void) {
+    usleep(0x1234);
+}
+
+/* Two paths write different values. The join leaves that register unknown. */
+__attribute__((noinline, used)) int predict_join(int n) {
+    int v;
+    if (n > 0)
+        v = 11;
+    else
+        v = 22;
+    return v;
+}
+
 /* Two nested counted loops. The outer register steps by 2 and the inner by 1.
    Kept at the end so the source lines the tests name do not move. */
 __attribute__((noinline, used)) void nest_loops(void) {

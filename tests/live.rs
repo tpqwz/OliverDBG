@@ -2588,9 +2588,9 @@ fn call_to_usleep_shows_its_argument() {
     let (dbg, _bomb) = launched();
     let main = dbg.symbol("main").expect("main");
     let rows = dbg.disasm(main, 80).expect("disasm");
-    let hit = rows.iter().any(|row| row.comment.contains("usleep(usec)"));
+    let hit = rows.iter().any(|row| row.comment.contains("usleep(usec"));
     assert!(hit, "no usleep prototype in comments");
-    let hit = rows.iter().any(|row| row.comment.contains("pthread_create(thread, attr, start, arg)"));
+    let hit = rows.iter().any(|row| row.comment.contains("pthread_create("));
     assert!(hit, "no pthread_create prototype in comments");
 }
 
@@ -2605,8 +2605,7 @@ fn stopped_call_shows_decoded_argument_values() {
         .into_iter()
         .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
         .expect("usleep call");
-    assert!(call.comment.contains("usleep(usec)"), "{:?}", call.comment);
-    assert!(!call.comment.contains("usec="), "{:?}", call.comment);
+    assert!(call.comment.contains("usleep(usec"), "{:?}", call.comment);
     let stop = run_until(&dbg, call.addr);
     assert_eq!(stop.rip, call.addr);
     let row = dbg.disasm(call.addr, 1).expect("at call").remove(0);
@@ -5779,4 +5778,61 @@ fn loops_lists_nested_counted_loops() {
     assert!(report.contains(" loops"), "{report}");
     let stored = dbg.loop_rows();
     assert!(stored.iter().any(|item| item.depth == 2 && item.name.contains("nest_loops")), "{stored:?}");
+}
+
+#[test]
+fn prediction_fills_a_call_that_is_not_the_stop() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let join = dbg.symbol("predict_join").expect("predict_join");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    let report = dbg.command("predict").expect("predict");
+    assert!(report.contains("predictions"), "{report}");
+    let listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(listing.contains("=>"), "{listing}");
+    assert!(
+        listing.contains("0x1234") || listing.contains("1234"),
+        "predicted immediate missing:\n{listing}"
+    );
+    assert!(
+        listing.contains("usleep(usec=0x1234)"),
+        "call that is not the stop was not filled:\n{listing}"
+    );
+    let rows = dbg.disasm(nap, 12).expect("nap rows");
+    let load = rows
+        .iter()
+        .find(|row| row.text.to_ascii_lowercase().contains("edi") && row.comment.contains("=>"))
+        .or_else(|| rows.iter().find(|row| row.comment.contains("0x1234")));
+    assert!(load.is_some(), "{rows:?}");
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let usleep = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    assert!(
+        usleep.comment.contains("usleep(usec=0x4e20)") || usleep.comment.contains("usleep(usec)"),
+        "{:?}",
+        usleep.comment
+    );
+    let join_rows = dbg.disasm(join, 24).expect("join rows");
+    let ret = join_rows.iter().rev().find(|row| row.text.starts_with("ret")).expect("ret");
+    let before_ret = join_rows
+        .iter()
+        .rev()
+        .skip_while(|row| row.addr != ret.addr)
+        .nth(1);
+    if let Some(row) = before_ret {
+        assert!(
+            !row.comment.contains("eax=0xb") && !row.comment.contains("eax=0x16"),
+            "join kept one path's value: {:?}",
+            row.comment
+        );
+    }
+    let live = dbg.command("explain").expect("explain at main");
+    assert!(!live.is_empty(), "{live}");
+    let analyzed = dbg.command("analyze").expect("analyze");
+    assert!(analyzed.contains("predictions"), "{analyzed}");
 }
