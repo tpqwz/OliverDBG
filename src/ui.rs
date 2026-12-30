@@ -1495,7 +1495,12 @@ impl App {
         let decompiling = self.dec_job.is_some();
         if self.dbg.is_running() && !decompiling {
             match self.dbg.poll() {
-                Ok(Some(stop)) => self.note_stop(&stop),
+                Ok(Some(stop)) => {
+                    self.note_stop(&stop);
+                    // `g` and the other run commands return "running" in the window.
+                    // The stop they lead to replaces that reply.
+                    self.output = self.status.clone();
+                }
                 Ok(None) => self.status = "running".into(),
                 Err(e) => {
                     if !self.dbg.is_running() {
