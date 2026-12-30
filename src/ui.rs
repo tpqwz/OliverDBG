@@ -628,6 +628,11 @@ fn key_code(name: &str) -> Option<egui::Key> {
         "F8" => egui::Key::F8,
         "F9" => egui::Key::F9,
         "F12" => egui::Key::F12,
+        "Enter" => egui::Key::Enter,
+        "ArrowUp" => egui::Key::ArrowUp,
+        "ArrowDown" => egui::Key::ArrowDown,
+        "PageUp" => egui::Key::PageUp,
+        "PageDown" => egui::Key::PageDown,
         _ => return None,
     })
 }
@@ -721,6 +726,13 @@ extern "C" fn host_selectable(
     }
     if resp.double_clicked() {
         bits |= 2;
+    }
+    if on != 0 && dmenu_addr(salt).is_some() {
+        let sel = app.num("sel");
+        if app.nums.get("sel_shown").copied() != Some(sel) {
+            resp.scroll_to_me(Some(egui::Align::Center));
+            app.nums.insert("sel_shown".into(), sel);
+        }
     }
     bits
 }
@@ -844,6 +856,8 @@ extern "C" fn host_text_set(user: *mut std::ffi::c_void, id: *const c_char, valu
     let app = app(user);
     if id == "disasm" {
         app.set_disasm(value, true);
+    } else if id == "disasm_nav" {
+        app.set_disasm(value, false);
     } else {
         app.texts.insert(id.to_string(), value);
     }
@@ -1228,7 +1242,7 @@ impl App {
             }
             "disasm" => {
                 let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
-                let count = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(48).clamp(1, 80);
+                let count = rest.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(96).clamp(1, 512);
                 match self.dbg.disasm(addr, count) {
                     Ok(rows) => serde_json::json!(rows
                         .iter()
@@ -1239,6 +1253,9 @@ impl App {
                             "comment": row.comment,
                             "source": row.source,
                             "label": row.label,
+                            "branch": row.branch,
+                            "mem": row.mem,
+                            "next": row.next,
                             "is_bp": row.is_bp,
                             "is_ip": row.is_ip,
                             "hits": row.hits,
@@ -1248,6 +1265,22 @@ impl App {
                             "gutter": row.gutter,
                         }))
                         .collect::<Vec<_>>()),
+                    Err(e) => err(e.to_string()),
+                }
+            }
+            "follow" => {
+                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                match self.dbg.follow_target(addr) {
+                    Ok(Some(target)) => serde_json::json!({"target": target}),
+                    Ok(None) => err("no follow target".into()),
+                    Err(e) => err(e.to_string()),
+                }
+            }
+            "insnprev" => {
+                let addr = rest.first().and_then(|s| parse_hex(s)).unwrap_or(0);
+                match self.dbg.prev_insn(addr) {
+                    Ok(Some(prev)) => serde_json::json!({"addr": prev}),
+                    Ok(None) => err("no previous instruction".into()),
                     Err(e) => err(e.to_string()),
                 }
             }

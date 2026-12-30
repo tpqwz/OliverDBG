@@ -350,6 +350,104 @@ fn follow_addr(api: *const ViewApi, addr: u64) {
     let text = format!("{addr:x}");
     text_set(api, "disasm", &text);
     text_set(api, "hex_at", &text);
+    set_num(api, "disasm_n", 0);
+}
+
+fn disasm_count(api: *const ViewApi) -> usize {
+    let n = get_num(api, "disasm_n");
+    if n == 0 {
+        96
+    } else {
+        n.clamp(48, 512) as usize
+    }
+}
+
+fn listing(api: *const ViewApi) -> Option<(u64, Vec<Insn>)> {
+    let at = text_of(api, "disasm");
+    let addr = parse_hex(&at)?;
+    let rows = list::<Insn>(api, &format!("disasm {addr:x} {}", disasm_count(api))).ok()?;
+    Some((addr, rows))
+}
+
+fn move_sel(api: *const ViewApi, delta: i32) {
+    let Some((mut origin, mut rows)) = listing(api) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let current = selected(api).unwrap_or(rows[0].addr);
+    if rows.iter().all(|row| row.addr != current) {
+        select(api, rows[0].addr);
+        return;
+    }
+    let step = delta.signum();
+    if step == 0 {
+        return;
+    }
+    let mut left = delta.abs();
+    let mut addr = current;
+    while left > 0 {
+        let Some(i) = rows.iter().position(|row| row.addr == addr) else {
+            break;
+        };
+        if step > 0 {
+            if i + 1 < rows.len() {
+                addr = rows[i + 1].addr;
+                left -= 1;
+                continue;
+            }
+            let n = disasm_count(api).saturating_add(16).min(512);
+            if n == disasm_count(api) {
+                break;
+            }
+            set_num(api, "disasm_n", n as u64);
+            let Some((_, more)) = listing(api) else {
+                break;
+            };
+            rows = more;
+            continue;
+        }
+        if i > 0 {
+            addr = rows[i - 1].addr;
+            left -= 1;
+            continue;
+        }
+        let prev = query_value(api, &format!("insnprev {origin:x}"));
+        let Some(prev_addr) = prev.get("addr").and_then(|v| v.as_u64()) else {
+            break;
+        };
+        origin = prev_addr;
+        text_set(api, "disasm_nav", &format!("{origin:x}"));
+        let n = disasm_count(api).saturating_add(1).min(512);
+        set_num(api, "disasm_n", n as u64);
+        let Some((_, more)) = listing(api) else {
+            break;
+        };
+        rows = more;
+        addr = origin;
+        left -= 1;
+    }
+    select(api, addr);
+}
+
+fn follow_selected(api: *const ViewApi) {
+    let Some((_, rows)) = listing(api) else {
+        return;
+    };
+    let Some(addr) = selected(api).or_else(|| rows.first().map(|row| row.addr)) else {
+        return;
+    };
+    let reply = query_value(api, &format!("follow {addr:x}"));
+    if let Some(target) = reply.get("target").and_then(|v| v.as_u64()) {
+        follow_addr(api, target);
+        return;
+    }
+    if let Some(row) = rows.iter().find(|row| row.addr == addr) {
+        if let Some(target) = row.branch.or(row.mem) {
+            follow_addr(api, target);
+        }
+    }
 }
 
 fn toggle_bp(api: *const ViewApi, addr: u64) {
@@ -385,6 +483,13 @@ struct Insn {
     class: String,
     #[serde(default)]
     gutter: String,
+    #[serde(default)]
+    branch: Option<u64>,
+    #[serde(default)]
+    mem: Option<u64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    next: u64,
 }
 
 #[derive(Deserialize)]
@@ -623,7 +728,7 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
         label(api, "address is hex", DIM);
         return;
     };
-    let rows = match list::<Insn>(api, &format!("disasm {addr:x} 48")) {
+    let rows = match list::<Insn>(api, &format!("disasm {addr:x} {}", disasm_count(api))) {
         Ok(rows) => rows,
         Err(()) => return,
     };
@@ -765,7 +870,7 @@ extern "C" fn disasm_bar(api: *const ViewApi) {
     if button(api, if follow { "follow" } else { "stay" }) {
         set_num(api, "follow", u64::from(!follow));
     }
-    label(api, "F2 or double-click toggles a breakpoint", DIM);
+    label(api, "Enter follows. arrows move. F2 or double-click toggles a breakpoint", DIM);
 }
 
 fn eflags_text(api: *const ViewApi) -> String {
@@ -1381,6 +1486,16 @@ extern "C" fn keys(api: *const ViewApi) {
         if let Some(addr) = selected(api) {
             command(api, &format!("runto {addr:x}"));
         }
+    } else if key_pressed(api, "ArrowUp") {
+        move_sel(api, -1);
+    } else if key_pressed(api, "ArrowDown") {
+        move_sel(api, 1);
+    } else if key_pressed(api, "PageUp") {
+        move_sel(api, -16);
+    } else if key_pressed(api, "PageDown") {
+        move_sel(api, 16);
+    } else if key_pressed(api, "Enter") {
+        follow_selected(api);
     }
 }
 
@@ -1450,6 +1565,13 @@ mod tests {
         labels: Vec<String>,
         hex_mode: String,
         dump_dis: String,
+        texts: std::collections::HashMap<String, String>,
+        nums: std::collections::HashMap<String, u64>,
+        key: String,
+        disasm: String,
+        follow: String,
+        prev: String,
+        queries: Vec<String>,
     }
 
     thread_local! {
@@ -1461,6 +1583,13 @@ mod tests {
             labels: Vec::new(),
             hex_mode: String::new(),
             dump_dis: String::new(),
+            texts: std::collections::HashMap::new(),
+            nums: std::collections::HashMap::new(),
+            key: String::new(),
+            disasm: String::new(),
+            follow: String::new(),
+            prev: String::new(),
+            queries: Vec::new(),
         });
     }
 
@@ -1520,17 +1649,33 @@ mod tests {
         }
     }
     extern "C" fn stub_query(_: *mut c_void, what: *const c_char) -> *mut c_char {
-        let what = unsafe { CStr::from_ptr(what) }.to_string_lossy();
+        let what = unsafe { CStr::from_ptr(what) }.to_string_lossy().into_owned();
+        FIELD.with(|field| field.borrow_mut().queries.push(what.clone()));
         let json = if what.starts_with("status") {
-            r#"{"text":"idle","output":"","view":"test","running":false,"rip":0}"#
+            r#"{"text":"idle","output":"","view":"test","running":false,"rip":0}"#.into()
         } else if what.starts_with("mem") {
-            r#"{"base":0,"bytes":[]}"#
+            r#"{"base":0,"bytes":[]}"#.into()
         } else if what.starts_with("hits") {
-            r#"{"hits":[],"width":4}"#
+            r#"{"hits":[],"width":4}"#.into()
         } else if what.starts_with("disasm") {
-            "[]"
+            let custom = FIELD.with(|field| field.borrow().disasm.clone());
+            if custom.is_empty() { "[]".into() } else { custom }
+        } else if what.starts_with("follow") {
+            let custom = FIELD.with(|field| field.borrow().follow.clone());
+            if custom.is_empty() {
+                r#"{"error":"no follow target"}"#.into()
+            } else {
+                custom
+            }
+        } else if what.starts_with("insnprev") {
+            let custom = FIELD.with(|field| field.borrow().prev.clone());
+            if custom.is_empty() {
+                r#"{"error":"no previous instruction"}"#.into()
+            } else {
+                custom
+            }
         } else {
-            "[]"
+            "[]".into()
         };
         CString::new(json).unwrap().into_raw()
     }
@@ -1563,7 +1708,7 @@ mod tests {
         } else if id == "hex_mode" {
             Some(FIELD.with(|field| field.borrow().hex_mode.clone()))
         } else {
-            None
+            FIELD.with(|field| field.borrow().texts.get(id.as_ref()).cloned())
         };
         let value = match id.as_ref() {
             "disasm" | "hex_at" => "401000",
@@ -1582,18 +1727,37 @@ mod tests {
     }
     extern "C" fn stub_text_set(_: *mut c_void, id: *const c_char, value: *const c_char) {
         let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
-        if id == "cmd" {
-            let value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
-            FIELD.with(|field| field.borrow_mut().set = value);
-        }
+        let value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            if id == "cmd" {
+                sim.set = value.clone();
+            }
+            sim.texts.insert(id.into_owned(), value);
+        });
     }
     extern "C" fn stub_get_num(_: *mut c_void, key: *const c_char) -> u64 {
         let key = unsafe { CStr::from_ptr(key) }.to_string_lossy();
-        if key == "follow" { 1 } else { 0 }
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            if let Some(value) = sim.nums.get(key.as_ref()) {
+                *value
+            } else if key == "follow" {
+                1
+            } else {
+                0
+            }
+        })
     }
-    extern "C" fn stub_set_num(_: *mut c_void, _: *const c_char, _: u64) {}
-    extern "C" fn stub_key(_: *mut c_void, _: *const c_char) -> i32 {
-        0
+    extern "C" fn stub_set_num(_: *mut c_void, key: *const c_char, value: u64) {
+        let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+        FIELD.with(|field| {
+            field.borrow_mut().nums.insert(key, value);
+        });
+    }
+    extern "C" fn stub_key(_: *mut c_void, name: *const c_char) -> i32 {
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        FIELD.with(|field| i32::from(field.borrow().key == name))
     }
 
     #[test]
@@ -1668,5 +1832,113 @@ mod tests {
             assert!(sim.labels.iter().all(|line| !line.contains("90 90")), "{:?}", sim.labels);
         });
         FIELD.with(|field| field.borrow_mut().hex_mode.clear());
+    }
+
+    fn sample_listing() -> String {
+        r#"[
+          {"addr":4096,"bytes":"E8","text":"call 2000h","comment":"","label":"","is_bp":false,"is_ip":true,"branch":8192,"mem":null,"next":4101},
+          {"addr":4101,"bytes":"90","text":"nop","comment":"","label":"","is_bp":false,"is_ip":false,"branch":null,"mem":null,"next":4102},
+          {"addr":4102,"bytes":"48 8D 05 00 00 00 00","text":"lea rax,[1007h]","comment":"","label":"","is_bp":false,"is_ip":false,"branch":null,"mem":4109,"next":4109}
+        ]"#
+        .into()
+    }
+
+    #[test]
+    fn arrows_move_the_disassembly_selection() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.disasm = sample_listing();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 4096);
+            sim.key = "ArrowDown".into();
+            sim.texts.insert("disasm".into(), "1000".into());
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert_eq!(sim.nums.get("sel").copied(), Some(4101));
+            assert_eq!(sim.nums.get("has_sel").copied(), Some(1));
+        });
+        FIELD.with(|field| field.borrow_mut().key = "ArrowUp".into());
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            assert_eq!(field.borrow().nums.get("sel").copied(), Some(4096));
+            field.borrow_mut().key.clear();
+            field.borrow_mut().disasm.clear();
+        });
+    }
+
+    #[test]
+    fn enter_follows_the_selected_call() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.disasm = sample_listing();
+            sim.follow = r#"{"target":8192}"#.into();
+            sim.nums.insert("has_sel".into(), 1);
+            sim.nums.insert("sel".into(), 4096);
+            sim.key = "Enter".into();
+            sim.texts.insert("disasm".into(), "1000".into());
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert_eq!(sim.nums.get("sel").copied(), Some(8192));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("2000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("2000"));
+        });
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.key.clear();
+            sim.disasm.clear();
+            sim.follow.clear();
+        });
+    }
+
+    #[test]
+    fn listing_asks_for_more_than_the_old_48_row_window() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.queries.clear();
+            sim.texts.insert("disasm".into(), "1000".into());
+            sim.disasm = sample_listing();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("disasm").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(
+                sim.queries.iter().any(|q| q.starts_with("disasm 1000 ") && !q.ends_with(" 48")),
+                "{:?}",
+                sim.queries
+            );
+            assert!(
+                sim.queries.iter().any(|q| q == "disasm 1000 96"),
+                "{:?}",
+                sim.queries
+            );
+        });
+        FIELD.with(|field| {
+            field.borrow_mut().disasm.clear();
+            field.borrow_mut().queries.clear();
+        });
+    }
+
+    #[test]
+    fn existing_step_shortcut_still_runs() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.ran.clear();
+            sim.key = "F7".into();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.keys)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.ran, vec!["step".to_string()]);
+            sim.key.clear();
+        });
     }
 }
