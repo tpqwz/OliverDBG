@@ -275,6 +275,101 @@ fn rtr_returns_to_the_caller_without_a_frame_pointer() {
 }
 
 #[test]
+fn rtu_returns_from_libc_and_sysmod_can_treat_it_as_user() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    dbg.command(&format!("bp {main:x}")).expect("bp main");
+    let entered = dbg.command("g").expect("run to main");
+    assert!(entered.contains("breakpoint") || entered.contains(&format!("{main:x}")), "{entered}");
+    let already = dbg.command("rtu").unwrap_err();
+    assert!(already.to_string().contains("already in user code"), "{already}");
+
+    let roles = dbg.command("sysmod").expect("sysmod");
+    assert!(
+        roles.lines().any(|line| line.starts_with("user") && line.contains("loop")),
+        "{roles}"
+    );
+    assert!(
+        roles.lines().any(|line| line.starts_with("system") && line.contains("libc")),
+        "{roles}"
+    );
+    assert!(
+        roles.lines().any(|line| line.starts_with("system") && (line.contains("ld-linux") || line.contains("ld-"))),
+        "{roles}"
+    );
+
+    let listed = dbg.command("findasm call usleep").expect("findasm");
+    let call_addr = listed
+        .lines()
+        .find_map(|line| u64::from_str_radix(line.split_whitespace().next()?.trim_start_matches("0x"), 16).ok())
+        .expect(&listed);
+    let call = dbg
+        .disasm(call_addr, 1)
+        .expect("call")
+        .into_iter()
+        .next()
+        .expect("call row");
+    let next = call.next;
+    dbg.command(&format!("bp {call_addr:x}")).expect("bp usleep");
+    let stop = dbg.command("g").expect("run to usleep");
+    assert!(stop.contains("breakpoint") || stop.contains(&format!("{call_addr:x}")), "{stop}");
+
+    let mut stepped = 0;
+    while rip_in_program(&dbg) && stepped < 32 {
+        dbg.command("t").expect("step into libc");
+        stepped += 1;
+    }
+    assert!(!rip_in_program(&dbg), "still in the program after {stepped} steps");
+    let libc_rip = dbg.eval("rip").expect("rip");
+    let roles = dbg.command("sysmod").expect("sysmod in libc");
+    assert!(
+        dbg.modules().iter().any(|module| module.contains(libc_rip) && module.short().contains("libc")),
+        "rip {libc_rip:#x} is not in libc: {roles}"
+    );
+
+    let out = dbg.command("rtu").expect("rtu");
+    let rip = dbg.eval("rip").expect("rip after rtu");
+    assert!(rip_in_program(&dbg), "rtu stayed outside the program at {rip:#x}: {out}");
+    assert_eq!(rip, next, "rtu landed at {rip:#x}, not {next:#x}: {out}");
+
+    dbg.command("sysmod libc.so.6 user").expect("mark libc user");
+    let marked = dbg.command("sysmod").expect("marked");
+    assert!(
+        marked.lines().any(|line| line.starts_with("user") && line.contains("libc")),
+        "{marked}"
+    );
+    dbg.command(&format!("bp {call_addr:x}")).expect("bp again");
+    dbg.command("g").expect("run to usleep again");
+    stepped = 0;
+    while rip_in_program(&dbg) && stepped < 32 {
+        dbg.command("t").expect("step into marked libc");
+        stepped += 1;
+    }
+    let marked_stop = dbg.command("rtu").unwrap_err();
+    assert!(
+        marked_stop.to_string().contains("already in user code"),
+        "{marked_stop}"
+    );
+    dbg.command("sysmod libc.so.6 auto").expect("auto");
+    let restored = dbg.command("sysmod").expect("restored");
+    assert!(
+        restored.lines().any(|line| line.starts_with("system") && line.contains("libc")),
+        "{restored}"
+    );
+    let back = dbg.command("rtu").expect("rtu after auto");
+    let rip = dbg.eval("rip").expect("rip after second rtu");
+    assert_eq!(rip, next, "rtu after auto landed at {rip:#x}: {back}");
+}
+
+fn rip_in_program(dbg: &Debugger) -> bool {
+    let rip = dbg.eval("rip").expect("rip");
+    dbg.modules()
+        .iter()
+        .any(|module| module.contains(rip) && module.short().contains("loop"))
+}
+
+#[test]
 fn hardware_write_stops_in_hit() {
     let (dbg, _bomb) = launched();
     let box_addr = dbg.symbol("box").unwrap();

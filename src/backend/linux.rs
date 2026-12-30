@@ -446,6 +446,12 @@ impl Target {
         self.is_running(tid) && matches!(self.resumed.get(&tid), Some(Resumed::Step))
     }
 
+    /// True when the last resume of this thread was a single step.
+    /// The thread may already be stopped for that step.
+    pub fn step_requested(&self, tid: i32) -> bool {
+        matches!(self.resumed.get(&tid), Some(Resumed::Step))
+    }
+
     pub fn interrupt_one(&mut self, tid: i32) -> Result<()> {
         if !self.is_running(tid) {
             return Ok(());

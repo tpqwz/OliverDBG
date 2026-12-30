@@ -626,6 +626,9 @@ extern "C" fn run_row(api: *const ViewApi) {
     if button(api, "out") {
         command(api, "rtr");
     }
+    if button(api, "user") {
+        command(api, "rtu");
+    }
     if button(api, "ss line") {
         command(api, "srcstep");
     }
@@ -1693,7 +1696,9 @@ mod tests {
     }
     extern "C" fn stub_button(_: *mut c_void, text: *const c_char) -> i32 {
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-        FIELD.with(|field| i32::from(field.borrow().click && (text == "Launch" || text == "out")))
+        FIELD.with(|field| {
+            i32::from(field.borrow().click && (text == "Launch" || text == "out" || text == "user"))
+        })
     }
     extern "C" fn stub_selectable(_: *mut c_void, text: *const c_char, _: i32, _: u32) -> i32 {
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
@@ -2062,6 +2067,23 @@ mod tests {
         FIELD.with(|field| {
             field.borrow_mut().disasm.clear();
             field.borrow_mut().queries.clear();
+        });
+    }
+
+    #[test]
+    fn user_button_runs_until_user_code() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.ran.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.toolbar)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.ran.iter().any(|line| line == "rtu"), "{:?}", sim.ran);
+            sim.click = false;
+            sim.ran.clear();
         });
     }
 
