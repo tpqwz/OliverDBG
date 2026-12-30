@@ -4357,23 +4357,23 @@ impl Inner {
                     .or_else(|| symbols::symbolize(&self.modules, d.addr).filter(|s| !s.contains('+')));
                 let user_comment = self.comments.get(&d.addr).cloned().unwrap_or_default();
                 let mut comment = user_comment.clone();
-                if let Some(target) = d.target {
-                    let sym = if d.flow == Flow::Call {
-                        self.plt_symbol(target).unwrap_or_else(|| self.name_of(target))
-                    } else {
-                        self.name_of(target)
-                    };
-                    let note = if d.flow == Flow::Call {
-                        crate::apilib::prototype(&sym).map(|p| p.to_string())
-                    } else {
-                        None
-                    };
-                    let note = note.unwrap_or(sym);
+                if d.flow == Flow::Call {
+                    let note = self.call_note(&d, rip == Some(d.addr));
                     if !note.is_empty() {
                         if !comment.is_empty() {
                             comment.push_str("  ");
                         }
                         comment.push_str(&note);
+                    } else if comment.is_empty() {
+                        comment = "Arg1 Arg2".into();
+                    }
+                } else if let Some(target) = d.target {
+                    let sym = self.name_of(target);
+                    if !sym.is_empty() {
+                        if !comment.is_empty() {
+                            comment.push_str("  ");
+                        }
+                        comment.push_str(&sym);
                     }
                     if matches!(d.flow, Flow::Cond | Flow::Branch) {
                         if !comment.is_empty() {
@@ -4387,10 +4387,6 @@ impl Inner {
                             comment.push(' ');
                         }
                         comment.push_str(&format!("loop {target:#x}-{:#x}", d.next));
-                    }
-                } else if d.flow == Flow::Call {
-                    if comment.is_empty() {
-                        comment = "Arg1 Arg2".into();
                     }
                 }
                 if let Some(name) = self.constant_symbol(&d.text) {
@@ -4443,6 +4439,78 @@ impl Inner {
         let bytes = self.read_vec(addr, 16).ok()?;
         let got = disasm::plt_got(&bytes, addr)?;
         self.modules.iter().find_map(|module| module.imports.get(&got).cloned())
+    }
+
+    fn call_name(&self, target: u64) -> String {
+        self.plt_symbol(target).unwrap_or_else(|| self.name_of(target))
+    }
+
+    /// Direct target, or an indirect target that the current stop can read.
+    /// A register call is known only at that instruction. A RIP-relative slot
+    /// can be read whenever the library is loaded.
+    fn resolved_call_target(&self, insn: &disasm::Decoded) -> Option<u64> {
+        if let Some(target) = insn.target {
+            return Some(target);
+        }
+        if insn.flow != Flow::Call {
+            return None;
+        }
+        let at_rip = self.regs.as_ref().is_some_and(|regs| regs.rip == insn.addr);
+        if let Some(name) = disasm::register_target(&insn.bytes, insn.addr) {
+            if !at_rip {
+                return None;
+            }
+            let value = self.regs.as_ref()?.get(&name)?;
+            return (value != 0).then_some(value);
+        }
+        if !disasm::indirect_memory_branch(&insn.bytes, insn.addr) {
+            return None;
+        }
+        let slot = if let Some(mem) = insn.mem {
+            mem
+        } else if at_rip {
+            let reg = |name: &str| self.regs.as_ref().and_then(|regs| regs.get(name));
+            disasm::memory_address(&insn.bytes, insn.addr, &reg)?
+        } else {
+            return None;
+        };
+        let dest = self.read_u64(slot).ok()?;
+        (dest != 0).then_some(dest)
+    }
+
+    /// SysV AMD64 integer argument: rdi, rsi, rdx, rcx, r8, r9, then the stack.
+    fn sysv_arg(&self, index: usize) -> Option<u64> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let regs = self.regs.as_ref()?;
+        if index < 6 {
+            regs.get(NAMES[index])
+        } else {
+            self.read_u64(regs.rsp.wrapping_add((index - 6) as u64 * 8)).ok()
+        }
+    }
+
+    fn decoded_prototype(&self, name: &str) -> Option<String> {
+        let (args, _) = crate::apilib::arguments(name)?;
+        let mut values = Vec::with_capacity(args.len());
+        for index in 0..args.len() {
+            values.push(self.sysv_arg(index)?);
+        }
+        crate::apilib::decoded(name, &values)
+    }
+
+    /// Comment for a call. At the stopped instruction a known prototype shows
+    /// live argument values. Elsewhere it stays the name-only prototype.
+    fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool) -> String {
+        let Some(target) = self.resolved_call_target(insn) else {
+            return String::new();
+        };
+        let sym = self.call_name(target);
+        if stopped_here {
+            if let Some(text) = self.decoded_prototype(&sym) {
+                return text;
+            }
+        }
+        crate::apilib::prototype(&sym).map(|p| p.to_string()).unwrap_or(sym)
     }
 
     fn name_of(&self, addr: u64) -> String {
@@ -4709,13 +4777,23 @@ impl Inner {
             |addr| self.plt_symbol(addr).unwrap_or_else(|| self.name_of(addr)),
         )
         .ok_or_else(|| err("no instruction"))?;
-        if let Some(called) = text.strip_prefix("calls ") {
-            let name = called.split_whitespace().next().unwrap_or(called);
-            if let Some(proto) = crate::apilib::prototype(name) {
-                text = format!("calls {proto}");
+        let insn = self.decode_one(regs.rip).ok();
+        if let Some(insn) = insn.as_ref().filter(|insn| insn.flow == Flow::Call) {
+            let note = self.call_note(insn, true);
+            if !note.is_empty() {
+                text = format!("calls {note}");
             }
-        }
-        if let Some(args) = self.call_arg_text() {
+            let named = self
+                .resolved_call_target(insn)
+                .map(|target| self.call_name(target))
+                .is_some_and(|name| crate::apilib::prototype(&name).is_some());
+            if !named {
+                if let Some(args) = self.call_arg_text() {
+                    text.push(' ');
+                    text.push_str(&args);
+                }
+            }
+        } else if let Some(args) = self.call_arg_text() {
             text.push(' ');
             text.push_str(&args);
         }
@@ -4729,7 +4807,7 @@ impl Inner {
         if insn.flow != Flow::Call {
             return None;
         }
-        let target = insn.target?;
+        let target = self.resolved_call_target(&insn)?;
         let count = self.callee_arity(target);
         if count == 0 {
             return None;
