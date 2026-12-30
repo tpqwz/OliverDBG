@@ -20,7 +20,9 @@
 
    query:
      status -> {"text","output","view","running","rip"}
-     disasm <hex> <count> -> [{addr,bytes,text,comment,label,is_bp,is_ip}]
+     disasm <hex> <count> -> [{addr,bytes,text,comment,label,branch,mem,next,is_bp,is_ip}]
+     follow <hex> -> {"target"}
+     insnprev <hex> -> {"addr"}
      regs -> [{name,text,value,changed}]
      mem <hex> <len> -> {"base","bytes"}
      stack -> [{addr,value,symbol}]
@@ -36,9 +38,9 @@
      caps -> [{name,state}]
    An error is {"error":"..."}.
 
-   text ids: path, pid, cmd, disasm, hex_at, hex_write, scan_type,
+   text ids: path, pid, cmd, disasm, disasm_nav, hex_at, hex_write, scan_type,
    scan_mode, scan_value, scan_hi, watch, reg_name, reg_value, goto.
-   nums: follow (missing means 1), has_sel, sel.
+   nums: follow (missing means 1), has_sel, sel, disasm_n (missing means 96).
 */
 
 #ifndef GBD_VIEW_H

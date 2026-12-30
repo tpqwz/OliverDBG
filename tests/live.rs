@@ -75,6 +75,27 @@ fn run_until(dbg: &Debugger, addr: u64) -> StopInfo {
 }
 
 #[test]
+fn follow_target_and_prev_insn_walk_the_listing() {
+    let (dbg, _bomb) = launched();
+    let main = dbg.symbol("main").expect("main");
+    let rows = dbg.disasm(main, 64).expect("disasm");
+    assert!(rows.len() > 2, "{rows:?}");
+    assert_eq!(dbg.prev_insn(rows[1].addr).expect("prev"), Some(rows[0].addr));
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.branch.is_some())
+        .expect("call");
+    assert_eq!(dbg.follow_target(call.addr).expect("follow call"), call.branch);
+    let mem = rows
+        .iter()
+        .find(|row| row.mem.is_some() && row.branch.is_none() && !row.text.starts_with("call") && !row.text.starts_with("jmp"))
+        .expect("memory operand");
+    assert_eq!(dbg.follow_target(mem.addr).expect("follow mem"), mem.mem);
+    let wide = dbg.disasm(main, 96).expect("wide listing");
+    assert!(wide.len() > 48, "listing stopped at {} rows", wide.len());
+}
+
+#[test]
 fn mark_clear_and_reanalyze_a_range() {
     let (dbg, _bomb) = launched();
     let hit = dbg.symbol("hit").expect("hit");

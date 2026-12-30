@@ -96,6 +96,10 @@ pub struct InsnView {
     pub source: String,
     pub label: String,
     pub branch: Option<u64>,
+    /// RIP-relative memory address, when the instruction has one.
+    pub mem: Option<u64>,
+    /// Address of the next instruction.
+    pub next: u64,
     pub is_bp: bool,
     pub is_ip: bool,
     pub hits: u32,
@@ -879,6 +883,14 @@ impl Debugger {
     }
     pub fn disasm(&self, addr: u64, count: usize) -> Result<Vec<InsnView>> {
         self.inner.borrow().disasm(addr, count)
+    }
+    /// Branch, call, or memory-operand target of the instruction at `addr`.
+    pub fn follow_target(&self, addr: u64) -> Result<Option<u64>> {
+        self.inner.borrow().follow_target(addr)
+    }
+    /// Start of the instruction that ends at `addr`, when one decode lands there.
+    pub fn prev_insn(&self, addr: u64) -> Result<Option<u64>> {
+        self.inner.borrow().prev_insn(addr)
     }
     pub fn source_line(&self, addr: u64) -> Option<String> {
         symbols::source_line(&self.inner.borrow().modules, addr)
@@ -3895,6 +3907,56 @@ impl Inner {
             .ok_or_else(|| err("could not decode"))
     }
 
+    fn follow_target(&self, addr: u64) -> Result<Option<u64>> {
+        let insn = self.decode_one(addr)?;
+        if let Some(target) = insn.target {
+            return Ok(Some(target));
+        }
+        let reg = |name: &str| self.regs.as_ref().and_then(|regs| regs.get(name));
+        if let Some(name) = disasm::register_target(&insn.bytes, addr) {
+            if let Some(value) = reg(&name) {
+                if value != 0 {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        let mem = insn
+            .mem
+            .or_else(|| disasm::memory_address(&insn.bytes, addr, &reg));
+        let Some(mem) = mem else {
+            return Ok(None);
+        };
+        if disasm::indirect_memory_branch(&insn.bytes, addr) {
+            if let Ok(raw) = self.read_vec(mem, 8) {
+                if raw.len() == 8 {
+                    let dest = u64::from_le_bytes(raw.try_into().unwrap());
+                    if dest != 0 {
+                        return Ok(Some(dest));
+                    }
+                }
+            }
+        }
+        Ok(Some(mem))
+    }
+
+    fn prev_insn(&self, addr: u64) -> Result<Option<u64>> {
+        if addr == 0 {
+            return Ok(None);
+        }
+        if let Some(start) = self.proven.iter().find_map(|(start, len)| {
+            (*start < addr && start.wrapping_add(*len as u64) == addr).then_some(*start)
+        }) {
+            return Ok(Some(start));
+        }
+        let back = 15u64.min(addr);
+        let base = addr - back;
+        let bytes = match self.read_vec(base, back as usize) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(None),
+        };
+        Ok(disasm::previous_start(&bytes, base, addr))
+    }
+
     /// Record an instruction the program actually reached. `link` is set only
     /// when `rip` is the instruction immediately after `prev_exec` (a step or a
     /// trace row). A later breakpoint is not that edge.
@@ -4277,6 +4339,8 @@ impl Inner {
                     source,
                     label: label.unwrap_or_default(),
                     branch: d.target,
+                    mem: d.mem,
+                    next: d.next,
                     is_bp: self.bps.iter().any(|b| b.enabled && b.addr == d.addr),
                     is_ip: rip == Some(d.addr),
                     hits: self.exec_hits.get(&d.addr).copied().unwrap_or(0),

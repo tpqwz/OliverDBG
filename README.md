@@ -59,7 +59,7 @@ cargo build --features gui -p oliverdbg
 
 The first window start builds `view/` if `liboliverdbg_view.so` is not beside the binary. After that, saving a file in `view/src` is enough. The toolbar shows `view N` after each load. **Open** picks a program from a file list. **Processes** lists `/proc` and attaches to the one you choose.
 
-Keys, when the command field is not focused: F7 step into, F8 step over, F9 run, F2 toggle a breakpoint on the selected line, F4 run to the selection, F12 pause. Double-click a disassembly line to toggle a breakpoint. The breakpoint list can disable or remove one. Watches are added from that tab.
+Keys, when the command field is not focused: F7 step into, F8 step over, F9 run, F2 toggle a breakpoint on the selected line, F4 run to the selection, F12 pause. Up and down move the disassembly selection, and Page Up and Page Down move it by 16 rows. The listing starts at 96 instructions and grows as the selection walks past the last row, so the pane can scroll beyond the old 48-row window. Enter follows the selected instruction: a direct branch or call goes to that target, a `call` or `jmp` through a register or a memory slot goes to the live destination, and another memory operand goes to that address. Double-click a disassembly line to toggle a breakpoint. The breakpoint list can disable or remove one. Watches are added from that tab.
 
 `help` in the command line lists the commands.
 

@@ -520,6 +520,87 @@ fn op_text(instr: &Instruction, operand: u32, reg: &impl Fn(&str) -> Option<u64>
     text
 }
 
+/// Effective address of the first memory operand. `reg` supplies a live register.
+pub fn memory_address(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>) -> Option<u64> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return None;
+    }
+    if !(0..instr.op_count()).any(|i| instr.op_kind(i) == OpKind::Memory) {
+        return None;
+    }
+    if instr.is_ip_rel_memory_operand() {
+        return Some(instr.ip_rel_memory_address());
+    }
+    mem_addr(&instr, &reg)
+}
+
+/// Register that holds a `call` or `jmp` target, when the operand is a register.
+pub fn register_target(bytes: &[u8], ip: u64) -> Option<String> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return None;
+    }
+    match instr.flow_control() {
+        FlowControl::IndirectCall | FlowControl::IndirectBranch
+            if instr.op_count() > 0 && instr.op_kind(0) == OpKind::Register =>
+        {
+            Some(reg_name(instr.op_register(0).full_register()))
+        }
+        _ => None,
+    }
+}
+
+/// True when a `call` or `jmp` reads its target from memory.
+pub fn indirect_memory_branch(bytes: &[u8], ip: u64) -> bool {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return false;
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return false;
+    }
+    matches!(
+        instr.flow_control(),
+        FlowControl::IndirectCall | FlowControl::IndirectBranch
+    ) && instr.op_count() > 0
+        && instr.op_kind(0) == OpKind::Memory
+}
+
+/// Longest instruction that ends at `addr`. `bytes[0]` is `base`, and `addr` is past `base`.
+pub fn previous_start(bytes: &[u8], base: u64, addr: u64) -> Option<u64> {
+    if addr <= base {
+        return None;
+    }
+    let max_back = 15.min((addr - base) as usize);
+    for back in (1..=max_back).rev() {
+        let start = addr - back as u64;
+        let off = (start - base) as usize;
+        if off >= bytes.len() {
+            continue;
+        }
+        let Some(insn) = disassemble(&bytes[off..], start, 1, 64).into_iter().next() else {
+            continue;
+        };
+        if insn.next == addr {
+            return Some(start);
+        }
+    }
+    None
+}
+
 fn mem_addr(instr: &Instruction, reg: &impl Fn(&str) -> Option<u64>) -> Option<u64> {
     let base = instr.memory_base();
     let index = instr.memory_index();
@@ -669,6 +750,8 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn backward_jne_reports_the_span_through_the_branch() {
         // dec ecx; jne dec
@@ -710,6 +793,26 @@ mod tests {
     }
 
     #[test]
+    fn previous_start_finds_the_instruction_that_ends_here() {
+        // nop; call $+5; ret  — 90, E8 00 00 00 00, C3
+        let bytes = [0x90, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3];
+        assert_eq!(previous_start(&bytes, 0x1000, 0x1001), Some(0x1000));
+        assert_eq!(previous_start(&bytes[1..], 0x1001, 0x1006), Some(0x1001));
+        assert_eq!(previous_start(&bytes, 0x1000, 0x1000), None);
+    }
+
+    #[test]
+    fn memory_and_register_follow_targets() {
+        let lea = [0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(memory_address(&lea, 0x1000, |_| None), Some(0x1007));
+        let load = [0x48, 0x8b, 0x45, 0xf8]; // mov rax, [rbp-8]
+        assert_eq!(memory_address(&load, 0x1000, |name| (name == "rbp").then_some(0x2000)), Some(0x1ff8));
+        assert_eq!(register_target(&[0xff, 0xd0], 0x1000).as_deref(), Some("rax"));
+        assert!(indirect_memory_branch(&[0xff, 0x15, 0x00, 0x00, 0x00, 0x00], 0x1000));
+        assert!(!indirect_memory_branch(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000));
+    }
+
+    #[test]
     fn rip_relative_lea_and_load_report_the_data_address() {
         let lea = disassemble(&[0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00], 0x1000, 1, 64);
         assert_eq!(lea[0].mem, Some(0x1007));
@@ -719,8 +822,6 @@ mod tests {
         let plain = disassemble(&[0x90], 0x1000, 1, 64);
         assert_eq!(plain[0].mem, None);
     }
-
-    use super::*;
 
     #[test]
     fn constants_include_the_mov_immediate() {
