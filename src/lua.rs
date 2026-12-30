@@ -628,6 +628,30 @@ impl Host {
         Ok(())
     }
 
+    /// Called by the command dispatcher with the parsed, lowercased name.
+    /// A prefix comes back here once it has been resolved.
+    pub(crate) fn guard_command(&self, cmd: &str, arg: Option<&str>) -> Result<()> {
+        if !self.in_callback.get() {
+            return Ok(());
+        }
+        let banned = match cmd {
+            "launch" | "open" | "attach" | "detach" | "kill" | "restart" | "quit" | "q" | "exit"
+            | "run" | "g" | "go" | "cont" | "pause" | "break"
+            | "step" | "si" | "t" | "sti" | "ai" | "animate" | "ao"
+            | "srcstep" | "ss" | "srcnext" | "sn" | "stepover" | "so" | "p" | "sto"
+            | "stepout" | "rtr" | "runto" | "rt" | "unhit"
+            | "only" | "thread" | "child" | "threadstart" | "mapalloc" | "mapprot"
+            | "modbreak" | "forkfollow" | "entrypause" | "signal" | "plugin" => true,
+            "trace" => !matches!(arg, Some("save" | "diff")),
+            "children" | "threadbreak" | "speed" => arg.is_some(),
+            _ => false,
+        };
+        if banned {
+            return Err(err(format!("{cmd} is not allowed in a breakpoint callback")));
+        }
+        Ok(())
+    }
+
     /// Drop callbacks whose breakpoint was removed outside the script.
     pub(crate) fn prune(&self, dbg: &Debugger) {
         self.callbacks.borrow_mut().retain(|cb| dbg.script_bp_exists(&cb.loc));
@@ -980,14 +1004,6 @@ impl Host {
         };
 
         def!("command", |_, line: String| {
-            if self.in_callback.get() {
-                let word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                let banned = ["launch", "open", "attach", "detach", "kill", "restart", "threadstart", "mapalloc", "mapprot"];
-                let full = crate::command::complete(&word);
-                if banned.contains(&word.as_str()) || banned.contains(&full.as_str()) {
-                    return Err(fail(format!("{word} is not allowed in a breakpoint callback")));
-                }
-            }
             let idle = !busy(dbg);
             let text = vm.guard.uncounted(|| dbg.command(&line)).map_err(fail)?;
             if idle && busy(dbg) {
@@ -1431,6 +1447,7 @@ dbg.command(line).unwrap();
             dbg.breakpoint("hit", function(hit) n = n + 1; return n == 3 end)
             local ok, text = pcall(command, "g")
             assert(ok and text:find("breakpoint"), text)
+            dbg.remove_breakpoint("hit")
             for _ = 1, 20 do assert(dbg.step().reason == "step") end
             command("ai 5")
             local co = coroutine.wrap(function() return pcall(command, "g") end)
@@ -1476,6 +1493,51 @@ dbg.command(line).unwrap();
         let out = exec(dbg, "return dbg.run_to('hit').reason");
         let out = if running(dbg).is_some() { drive_until_done(dbg).unwrap() } else { out };
         assert_eq!(out, "step");
+    }
+
+    #[test]
+    fn callbacks_cannot_control_execution() {
+        let live = launched();
+        let dbg = &live.0;
+        let pid = dbg.pid();
+        let out = exec(dbg, r#"
+            local tid = dbg.pid()
+            local banned = {
+                "'restart'", '"restart"', "re'st'art", "  RESTART", "'resta'",
+                "launch /bin/true", "open /bin/true", "attach 1", "detach", "kill", "'kill'", "quit", "q", "exit",
+                "run", "g", "'g'", "go", "cont", "pause", "break",
+                "step", "si", "t", "sti", "ai 2", "animate 2", "ao 2",
+                "srcstep", "ss", "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr",
+                "runto main", "rt main", "trace 2", "trace over 2", "unhit",
+                "only " .. tid, "'only' " .. tid, "onl " .. tid, "thread " .. tid, "child 1",
+                "threadstart main", "mapalloc 1000", "mapprot box r",
+                "modbreak", "forkfollow", "entrypause on", "children on", "threadbreak on",
+                "signal 10 pass", "speed 2", "plugin load x.so",
+            }
+            local allowed = { "r", "'regs'", "eval 1", "threads", "bl", "threadbreak", "speed", "children" }
+            local wrong = {}
+            dbg.breakpoint("hit", function()
+                for _, line in ipairs(banned) do
+                    local ok, e = pcall(command, line)
+                    if ok or not tostring(e):find("not allowed in a breakpoint callback") then
+                        wrong[#wrong + 1] = line .. ": " .. tostring(e)
+                    end
+                end
+                for _, line in ipairs(allowed) do
+                    local ok, e = pcall(command, line)
+                    if not ok then wrong[#wrong + 1] = line .. ": " .. tostring(e) end
+                end
+                checked = true
+                return true
+            end)
+            dbg.run()
+            assert(checked)
+            command("'speed' 1")
+            return table.concat(wrong, "\n")
+        "#);
+        assert_eq!(out, "");
+        assert_eq!(dbg.pid(), pid);
+        assert!(!dbg.is_running());
     }
 
     #[test]

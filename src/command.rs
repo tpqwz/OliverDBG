@@ -17,6 +17,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         return Ok(String::new());
     }
     let cmd = args[0].to_ascii_lowercase();
+    dbg.script().guard_command(&cmd, args.get(1).map(String::as_str))?;
     match cmd.as_str() {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
