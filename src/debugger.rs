@@ -2222,19 +2222,7 @@ impl Inner {
         if insn.flow == Flow::Return {
             return self.start_step();
         }
-        let rsp = self.regs.as_ref().unwrap().rsp;
-        let at_rsp = self.read_u64(rsp).unwrap_or(0);
-        let target = if self.is_exec(at_rsp) {
-            at_rsp
-        } else {
-            let rbp = self.regs.as_ref().unwrap().rbp;
-            let at_frame = self.read_u64(rbp.wrapping_add(8)).unwrap_or(0);
-            if self.is_exec(at_frame) {
-                at_frame
-            } else {
-                return Err(err("could not find a return address on the stack"));
-            }
-        };
+        let target = self.return_address()?;
         if self.on_soft() {
             self.disarm(rip)?;
             self.rearm_after_step = Some(rip);
@@ -2242,6 +2230,27 @@ impl Inner {
         self.arm_until(target)?;
         self.tgt()?.cont_all(None)?;
         Ok(())
+    }
+
+    /// Address the current function returns to. `.eh_frame` is used first so a
+    /// function with no frame pointer still finds the caller. `[rsp]` and
+    /// `[rbp+8]` are the fallback when that unwind row is missing.
+    fn return_address(&self) -> Result<u64> {
+        let regs = self.regs.as_ref().ok_or_else(|| err("no registers"))?;
+        if let Some((ra, _, _)) = self.unwind_step(regs.rip, regs.rsp, regs.rbp) {
+            if ra != regs.rip && self.is_exec(ra) {
+                return Ok(ra);
+            }
+        }
+        let at_rsp = self.read_u64(regs.rsp).unwrap_or(0);
+        if self.is_exec(at_rsp) {
+            return Ok(at_rsp);
+        }
+        let at_frame = self.read_u64(regs.rbp.wrapping_add(8)).unwrap_or(0);
+        if self.is_exec(at_frame) {
+            return Ok(at_frame);
+        }
+        Err(err("could not find a return address on the stack"))
     }
 
     fn step_sync(&mut self) -> Result<RawStop> {

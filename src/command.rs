@@ -1437,7 +1437,7 @@ t | si                     step into
 ss | srcstep               step until the source line changes
 sn | srcnext               step over calls until the source line changes
 p | so                     step over
-rtr                        step out
+rtr                        run until this function returns to its caller
 rt <expr>                  run until address
 bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
 bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
