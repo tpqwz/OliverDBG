@@ -128,6 +128,9 @@ fn asm_command_writes_scaled_index_movsxd() {
     dbg.command(&format!("asm {hit:x} call wide")).expect("asm with a symbol");
     let wide = dbg.symbol("wide").expect("wide");
     assert_eq!(dbg.disasm(hit, 1).expect("disasm")[0].branch, Some(wide));
+    let before = dbg.read_mem(hit, 8).expect("bytes");
+    assert!(dbg.command(&format!("asm {hit:x} nop ; nop ; frobnicate")).is_err());
+    assert_eq!(dbg.read_mem(hit, 8).expect("bytes"), before);
 }
 
 #[test]

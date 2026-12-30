@@ -1089,6 +1089,8 @@ impl Debugger {
     pub fn assemble_at(&self, addr: u64, text: &str) -> Result<usize> {
         let mut ip = addr;
         let mut total = 0usize;
+        // Assemble every part first so a bad one leaves memory untouched.
+        let mut parts = Vec::new();
         for part in text.split(';') {
             let part = part.trim();
             if part.is_empty() {
@@ -1100,12 +1102,16 @@ impl Debugger {
                     .or_else(|| symbols::find_name(&inner.modules, name))
                     .or_else(|| symbols::source_addr(&inner.modules, name))
             })?;
-            self.write_mem(ip, &bytes, true)?;
+            let at = ip;
             ip = ip.saturating_add(bytes.len() as u64);
             total += bytes.len();
+            parts.push((at, bytes));
         }
         if total == 0 {
             return Err(err("asm needs an instruction"));
+        }
+        for (at, bytes) in parts {
+            self.write_mem(at, &bytes, true)?;
         }
         Ok(total)
     }

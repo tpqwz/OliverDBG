@@ -286,7 +286,15 @@ fn known_encodings() {
         ("vmovdqu64 zmm0{k1}{z}, [rax+0x40]", "62 f1 fe c9 6f 40 01"),
         ("vaddps zmm0, zmm1, dword ptr [rax]{1to16}", "62 f1 74 58 58 00"),
         ("vaddps zmm0, zmm1, [rax]", "62 f1 74 48 58 00"),
+        ("vaddps zmm0, zmm1, zmm2", "62 f1 74 48 58 c2"),
         ("vaddps zmm0, zmm1, zmm2, {rz-sae}", "62 f1 74 78 58 c2"),
+        ("vfmadd231ps zmm0, zmm1, zmm2", "62 f2 75 48 b8 c2"),
+        ("vsqrtps zmm0, zmm1", "62 f1 7c 48 51 c1"),
+        ("vmaxps zmm0, zmm1, zmm2", "62 f1 74 48 5f c2"),
+        ("vmaxps zmm0, zmm1, zmm2, {sae}", "62 f1 74 18 5f c2"),
+        ("vcvtps2pd zmm0, ymm1", "62 f1 7c 48 5a c1"),
+        ("vaddsd xmm0{k1}, xmm1, xmm2", "62 f1 f7 09 58 c2"),
+        ("vcmpgtps k1, zmm0, zmm1", "62 f1 7c 48 c2 c9 0e"),
         ("vpgatherdd zmm0{k1}, [rax+zmm1*4]", "62 f2 7d 49 90 04 88"),
         ("kmovw k1, eax", "c5 f8 92 c8"),
         ("andn eax, ecx, edx", "c4 e2 70 f2 c2"),
@@ -388,6 +396,33 @@ fn bad_input_is_refused() {
     assert!(assemble_line(&"a".repeat(5000), IP).is_err());
 }
 
+/// Register forms that accept rounding or {sae} also assemble without it.
+#[test]
+fn avx512_decorators_are_optional() {
+    let mut enc = Encoder::new(64);
+    let mut fmt = IntelFormatter::new();
+    let mut failures = Vec::new();
+    let mut seen = HashSet::new();
+    for form in &table::table().forms {
+        let info = form.proto.code().op_code();
+        if !(info.can_use_rounding_control() || info.can_suppress_all_exceptions()) {
+            continue;
+        }
+        let mut p = form.proto;
+        p.set_rounding_control(RoundingControl::None);
+        p.set_suppress_all_exceptions(false);
+        let Ok(bytes) = encode(&mut enc, &p, table::PROBE_IP) else { continue };
+        if decode(&bytes, table::PROBE_IP).code() != p.code() || !seen.insert(p.code()) {
+            continue;
+        }
+        if let Err(e) = round_trip(&mut fmt, &bytes, table::PROBE_IP) {
+            failures.push(e);
+        }
+    }
+    assert!(failures.is_empty(), "{} failures\n{}", failures.len(), failures[..failures.len().min(40)].join("\n"));
+    assert!(seen.len() > 200, "{} encodings", seen.len());
+}
+
 /// Every encoding in the table, with varied registers, immediates, addresses,
 /// masks, broadcasts, and prefixes.
 #[test]
@@ -425,6 +460,15 @@ fn whole_instruction_set_round_trips() {
                 p.set_memory_index_scale(4);
             }
             variants.push(p);
+        }
+        if !has_mem && info.can_use_rounding_control() {
+            let mut q = form.proto;
+            q.set_rounding_control(RoundingControl::RoundUp);
+            variants.push(q);
+        } else if !has_mem && info.can_suppress_all_exceptions() {
+            let mut q = form.proto;
+            q.set_suppress_all_exceptions(true);
+            variants.push(q);
         }
         let mut q = form.proto;
         if info.can_use_op_mask_register() {

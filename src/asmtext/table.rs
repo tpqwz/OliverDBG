@@ -546,8 +546,20 @@ fn build() -> Table {
             if use_mem && stringy {
                 continue;
             }
-            let Some(proto) = prototype(code, use_mem, 0x0f, false) else { continue };
-            let Some(insn) = round(&mut enc, &proto) else { continue };
+            let Some(mut proto) = prototype(code, use_mem, 0x0f, false) else { continue };
+            // Most EVEX codes also encode without rounding or {sae}. Keep the
+            // decorator on the prototype only when the code requires it.
+            let mut bare = proto;
+            bare.set_rounding_control(RoundingControl::None);
+            bare.set_suppress_all_exceptions(false);
+            let insn = if let Some(insn) = round(&mut enc, &bare) {
+                proto = bare;
+                insn
+            } else if let Some(insn) = round(&mut enc, &proto) {
+                insn
+            } else {
+                continue;
+            };
             b.add_variant(&insn);
             if kinds.contains(&K::sti_opcode) {
                 let mut p = proto;
