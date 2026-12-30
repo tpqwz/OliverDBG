@@ -18,7 +18,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         return Ok(String::new());
     }
     let cmd = args[0].to_ascii_lowercase();
-    match cmd.as_str() {
+    let out = match cmd.as_str() {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
         "launch" | "open" => cmd_launch(dbg, &args[1..]),
@@ -564,7 +564,68 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             }
         }
         other => resolve_prefix(dbg, line, other),
+    };
+    if let Ok(text) = &out {
+        if listed_command(&cmd, &args) {
+            dbg.set_listed(&cmd, text, result_rows(text));
+        }
     }
+    out
+}
+
+fn listed_command(cmd: &str, args: &[String]) -> bool {
+    if cmd == "refs" && args.get(1).is_some_and(|word| word == "keep") {
+        return false;
+    }
+    matches!(
+        cmd,
+        "find" | "findnext" | "findasm" | "findseq" | "findconst" | "findinter" | "xref" | "refs" | "scanlist"
+    )
+}
+
+/// First address on a search or reference line. `refs` prints `code <from> -> <to>`,
+/// and the click follows the instruction that named the target.
+pub fn result_rows(text: &str) -> Vec<crate::debugger::ResultRow> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if let Some(addr) = result_addr(line) {
+            rows.push(crate::debugger::ResultRow {
+                addr,
+                text: line.to_string(),
+            });
+        }
+        if rows.len() >= crate::error::MAX_SEARCH_HITS {
+            break;
+        }
+    }
+    rows
+}
+
+fn result_addr(line: &str) -> Option<u64> {
+    let line = line.trim();
+    if line.is_empty()
+        || line.starts_with("not ")
+        || line.starts_with("no ")
+        || line.ends_with(" shown")
+    {
+        return None;
+    }
+    let mut tokens = line.split_whitespace();
+    let first = tokens.next()?;
+    let tok = if first == "code" || first == "const" {
+        tokens.next()?
+    } else {
+        first
+    };
+    let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    // A bare decimal count is not an address. Search output writes 0x.
+    if !tok.starts_with("0x") && !tok.starts_with("0X") && hex.len() < 4 {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
 }
 
 fn cmd_trace(dbg: &Debugger, line: &str, args: &[String]) -> Result<String> {
@@ -1857,5 +1918,21 @@ mod tests {
         assert_eq!(text.bytes, b"oliverdbg-unique-string".iter().copied().map(Some).collect::<Vec<_>>());
         let exact = parse_find("48 8b 01").unwrap();
         assert_eq!(exact.bytes, vec![Some(0x48), Some(0x8b), Some(0x01)]);
+    }
+
+    #[test]
+    fn search_and_reference_lines_keep_a_follow_address() {
+        let find = result_rows("0x401000\n0x401010");
+        assert_eq!(find.iter().map(|row| row.addr).collect::<Vec<_>>(), vec![0x401000, 0x401010]);
+        let asm = result_rows("0x401020  call 401100h  usleep");
+        assert_eq!(asm[0].addr, 0x401020);
+        assert!(asm[0].text.contains("call"));
+        let refs = result_rows("code 0x401030 -> 0x402000\nconst 0x403000 -> 0x402000");
+        assert_eq!(refs.iter().map(|row| row.addr).collect::<Vec<_>>(), vec![0x401030, 0x403000]);
+        let scan = result_rows("2 shown\n0x7fff0000  12\n0x7fff0004  12");
+        assert_eq!(scan.iter().map(|row| row.addr).collect::<Vec<_>>(), vec![0x7fff0000, 0x7fff0004]);
+        assert!(result_rows("not found").is_empty());
+        assert!(result_rows("no xrefs to 0x401000").is_empty());
+        assert!(result_rows("no hits").is_empty());
     }
 }

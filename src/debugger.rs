@@ -429,6 +429,17 @@ struct Inner {
     call_scratch: Option<u64>,
     /// Last `find` pattern, and the address a repeat continues after.
     last_find: Option<LastFind>,
+    /// Last search or reference list. The window draws these rows as clicks.
+    listed_kind: String,
+    listed_text: String,
+    listed_rows: Vec<ResultRow>,
+}
+
+/// One address from `find`, `findasm`, `xref`, `refs`, or `scanlist`.
+#[derive(Clone, Debug)]
+pub struct ResultRow {
+    pub addr: u64,
+    pub text: String,
 }
 
 struct LastFind {
@@ -866,6 +877,21 @@ impl Debugger {
     }
     pub fn last_graph(&self) -> String {
         self.inner.borrow().last_graph.clone()
+    }
+    pub fn listed_kind(&self) -> String {
+        self.inner.borrow().listed_kind.clone()
+    }
+    pub fn listed_text(&self) -> String {
+        self.inner.borrow().listed_text.clone()
+    }
+    pub fn listed_rows(&self) -> Vec<ResultRow> {
+        self.inner.borrow().listed_rows.clone()
+    }
+    pub fn set_listed(&self, kind: &str, text: &str, rows: Vec<ResultRow>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.listed_kind = kind.to_string();
+        inner.listed_text = text.to_string();
+        inner.listed_rows = rows;
     }
     pub fn define_struct(&self, name: &str, spec: Vec<(String, u64, String)>) -> Result<()> {
         self.inner.borrow_mut().define_struct(name, spec)
@@ -1774,6 +1800,9 @@ impl Inner {
             session_key: None,
             call_scratch: None,
             last_find: None,
+            listed_kind: String::new(),
+            listed_text: String::new(),
+            listed_rows: Vec::new(),
         }
     }
 
@@ -1990,6 +2019,9 @@ impl Inner {
         self.speed_shown = None;
         self.call_scratch = None;
         self.last_find = None;
+        self.listed_kind.clear();
+        self.listed_text.clear();
+        self.listed_rows.clear();
         self.dead = false;
     }
 

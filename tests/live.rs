@@ -4977,3 +4977,59 @@ fn find_matches_masks_utf16_and_continues() {
         "masked find missed executable {code:#x}:\n{in_code}"
     );
 }
+
+#[test]
+fn search_and_reference_results_keep_a_follow_address() {
+    let (dbg, _bomb) = launched();
+    let tag = dbg.symbol("tag").expect("tag");
+    let found = dbg.command("find oliverdbg-unique-string").expect("find");
+    assert!(found.contains(&format!("{tag:#x}")), "{found}");
+    let find_rows = dbg.listed_rows();
+    assert!(
+        find_rows.iter().any(|row| row.addr == tag),
+        "find rows missed {tag:#x}: {:?}",
+        find_rows.iter().map(|row| row.addr).collect::<Vec<_>>()
+    );
+    assert_eq!(dbg.listed_text(), found);
+
+    let asm = dbg.command("findasm call usleep").expect("findasm");
+    let asm_addr = asm
+        .lines()
+        .find_map(|line| u64::from_str_radix(line.split_whitespace().next()?.trim_start_matches("0x"), 16).ok())
+        .expect(&asm);
+    assert!(
+        dbg.listed_rows().iter().any(|row| row.addr == asm_addr),
+        "findasm rows missed {asm_addr:#x}"
+    );
+    assert!(dbg.listed_rows().iter().any(|row| row.text.contains("call")), "{:?}", dbg.listed_rows());
+
+    dbg.command("analyze").expect("analyze");
+    let main = dbg.symbol("main").expect("main");
+    let xrefs = dbg.command(&format!("xref {main:x}")).expect("xref");
+    if !xrefs.starts_with("no xrefs") {
+        let first = u64::from_str_radix(xrefs.lines().next().unwrap().trim_start_matches("0x"), 16).expect(&xrefs);
+        assert!(
+            dbg.listed_rows().iter().any(|row| row.addr == first),
+            "xref rows missed {first:#x}:\n{xrefs}"
+        );
+    }
+
+    let scanned = dbg.command("scan u32 eq 0").expect("scan");
+    assert!(scanned.contains("hits"), "{scanned}");
+    let list = dbg.command("scanlist").expect("scanlist");
+    if !list.starts_with("no hits") {
+        let hit = list
+            .lines()
+            .find_map(|line| {
+                let tok = line.split_whitespace().next()?;
+                let hex = tok.strip_prefix("0x")?;
+                u64::from_str_radix(hex, 16).ok()
+            })
+            .expect(&list);
+        assert!(
+            dbg.listed_rows().iter().any(|row| row.addr == hit),
+            "scanlist rows missed {hit:#x}:\n{list}"
+        );
+    }
+    assert_eq!(dbg.command("find oliverdbg-unique-string").expect("find again"), found);
+}
