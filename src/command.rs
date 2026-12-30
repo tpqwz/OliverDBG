@@ -31,6 +31,11 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             None => Ok(dbg.launch_cwd_text()),
             Some(dir) => dbg.set_launch_cwd(Some(dir)),
         }
+        "core" => {
+            let path = need(&args, 1)?;
+            let stop = dbg.open_core(Path::new(path))?;
+            Ok(fmt_stop(dbg, &stop))
+        }
         "attach" => {
             let pid = need(&args, 1)?.parse::<i32>().map_err(|_| err("pid is not an integer"))?;
             if dbg.pid() == Some(pid) {
@@ -639,7 +644,7 @@ fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "quit", "q", "exit", "launch", "open", "loadlib", "call", "cwd", "attach", "detach", "kill", "restart", "run", "g",
+    "help", "quit", "q", "exit", "launch", "open", "loadlib", "call", "cwd", "core", "attach", "detach", "kill", "restart", "run", "g",
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
@@ -1531,6 +1536,7 @@ launch [--cwd <dir>] <path> [args...]  start a program and stop at the loader
 loadlib <path>             map a shared library and stop after it is loaded
 call <expr> [args...]      call that address. integer arguments, hex by default. prints the return
 cwd [dir|inherit]          working directory for the next launch
+core <path>                open a core dump. registers and memory, read-only
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
 detach | kill | restart    restart runs the last launch again, including while it is running. breakpoints stay
 g | run                    continue

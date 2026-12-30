@@ -49,6 +49,8 @@ pub struct Target {
     foreign: HashMap<i32, bool>,
     /// Threads the user suspended. `cont_all` leaves them stopped.
     held: HashSet<i32>,
+    /// A core dump. Live ptrace methods refuse while this is set.
+    core: Option<crate::corefile::Image>,
 }
 
 impl Target {
@@ -162,7 +164,82 @@ impl Target {
             extra: Vec::new(),
             foreign: HashMap::new(),
             held: HashSet::new(),
+            core: None,
         })
+    }
+
+    pub fn open_core(path: &Path) -> Result<Self> {
+        let image = crate::corefile::Image::open(path)?;
+        let pid = image.pid;
+        let mut threads = HashMap::new();
+        for thread in &image.threads {
+            threads.insert(thread.tid, false);
+        }
+        let current = image.threads[0].tid;
+        let signal = image.signal;
+        let fault = image.fault;
+        let mut target = Self {
+            pid,
+            mem: -1,
+            current,
+            threads,
+            resumed: HashMap::new(),
+            stopping: HashSet::new(),
+            stale_stops: HashSet::new(),
+            opts: Options::empty(),
+            hw: Vec::new(),
+            gadget: None,
+            notes: Vec::new(),
+            kill_on_drop: false,
+            break_on_thread: false,
+            break_on_thread_exit: false,
+            follow_fork: false,
+            keep_children: false,
+            children: Vec::new(),
+            extra: Vec::new(),
+            foreign: HashMap::new(),
+            held: HashSet::new(),
+            core: Some(image),
+        };
+        let fault_text = if fault != 0 {
+            format!(" fault {fault:#x}")
+        } else {
+            String::new()
+        };
+        target.notes.push(format!(
+            "core {} signal {signal}{fault_text}",
+            path.display()
+        ));
+        Ok(target)
+    }
+
+    pub fn is_core(&self) -> bool {
+        self.core.is_some()
+    }
+
+    pub fn core_signal(&self) -> Option<i32> {
+        self.core.as_ref().map(|image| image.signal)
+    }
+
+    pub fn core_program(&self) -> Option<PathBuf> {
+        self.core.as_ref().and_then(|image| image.program.clone())
+    }
+
+    pub fn core_name(&self, tid: i32) -> Option<String> {
+        let image = self.core.as_ref()?;
+        if image.thread(tid).is_some() && !image.name.is_empty() {
+            Some(image.name.clone())
+        } else {
+            None
+        }
+    }
+
+    fn need_live(&self) -> Result<()> {
+        if self.core.is_some() {
+            Err(err("core dump is read-only"))
+        } else {
+            Ok(())
+        }
     }
 
     fn seize_threads(&mut self) -> Result<()> {
@@ -226,6 +303,7 @@ impl Target {
         self.held.contains(&tid)
     }
     pub fn set_held(&mut self, tid: i32, held: bool) -> Result<()> {
+        self.need_live()?;
         if !self.threads.contains_key(&tid) {
             return Err(err(format!("no thread {tid}")));
         }
@@ -239,6 +317,7 @@ impl Target {
     /// Set one stopped thread's name. `/proc/.../comm` rejects a write from
     /// another process, so the thread runs `prctl(PR_SET_NAME)` itself.
     pub fn set_comm(&mut self, tid: i32, name: &str) -> Result<()> {
+        self.need_live()?;
         if !self.threads.contains_key(&tid) {
             return Err(err(format!("no thread {tid}")));
         }
@@ -271,6 +350,7 @@ impl Target {
     /// End one stopped thread with `exit`. The thread-group leader stays
     /// while other threads are alive, because its exit is reported as the process.
     pub fn exit_thread(&mut self, tid: i32) -> Result<()> {
+        self.need_live()?;
         if !self.threads.contains_key(&tid) {
             return Err(err(format!("no thread {tid}")));
         }
@@ -384,6 +464,7 @@ impl Target {
     /// Point register and memory commands at a collected fork child.
     /// The parent pid stays the target and stays traced.
     pub fn select_child(&mut self, child: i32) -> Result<()> {
+        self.need_live()?;
         if !self.children.contains(&child) {
             return Err(err(format!("no child {child}")));
         }
@@ -408,6 +489,7 @@ impl Target {
     /// Reopen `/proc/<pid>/mem` after exec. The old descriptor still names the
     /// process, but a fresh open is what the new address space is read through.
     pub fn reopen_mem(&mut self) -> Result<()> {
+        self.need_live()?;
         let mem_path = CString::new(format!("/proc/{}/mem", self.pid)).unwrap();
         // SAFETY: the path is a NUL-terminated string we just built.
         let mem = unsafe { libc::open(mem_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
@@ -428,6 +510,7 @@ impl Target {
 
     /// The exec replaced this process. Other threads of it are gone.
     pub fn note_exec(&mut self, tid: i32) -> Result<()> {
+        self.need_live()?;
         self.foreign.remove(&tid);
         self.threads.clear();
         self.threads.insert(tid, false);
@@ -440,6 +523,7 @@ impl Target {
     /// Point memory and register operations at a fork child. The parent stays
     /// traced and stopped, and is killed with the child when this target drops.
     pub fn focus_child(&mut self, child: i32) -> Result<()> {
+        self.need_live()?;
         if !self.threads.contains_key(&child) && !self.foreign.contains_key(&child) {
             return Err(err(format!("no child {child}")));
         }
@@ -487,6 +571,9 @@ impl Target {
                 buf.len()
             )));
         }
+        if let Some(image) = self.core.as_ref() {
+            return image.read(addr, buf);
+        }
         let mut done = 0;
         while done < buf.len() {
             // SAFETY: self.mem is the /proc/pid/mem fd opened in from_stopped.
@@ -516,6 +603,7 @@ impl Target {
     }
 
     pub fn write_mem(&self, addr: u64, buf: &[u8]) -> Result<()> {
+        self.need_live()?;
         if buf.len() > MAX_READ {
             return Err(err(format!(
                 "refusing to write {} bytes (cap is {MAX_READ})",
@@ -551,11 +639,23 @@ impl Target {
 
     /// Thread-pointer base of one stopped thread. Does not change `current`.
     pub fn fs_base(&self, tid: i32) -> Result<u64> {
+        if let Some(image) = self.core.as_ref() {
+            return image
+                .thread(tid)
+                .map(|thread| thread.regs.fs_base)
+                .ok_or_else(|| err(format!("no thread {tid}")));
+        }
         let raw = ptrace::getregs(Pid::from_raw(tid)).map_err(|e| err(format!("getregs {tid}: {e}")))?;
         Ok(raw.fs_base)
     }
 
     pub fn regs(&self) -> Result<RegSet> {
+        if let Some(image) = self.core.as_ref() {
+            return image
+                .thread(self.current)
+                .map(|thread| thread.regs.clone())
+                .ok_or_else(|| err("no registers"));
+        }
         let raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
         let mut regs = from_libc(&raw);
         regs.xmm = read_xmm(self.current)?;
@@ -570,6 +670,7 @@ impl Target {
     }
 
     pub fn set_regs(&self, regs: &RegSet) -> Result<()> {
+        self.need_live()?;
         let mut raw = ptrace::getregs(Pid::from_raw(self.current)).map_err(|e| err(format!("getregs: {e}")))?;
         raw.rax = regs.rax;
         raw.rbx = regs.rbx;
@@ -599,12 +700,16 @@ impl Target {
     }
 
     pub fn maps(&self) -> Result<Vec<Region>> {
+        if let Some(image) = self.core.as_ref() {
+            return Ok(image.maps());
+        }
         let text = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
             .map_err(|e| err(format!("maps: {e}")))?;
         Ok(text.lines().filter_map(parse_map_line).collect())
     }
 
     pub fn cont_only(&mut self, tid: i32) -> Result<()> {
+        self.need_live()?;
         if !self.threads.contains_key(&tid) && !self.foreign.contains_key(&tid) {
             return Err(err(format!("no thread {tid}")));
         }
@@ -615,6 +720,7 @@ impl Target {
     }
 
     pub fn cont_all(&mut self, sig: Option<i32>) -> Result<()> {
+        self.need_live()?;
         let current = self.current;
         if sig.is_some() && self.held.contains(&current) {
             return Err(err(format!("thread {current} is suspended")));
@@ -662,6 +768,7 @@ impl Target {
     /// signal can enter the handler. A later restart of the same step passes
     /// no signal: the first resume already injected it.
     pub fn step_with(&mut self, tid: i32, sig: Option<i32>) -> Result<()> {
+        self.need_live()?;
         let signal = sig.and_then(|s| Signal::try_from(s).ok());
         ptrace::step(Pid::from_raw(tid), signal).map_err(|e| err(format!("step {tid}: {e}")))?;
         self.mark_running(tid, true);
@@ -681,6 +788,7 @@ impl Target {
     }
 
     pub fn interrupt_one(&mut self, tid: i32) -> Result<()> {
+        self.need_live()?;
         if !self.is_running(tid) {
             return Ok(());
         }
@@ -709,6 +817,7 @@ impl Target {
     }
 
     pub fn wait(&mut self, nonblock: bool) -> Result<Option<RawStop>> {
+        self.need_live()?;
         // Wait only for this target's threads. waitpid(-1) would reap another
         // child of the same process, including a second debug session.
         loop {
@@ -909,6 +1018,7 @@ impl Target {
     }
 
     pub fn set_hw(&mut self, slots: &[HwSlot]) -> Result<()> {
+        self.need_live()?;
         if slots.len() > 4 {
             return Err(err("only 4 hardware breakpoints fit in DR0-DR3"));
         }
@@ -959,21 +1069,31 @@ impl Target {
     }
 
     pub fn dr6(&self, tid: i32) -> Result<u64> {
+        self.need_live()?;
         let v = ptrace::read_user(Pid::from_raw(tid), dr_addr(6)).map_err(|e| err(format!("dr6: {e}")))?;
         Ok(v as u64)
     }
 
     pub fn clear_dr6(&self, tid: i32) -> Result<()> {
+        self.need_live()?;
         write_dr(Pid::from_raw(tid), 6, 0)
     }
 
     /// `si_code` of the signal this thread stopped for.
     pub fn sig_code(&self, tid: i32) -> Result<i32> {
+        if self.core.is_some() {
+            let _ = tid;
+            return Ok(1);
+        }
         let info = ptrace::getsiginfo(Pid::from_raw(tid)).map_err(|e| err(format!("siginfo: {e}")))?;
         Ok(info.si_code)
     }
 
     pub fn fault_addr(&self, tid: i32) -> Result<u64> {
+        if let Some(image) = self.core.as_ref() {
+            let _ = tid;
+            return Ok(image.fault);
+        }
         let info = ptrace::getsiginfo(Pid::from_raw(tid)).map_err(|e| err(format!("siginfo: {e}")))?;
         // SAFETY: the thread is stopped. For SIGSEGV the kernel fills the
         // sigfault member, and si_addr is that faulting address. Callers use
@@ -983,6 +1103,7 @@ impl Target {
     }
 
     pub fn remote_mprotect(&mut self, addr: u64, len: u64, prot: i32) -> Result<()> {
+        self.need_live()?;
         let gadget = self.syscall_gadget()?;
         let saved = self.regs()?;
         let mut next = saved.clone();
@@ -1017,6 +1138,7 @@ impl Target {
     }
 
     pub fn remote_syscall(&mut self, nr: u64, args: [u64; 6]) -> Result<u64> {
+        self.need_live()?;
         let gadget = self.syscall_gadget()?;
         let saved = self.regs()?;
         let mut next = saved.clone();
@@ -1078,6 +1200,11 @@ impl Target {
 
     pub fn detach(mut self) -> Result<()> {
         self.kill_on_drop = false;
+        if self.core.is_some() {
+            self.threads.clear();
+            self.core = None;
+            return Ok(());
+        }
         let tids = self.traced_ids();
         for tid in &tids {
             if self.is_running(*tid) {

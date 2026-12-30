@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/sighand.c");
     println!("cargo:rerun-if-changed=fixtures/loadlib.c");
     println!("cargo:rerun-if-changed=fixtures/exportlib.c");
+    println!("cargo:rerun-if-changed=fixtures/crash.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -183,6 +184,15 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/exportlib.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/crash.c", "-o"])
+        .arg(out.join("crash"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/crash.c");
     }
 
     for (src, dest) in [

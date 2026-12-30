@@ -77,6 +77,26 @@ fn loadlib_does_not_use_a_shell() {
 }
 
 #[test]
+fn core_rejects_a_program_and_does_not_use_a_shell() {
+    let marker = Path::new("/tmp/oliverdbg-core-pwned");
+    let _ = std::fs::remove_file(marker);
+    let dbg = fresh();
+    let exe = Path::new(env!("OUT_DIR")).join("loop");
+    let err = dbg
+        .command(&format!("core {} && touch /tmp/oliverdbg-core-pwned", exe.display()))
+        .unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+    assert!(!marker.exists(), "core passed the path through a shell");
+    assert!(dbg.pid().is_none());
+
+    let junk = std::env::temp_dir().join("oliverdbg-truncated.core");
+    std::fs::write(&junk, b"\x7fELF truncated").unwrap();
+    let err = dbg.command(&format!("core {}", junk.display())).unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+    let _ = std::fs::remove_file(&junk);
+}
+
+#[test]
 fn missing_plugin_is_an_error() {
     let dbg = fresh();
     let err = dbg

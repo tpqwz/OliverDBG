@@ -28,6 +28,10 @@ fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
 }
 
+fn crash_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("crash")
+}
+
 fn u32_at(dbg: &Debugger, addr: u64) -> u32 {
     let b = dbg.read_mem(addr, 4).expect("read");
     u32::from_le_bytes(b.try_into().unwrap())
@@ -3753,6 +3757,84 @@ fn loadlib_refuses_a_missing_library_and_a_live_session() {
     live.set_blocking(true);
     let err = live
         .command(&format!("loadlib {}", exportlib().display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("kill or detach"), "{err}");
+}
+
+fn write_crash_core() -> (PathBuf, PathBuf) {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("c{}{n}", std::process::id() % 100_000);
+    let dir = std::env::temp_dir();
+    let exe = dir.join(&name);
+    std::fs::copy(crash_bin(), &exe).expect("copy crash");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: libc::RLIM_INFINITY,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("crash");
+    let pid = child.id();
+    let status = child.wait().expect("wait crash");
+    assert!(!status.success(), "crash fixture exited cleanly");
+    let core = dir.join(format!("core.{name}.{pid}"));
+    if core.is_file() {
+        return (exe, core);
+    }
+    let mut found = None;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&format!("core.{name}.")) {
+                found = Some(ent.path());
+                break;
+            }
+        }
+    }
+    let core = found.unwrap_or_else(|| panic!("no core for {name} pid {pid}"));
+    (exe, core)
+}
+
+#[test]
+fn core_dump_shows_the_crash_and_refuses_to_run() {
+    let (exe, core) = write_crash_core();
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let stop = dbg
+        .command(&format!("core {}", core.display()))
+        .expect("core");
+    assert!(stop.contains("SIGSEGV"), "{stop}");
+    let crash = dbg.symbol("crash_here").expect("crash_here");
+    let rip = reg(&dbg, "rip");
+    assert!(rip >= crash && rip < crash + 64, "rip {rip:#x} crash {crash:#x}");
+    let marker = dbg.symbol("marker").expect("marker");
+    assert_eq!(u32_at(&dbg, marker), 0xa1b2c3d4);
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains(exe.file_name().unwrap().to_str().unwrap()), "{maps}");
+    let listing = dbg.command(&format!("u {rip:x}")).expect("disasm");
+    assert!(!listing.trim().is_empty(), "{listing}");
+    let run = dbg.command("g").unwrap_err();
+    assert!(run.to_string().contains("read-only"), "{run}");
+    let set = dbg.command("set rax 1").unwrap_err();
+    assert!(set.to_string().contains("read-only"), "{set}");
+    dbg.command("detach").expect("detach");
+    let _ = std::fs::remove_file(&core);
+    let _ = std::fs::remove_file(&exe);
+
+    let (live, _bomb) = launched();
+    let err = live
+        .command(&format!("core {}", core.display()))
         .unwrap_err();
     assert!(err.to_string().contains("kill or detach"), "{err}");
 }
