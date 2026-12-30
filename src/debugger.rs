@@ -2253,11 +2253,20 @@ impl Inner {
         self.timing_from = self.rip().ok();
         self.exec_tick = Some(std::time::Instant::now());
         let tid = self.tgt()?.current();
-        self.tgt()?.step_one(tid)?;
+        // A pending signal is delivered with the step, so the stop is the
+        // first instruction of the handler. Without that, the step would
+        // discard the signal and run the interrupted instruction.
+        let sig = self.pending_signal.take();
+        self.tgt()?.step_with(tid, sig)?;
         Ok(())
     }
 
     fn start_over(&mut self) -> Result<()> {
+        // The interrupted instruction has not run. Deliver the signal and
+        // land in the handler, the same stop as step into.
+        if self.pending_signal.is_some() {
+            return self.start_step();
+        }
         let rip = self.rip()?;
         let insn = self.decode_one(rip)?;
         // A call returns to the next instruction. A repeated string instruction
@@ -2289,7 +2298,8 @@ impl Inner {
             self.rearm_after_step = Some(rip);
         }
         self.arm_until(target)?;
-        self.tgt()?.cont_all(None)?;
+        let sig = self.pending_signal.take();
+        self.tgt()?.cont_all(sig)?;
         Ok(())
     }
 

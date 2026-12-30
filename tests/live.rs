@@ -20,6 +20,10 @@ fn wide() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("wide")
 }
 
+fn sighand() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("sighand")
+}
+
 fn plugin(name: &str) -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join(name)
 }
@@ -1509,6 +1513,58 @@ fn a_passed_signal_is_delivered() {
     assert!(stop.contains("signal (10)"), "{stop}");
     assert!(stop.contains("rip 0x0"), "{stop}");
     assert!(!stop.contains(&format!("{next:#x}")), "{stop}");
+}
+
+fn stopped_on_usr1() -> (oliverdbg::Debugger, Bomb, u64) {
+    let dbg = fresh();
+    let launched = dbg.launch(&sighand(), &[]).expect("launch");
+    let bomb = Bomb::arm(launched.pid);
+    dbg.set_blocking(true);
+    let park = dbg.symbol("park").expect("park");
+    let stop = run_until(&dbg, park);
+    assert_eq!(stop.rip, park);
+    dbg.command(&format!("bc {park:x}")).expect("clear park");
+    dbg.command("signal 10 stop").expect("policy");
+    let status = std::process::Command::new("kill")
+        .args(["-USR1", &dbg.pid().expect("pid").to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("signal (10)"), "{stop}");
+    let handler = dbg.symbol("on_usr1").expect("handler");
+    (dbg, bomb, handler)
+}
+
+#[test]
+fn step_into_a_pending_signal_enters_the_handler() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let interrupted = dbg.stop().expect("signal").rip;
+    assert_ne!(interrupted, handler, "already in the handler");
+    let stop = dbg.command("step").expect("step");
+    assert!(stop.contains(&format!("{handler:#x}")), "{stop}");
+    assert_eq!(dbg.stop().expect("handler").rip, handler);
+}
+
+#[test]
+fn step_over_a_pending_signal_enters_the_handler() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let stop = dbg.command("stepover").expect("stepover");
+    assert!(stop.contains(&format!("{handler:#x}")), "{stop}");
+    assert_eq!(dbg.stop().expect("handler").rip, handler);
+}
+
+#[test]
+fn a_swallowed_signal_is_not_entered_by_step() {
+    let (dbg, _bomb, handler) = stopped_on_usr1();
+    let swallowed = dbg.command("signal swallow").expect("swallow");
+    assert!(swallowed.contains("signal"), "{swallowed}");
+    assert!(!swallowed.contains("no pending"), "{swallowed}");
+    dbg.command("step").expect("step");
+    let rip = dbg.stop().expect("step").rip;
+    assert_ne!(rip, handler, "step entered the handler after swallow");
+    let hits = dbg.symbol("hits").expect("hits");
+    assert_eq!(u32_at(&dbg, hits), 0, "handler ran after swallow");
 }
 
 #[test]

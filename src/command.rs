@@ -1452,7 +1452,7 @@ attach <pid>               attach. Needs the target to be a child, or ptrace_sco
 detach | kill | restart    restart runs the last launch again, including while it is running. breakpoints stay
 g | run                    continue
 pause                      interrupt a running target
-t | si                     step into
+t | si                     step into. a pending signal enters its handler
 ss | srcstep               step until the source line changes
 sn | srcnext               step over calls until the source line changes
 p | so                     step over a call or a repeated string instruction

@@ -435,7 +435,15 @@ impl Target {
     }
 
     pub fn step_one(&mut self, tid: i32) -> Result<()> {
-        ptrace::step(Pid::from_raw(tid), None).map_err(|e| err(format!("step {tid}: {e}")))?;
+        self.step_with(tid, None)
+    }
+
+    /// Single-step `tid`. A signal is delivered first, so a stop on that
+    /// signal can enter the handler. A later restart of the same step passes
+    /// no signal: the first resume already injected it.
+    pub fn step_with(&mut self, tid: i32, sig: Option<i32>) -> Result<()> {
+        let signal = sig.and_then(|s| Signal::try_from(s).ok());
+        ptrace::step(Pid::from_raw(tid), signal).map_err(|e| err(format!("step {tid}: {e}")))?;
         self.threads.insert(tid, true);
         self.resumed.insert(tid, Resumed::Step);
         Ok(())
