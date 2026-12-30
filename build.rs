@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=fixtures/loop.c");
+    println!("cargo:rerun-if-changed=fixtures/after.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
     println!("cargo:rerun-if-changed=fixtures/threads.c");
@@ -12,6 +13,9 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/xrefstr.c");
     println!("cargo:rerun-if-changed=fixtures/wide.c");
     println!("cargo:rerun-if-changed=fixtures/sighand.c");
+    println!("cargo:rerun-if-changed=fixtures/loadlib.c");
+    println!("cargo:rerun-if-changed=fixtures/exportlib.c");
+    println!("cargo:rerun-if-changed=fixtures/crash.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -52,6 +56,16 @@ fn main() {
         panic!("gcc failed to build fixtures/ctor.c");
     }
 
+    let after = out.join("after");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/after.c", "-o"])
+        .arg(&after)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/after.c");
+    }
+
     let status = Command::new("gcc")
         .args([
             "-O0",
@@ -60,6 +74,7 @@ fn main() {
             "-pthread",
             "-ldl",
             &format!("-DCTOR_SO=\"{}\"", ctor.display()),
+            &format!("-DAFTER_PATH=\"{}\"", after.display()),
             "fixtures/loop.c",
             "-o",
         ])
@@ -149,6 +164,35 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/sighand.c");
+    }
+
+    let loadlib = out.join("loadlib");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/loadlib.c", "-ldl", "-o"])
+        .arg(&loadlib)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/loadlib.c");
+    }
+    println!("cargo:rustc-env=OLIVERDBG_LOADLIB={}", loadlib.display());
+
+    let status = Command::new("gcc")
+        .args(["-shared", "-fPIC", "-O0", "-g", "fixtures/exportlib.c", "-o"])
+        .arg(out.join("exportlib.so"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/exportlib.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/crash.c", "-o"])
+        .arg(out.join("crash"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/crash.c");
     }
 
     for (src, dest) in [

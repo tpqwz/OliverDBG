@@ -17,8 +17,11 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::raw::{c_char, c_void};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const PAGE: u64 = 4096;
+/// Longest memory-breakpoint range. A larger request would guard too many pages.
+const MAX_MEM_RANGE: u64 = 1 << 20;
 /// `si_code` values of a SIGTRAP: a finished single step, and an int3.
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
@@ -86,11 +89,13 @@ pub enum StopReason {
     Exit { code: i32 },
     Exec,
     NewThread { tid: i32 },
+    /// Stopped at `PTRACE_EVENT_EXIT`. The thread has not left the process yet.
+    ThreadExit { tid: i32, code: i32 },
     NewModule { name: String },
     Unload { name: String },
     /// A module constructor from `.init_array`. `addr` is that function.
     Init { addr: u64 },
-    /// Stopped in the child after `fork`. Later register and memory commands use the child.
+    /// Stopped in the child after `fork` or `vfork`. Later register and memory commands use the child.
     Fork,
 }
 
@@ -195,7 +200,10 @@ pub struct ThreadInfo {
     pub running: bool,
     pub current: bool,
     pub priority: i64,
+    pub nice: i64,
     pub suspended: bool,
+    pub held: bool,
+    pub name: String,
     pub fs_base: u64,
 }
 
@@ -230,11 +238,25 @@ struct Bp {
     condition: Option<String>,
     log_only: bool,
     log_text: Option<String>,
+    /// Log decoded arguments when this breakpoint is hit.
+    log_args: bool,
+    /// Log the return value when the call or function returns.
+    log_ret: bool,
     temporary: bool,
     once: bool,
     hits: u32,
     /// Log this many hits and keep running. 0 means stop on the hit.
     cap: u32,
+}
+
+/// A return the debugger is waiting to log. `planted` means this catch owns
+/// the temporary breakpoint at `ret`.
+#[derive(Clone)]
+struct RetCatch {
+    tid: i32,
+    ret: u64,
+    name: String,
+    planted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +267,7 @@ enum Kind {
     HwAccess,
     PageWrite,
     PageAccess,
+    PageExec,
 }
 
 impl Kind {
@@ -256,12 +279,16 @@ impl Kind {
             Kind::HwAccess => "hw access",
             Kind::PageWrite => "page write",
             Kind::PageAccess => "page access",
+            Kind::PageExec => "page exec",
         }
     }
     fn is_hw(self) -> bool {
         matches!(self, Kind::HwExec | Kind::HwWrite | Kind::HwAccess)
     }
     fn is_page(self) -> bool {
+        matches!(self, Kind::PageWrite | Kind::PageAccess | Kind::PageExec)
+    }
+    fn is_page_data(self) -> bool {
         matches!(self, Kind::PageWrite | Kind::PageAccess)
     }
 }
@@ -302,8 +329,12 @@ struct Inner {
     regs: Option<RegSet>,
     prev_regs: Option<RegSet>,
     bps: Vec<Bp>,
+    /// Returns still waiting to be logged.
+    ret_catches: Vec<RetCatch>,
     until: Option<u64>,
     rearm_after_step: Option<u64>,
+    /// Instruction pointer whose page-exec guard was lifted so that instruction can run.
+    page_exec_hold: Option<u64>,
     pending_raw: Option<RawStop>,
     pending_signal: Option<i32>,
     need_rf: bool,
@@ -365,6 +396,8 @@ struct Inner {
     bookmarks: HashSet<u64>,
     sig_act: HashMap<i32, SigAct>,
     mod_break: bool,
+    /// Empty while `modbreak` is on means every new module. Otherwise only these names.
+    mod_only: Vec<String>,
     known_mods: HashSet<String>,
     pending_module: Option<String>,
     pending_unload: Option<String>,
@@ -392,6 +425,8 @@ struct Inner {
     session_dir: PathBuf,
     /// Program path the automatic session is keyed by. Kept after detach so a later save still finds the file.
     session_key: Option<PathBuf>,
+    /// Scratch page used as the return trap for `call`. Cleared when the process changes.
+    call_scratch: Option<u64>,
 }
 
 struct CheatEntry {
@@ -454,6 +489,13 @@ impl Debugger {
 
     pub fn attach(&self, pid: i32) -> Result<StopInfo> {
         let stop = self.inner.borrow_mut().attach(pid)?;
+        self.emit(plugin::EVENT_STOP, stop.rip);
+        Ok(stop)
+    }
+
+    /// Open a Linux core dump. The session is stopped and read-only.
+    pub fn open_core(&self, path: &Path) -> Result<StopInfo> {
+        let stop = self.inner.borrow_mut().open_core(path)?;
         self.emit(plugin::EVENT_STOP, stop.rip);
         Ok(stop)
     }
@@ -693,7 +735,9 @@ impl Debugger {
             1
         };
         let kind = if access { Kind::HwAccess } else { Kind::HwWrite };
-        self.inner.borrow_mut().add_hw(addr, kind, len, cap)?;
+        self.inner
+            .borrow_mut()
+            .add_hw(addr, kind, len, cap, None, false, None)?;
         let word = if access { "access" } else { "write" };
         Ok(format!("{word} {addr:#x} cap {cap}"))
     }
@@ -707,7 +751,17 @@ impl Debugger {
         self.inner.borrow_mut().start_thread(start)
     }
     pub fn set_mod_break(&self, on: bool) -> Result<()> {
-        self.inner.borrow_mut().set_mod_break(on)
+        self.inner.borrow_mut().set_mod_break(on, None)
+    }
+    pub fn set_mod_break_only(&self, names: &[String]) -> Result<String> {
+        if names.is_empty() {
+            return Err(err("modbreak only <name>..."));
+        }
+        self.inner.borrow_mut().set_mod_break(true, Some(names.to_vec()))?;
+        Ok(self.inner.borrow().mod_break_text())
+    }
+    pub fn mod_break_text(&self) -> String {
+        self.inner.borrow().mod_break_text()
     }
     pub fn sysmod_text(&self) -> Result<String> {
         self.inner.borrow().sysmod_text()
@@ -760,13 +814,39 @@ impl Debugger {
         self.inner.borrow().imports_text()
     }
     pub fn exports_text(&self) -> String {
-        self.inner.borrow().exports_text()
+        self.inner.borrow().exports_text(None)
+    }
+    pub fn exports_named(&self, module: &str) -> String {
+        self.inner.borrow().exports_text(Some(module))
+    }
+    /// Launch the library host, map `path`, and stop after `dlopen` returns.
+    pub fn load_library(&self, path: &Path) -> Result<String> {
+        self.inner.borrow_mut().load_library(path)
+    }
+    /// Call `addr` with integer arguments and restore the registers when it returns.
+    pub fn call_function(&self, addr: u64, args: &[u64]) -> Result<String> {
+        self.inner.borrow_mut().call_function(addr, args)
     }
     pub fn dump_map(&self, addr: u64, path: &Path) -> Result<String> {
         self.inner.borrow().dump_map(addr, path)
     }
     pub fn only_thread(&self, tid: i32) -> Result<()> {
         self.inner.borrow_mut().only_thread(tid)
+    }
+    pub fn suspend_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().suspend_thread(tid)
+    }
+    pub fn resume_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().resume_thread(tid)
+    }
+    pub fn kill_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().kill_thread(tid)
+    }
+    pub fn set_thread_priority(&self, tid: i32, nice: i32) -> Result<String> {
+        self.inner.borrow_mut().set_thread_priority(tid, nice)
+    }
+    pub fn thread_name(&self, tid: i32, name: Option<&str>) -> Result<String> {
+        self.inner.borrow_mut().thread_name(tid, name)
     }
     pub fn set_sig_act(&self, sig: i32, act: &str) -> Result<()> {
         self.inner.borrow_mut().set_sig_act(sig, act)
@@ -996,6 +1076,13 @@ impl Debugger {
     pub fn break_on_thread(&self) -> bool {
         self.inner.borrow().target.as_ref().is_some_and(|t| t.break_on_thread())
     }
+    pub fn set_break_on_thread_exit(&self, enabled: bool) -> Result<()> {
+        self.inner.borrow_mut().tgt()?.set_break_on_thread_exit(enabled);
+        Ok(())
+    }
+    pub fn break_on_thread_exit(&self) -> bool {
+        self.inner.borrow().target.as_ref().is_some_and(|t| t.break_on_thread_exit())
+    }
     pub fn registers(&self) -> Result<Vec<RegRow>> {
         self.inner.borrow().reg_rows()
     }
@@ -1126,7 +1213,37 @@ impl Debugger {
             inner.place_soft(addr, condition, log_only, log_text, once)
         })
     }
+    /// Mark every user breakpoint at `addr` to log decoded arguments and/or the return value.
+    pub fn set_call_log(&self, addr: u64, log_args: bool, log_ret: bool) -> Result<()> {
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            let mut found = false;
+            for bp in &mut inner.bps {
+                if bp.addr == addr && !bp.temporary {
+                    bp.log_args = log_args;
+                    bp.log_ret = log_ret;
+                    found = true;
+                }
+            }
+            if found {
+                Ok(())
+            } else {
+                Err(err(format!("no breakpoint at {addr:#x}")))
+            }
+        })
+    }
     pub fn set_hw_bp(&self, addr: u64, kind: &str, len: u64) -> Result<()> {
+        self.set_hw_bp_full(addr, kind, len, None, false, None)
+    }
+    /// Hardware breakpoint with the same condition and log action as `bp`.
+    pub fn set_hw_bp_full(
+        &self,
+        addr: u64,
+        kind: &str,
+        len: u64,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
         let kind = match kind {
             "x" | "exec" => Kind::HwExec,
             "w" | "write" => Kind::HwWrite,
@@ -1134,16 +1251,37 @@ impl Debugger {
             other => return Err(err(format!("unknown hardware breakpoint kind {other}"))),
         };
         let len = if matches!(kind, Kind::HwExec) { 1 } else { len.max(1) };
-        self.inner
-            .borrow_mut()
-            .with_run_hold(|inner| inner.add_hw(addr, kind, len, 0))
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            inner.add_hw(addr, kind, len, 0, condition, log_only, log_text)
+        })
     }
-    /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard.
+    /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard
+    /// that stops only when the access overlaps `[addr, addr+len)`.
     pub fn set_memory_bp(&self, addr: u64, access: &str, len: u64) -> Result<String> {
-        let len = len.max(1);
+        self.set_memory_bp_full(addr, access, len, None, false, None)
+    }
+    /// Memory breakpoint with the same condition and log action as `bp`.
+    pub fn set_memory_bp_full(
+        &self,
+        addr: u64,
+        access: &str,
+        len: u64,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<String> {
+        if len == 0 || len > MAX_MEM_RANGE {
+            return Err(err("memory breakpoint length is 1..=1048576"));
+        }
         if matches!(access, "x" | "exec") {
-            self.set_hw_bp(addr, "x", 1)?;
-            return Ok(format!("hw exec at {addr:#x}"));
+            if len == 1 {
+                self.set_hw_bp_full(addr, "x", 1, condition, log_only, log_text)?;
+                return Ok(format!("hw exec at {addr:#x}"));
+            }
+            self.inner.borrow_mut().with_run_hold(|inner| {
+                inner.add_page(addr, len, Kind::PageExec, condition, log_only, log_text)
+            })?;
+            return Ok(format!("page exec {len} at {addr:#x}"));
         }
         let write = matches!(access, "w" | "write");
         if !write && !matches!(access, "rw" | "access") {
@@ -1152,14 +1290,15 @@ impl Debugger {
         let aligned = matches!(len, 1 | 2 | 4 | 8) && addr % len == 0;
         if aligned {
             let kind = if write { "w" } else { "rw" };
-            self.set_hw_bp(addr, kind, len)?;
+            self.set_hw_bp_full(addr, kind, len, condition, log_only, log_text)?;
             return Ok(format!("hw {kind} {len} at {addr:#x}"));
         }
-        self.inner
-            .borrow_mut()
-            .with_run_hold(|inner| inner.add_page(addr, len, !write))?;
+        let kind = if write { Kind::PageWrite } else { Kind::PageAccess };
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            inner.add_page(addr, len, kind, condition, log_only, log_text)
+        })?;
         Ok(format!(
-            "page {} at {addr:#x}",
+            "page {} {len} at {addr:#x}",
             if write { "write" } else { "access" }
         ))
     }
@@ -1524,8 +1663,10 @@ impl Inner {
             regs: None,
             prev_regs: None,
             bps: Vec::new(),
+            ret_catches: Vec::new(),
             until: None,
             rearm_after_step: None,
+            page_exec_hold: None,
             pending_raw: None,
             pending_signal: None,
             need_rf: false,
@@ -1579,6 +1720,7 @@ impl Inner {
             bookmarks: HashSet::new(),
             sig_act: HashMap::new(),
             mod_break: false,
+            mod_only: Vec::new(),
             known_mods: HashSet::new(),
             pending_module: None,
             pending_unload: None,
@@ -1602,6 +1744,7 @@ impl Inner {
             auto_session: crate::session::sessions_dir().is_some(),
             session_dir: crate::session::sessions_dir().unwrap_or_else(|| PathBuf::from(".")),
             session_key: None,
+            call_scratch: None,
         }
     }
 
@@ -1758,8 +1901,10 @@ impl Inner {
         self.regs = None;
         self.prev_regs = None;
         self.bps.clear();
+        self.ret_catches.clear();
         self.until = None;
         self.rearm_after_step = None;
+        self.page_exec_hold = None;
         self.pending_raw = None;
         self.pending_signal = None;
         self.need_rf = false;
@@ -1807,10 +1952,14 @@ impl Inner {
         self.loader_brk = None;
         self.init_brks.clear();
         self.init_wait.clear();
+        self.known_mods.clear();
+        self.pending_module = None;
+        self.pending_unload = None;
         self.speed_site = None;
         self.speed_wait = None;
         self.speed_real = None;
         self.speed_shown = None;
+        self.call_scratch = None;
         self.dead = false;
     }
 
@@ -1825,10 +1974,45 @@ impl Inner {
         Ok(stop)
     }
 
+    fn open_core(&mut self, path: &Path) -> Result<StopInfo> {
+        if self.target.is_some() && !self.dead {
+            return Err(err("kill or detach before opening a core"));
+        }
+        if self.dead {
+            self.target = None;
+            self.reset_run();
+        }
+        let target = Target::open_core(path)?;
+        let signal = target.core_signal().unwrap_or(0);
+        if let Some(program) = target.core_program() {
+            self.launched = Some((program, Vec::new(), None));
+        } else {
+            self.launched = None;
+        }
+        self.target = Some(target);
+        self.dead = false;
+        self.running = false;
+        let reason = if signal > 0 {
+            StopReason::Signal {
+                signo: signal,
+                name: sig_name(signal).to_string(),
+            }
+        } else {
+            StopReason::Entry
+        };
+        let stop = self.after_attach(reason)?;
+        self.remember_session_key();
+        Ok(stop)
+    }
+
     fn after_attach(&mut self, reason: StopReason) -> Result<StopInfo> {
         self.capture()?;
         self.refresh()?;
         if self.mod_break {
+            // A restart clears the snapshot. Modules already mapped are not new.
+            if self.known_mods.is_empty() {
+                self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+            }
             let _ = self.arm_loader_hook();
         }
         let rip = self.regs.as_ref().map(|r| r.rip).unwrap_or(0);
@@ -1836,6 +2020,55 @@ impl Inner {
         self.last = Some(info.clone());
         self.log_line(format!("stopped at {} ({})", self.place(rip), reason_text(&info.reason)));
         Ok(info)
+    }
+
+    /// The image was replaced. Old breakpoint addresses are not in the new
+    /// maps, so save them as module offsets from the maps of the last stop,
+    /// drop the armed bytes without writing them back, then apply what the
+    /// new image still contains.
+    fn rebase_after_exec(&mut self) -> Result<()> {
+        let session = self.user_session();
+        self.bps.clear();
+        self.ret_catches.clear();
+        self.until = None;
+        self.rearm_after_step = None;
+        self.page_exec_hold = None;
+        self.loader_brk = None;
+        self.init_brks.clear();
+        self.init_wait.clear();
+        self.guards.clear();
+        self.patches.clear();
+        self.freezes.clear();
+        self.pending_module = None;
+        self.pending_unload = None;
+        self.known_mods.clear();
+        self.labels.clear();
+        self.label_names.clear();
+        self.comments.clear();
+        self.bookmarks.clear();
+        self.pending_bps = session.breakpoints;
+        self.maps.clear();
+        self.modules.clear();
+        self.capture()?;
+        self.refresh()?;
+        for (loc, name) in session.labels {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, &loc) {
+                self.set_label(addr, &name);
+            }
+        }
+        for (loc, text) in session.comments {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, &loc) {
+                self.comments.insert(addr, text);
+            }
+        }
+        self.apply_bookmarks(&session.bookmarks);
+        self.sync_hw()?;
+        self.sync_pages()?;
+        if self.mod_break {
+            self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+            let _ = self.arm_loader_hook();
+        }
+        Ok(())
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -1856,7 +2089,7 @@ impl Inner {
                 let fresh = !self.known_mods.is_empty() && !self.known_mods.contains(name);
                 // Heap, stack, and the loader cache are mappings, not loaded modules.
                 let elf = self.read_vec(*base, 4).ok().is_some_and(|bytes| elf_bytes(&bytes));
-                if fresh && elf {
+                if fresh && elf && self.module_is_chosen(name) {
                     if self.pending_module.is_none() {
                         self.pending_module = Some(short.clone());
                     }
@@ -1881,7 +2114,7 @@ impl Inner {
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| name.clone());
-                    if !is_shared_object(&short) {
+                    if !is_shared_object(&short) || !self.module_is_chosen(name) {
                         continue;
                     }
                     self.pending_unload = Some(short);
@@ -1964,11 +2197,16 @@ impl Inner {
         if self.target.is_none() {
             return Err(err("no process"));
         }
+        if self.target.as_ref().is_some_and(|target| target.is_core()) {
+            return Err(err("core dump is read-only"));
+        }
         if self.running {
             return Err(err("already running"));
         }
+        self.check_thread_hold(how)?;
         self.apply_rf()?;
         self.sync_hw()?;
+        self.sync_pages()?;
         self.source_left = 0;
         self.source_over = false;
         self.till_user = false;
@@ -2055,12 +2293,38 @@ impl Inner {
         Ok(())
     }
 
+    fn check_thread_hold(&self, how: Resume) -> Result<()> {
+        let target = self.target.as_ref().ok_or_else(|| err("no process"))?;
+        let current = target.current();
+        if target.is_held(current)
+            && !matches!(how, Resume::Continue | Resume::RunTo(_))
+        {
+            return Err(err(format!("thread {current} is suspended")));
+        }
+        if matches!(how, Resume::Continue | Resume::RunTo(_) | Resume::StepOver | Resume::StepOut)
+            && target.thread_ids().iter().all(|tid| target.is_held(*tid))
+        {
+            return Err(err("every thread is suspended"));
+        }
+        Ok(())
+    }
+
     fn start_run(&mut self) -> Result<()> {
+        self.prepare_page_exec()?;
         if self.on_soft() {
             let addr = self.rip()?;
             self.disarm(addr)?;
             let stop = self.step_sync()?;
             self.arm_soft(addr)?;
+            self.rearm_page_exec()?;
+            if !self.is_plain_step(&stop)? {
+                self.pending_raw = Some(stop);
+                return Ok(());
+            }
+            let _ = self.tgt()?.clear_dr6(stop.tid);
+        } else if self.page_exec_hold.is_some() {
+            let stop = self.step_sync()?;
+            self.rearm_page_exec()?;
             if !self.is_plain_step(&stop)? {
                 self.pending_raw = Some(stop);
                 return Ok(());
@@ -2245,6 +2509,7 @@ impl Inner {
     }
 
     fn start_step(&mut self) -> Result<()> {
+        self.prepare_page_exec()?;
         if self.on_soft() {
             let addr = self.rip()?;
             self.disarm(addr)?;
@@ -2273,6 +2538,7 @@ impl Inner {
         // stays on itself across single steps, so step over runs it to the next
         // instruction as well.
         if insn.flow == Flow::Call || disasm::repeated_string(&insn.bytes, rip, 64) {
+            self.prepare_page_exec()?;
             if self.on_soft() {
                 self.disarm(rip)?;
                 self.rearm_after_step = Some(rip);
@@ -2293,6 +2559,7 @@ impl Inner {
             return self.start_step();
         }
         let target = self.return_address()?;
+        self.prepare_page_exec()?;
         if self.on_soft() {
             self.disarm(rip)?;
             self.rearm_after_step = Some(rip);
@@ -2361,6 +2628,9 @@ impl Inner {
     }
 
     fn resume_passed(&mut self) -> Result<()> {
+        // A failed condition continues without going through `begin`, so a
+        // hardware execute breakpoint still needs the resume flag.
+        self.apply_rf()?;
         if self.till_user {
             self.start_step()
         } else {
@@ -2572,7 +2842,7 @@ impl Inner {
             if target.all_stopped() {
                 break;
             }
-            for tid in target.thread_ids() {
+            for tid in target.traced_ids() {
                 // A single step ends by itself. Interrupt one only when it
                 // looks blocked, as in a syscall that waits.
                 if !target.is_stepping(tid) || round >= 100 {
@@ -2591,7 +2861,7 @@ impl Inner {
             }
         }
         let target = self.target.as_mut().unwrap();
-        let tids = target.thread_ids();
+        let tids = target.traced_ids();
         if tids.is_empty() || !target.all_stopped() {
             return;
         }
@@ -2710,7 +2980,7 @@ impl Inner {
     }
 
     fn settle(&mut self, primary: i32) -> Result<()> {
-        let tids = self.tgt()?.thread_ids();
+        let tids = self.tgt()?.traced_ids();
         for tid in tids {
             if tid != primary && self.target.as_ref().unwrap().is_running(tid) {
                 let _ = self.tgt()?.interrupt_one(tid);
@@ -2746,6 +3016,7 @@ impl Inner {
         if let Some(addr) = stepped_off {
             let _ = self.arm_soft(addr);
         }
+        let _ = self.rearm_page_exec();
         match raw.kind {
             RawKind::Exited(code) => {
                 self.source_left = 0;
@@ -2769,11 +3040,15 @@ impl Inner {
             }
             RawKind::Exec => {
                 self.source_left = 0;
-                self.capture()?;
-                self.refresh()?;
+                if self.tgt()?.is_foreign(raw.tid) || raw.tid != self.tgt()?.pid() {
+                    self.tgt()?.focus_child(raw.tid)?;
+                }
+                self.tgt()?.note_exec(raw.tid)?;
+                self.rebase_after_exec()?;
                 let rip = self.rip().unwrap_or(0);
                 let info = self.make_stop(StopReason::Exec, rip);
                 self.last = Some(info.clone());
+                self.log_line(format!("exec at {rip:#x}"));
                 return Ok(Some(info));
             }
             RawKind::Interrupt => {
@@ -2796,6 +3071,16 @@ impl Inner {
                 let info = self.make_stop(StopReason::NewThread { tid: raw.tid }, rip);
                 self.last = Some(info.clone());
                 self.log_line(format!("new thread {} at {rip:#x}", raw.tid));
+                return Ok(Some(info));
+            }
+            RawKind::ThreadExit { code } => {
+                self.source_left = 0;
+                self.capture()?;
+                self.refresh_stop();
+                let rip = self.rip().unwrap_or(0);
+                let info = self.make_stop(StopReason::ThreadExit { tid: raw.tid, code }, rip);
+                self.last = Some(info.clone());
+                self.log_line(format!("thread exit {} ({code}) at {rip:#x}", raw.tid));
                 return Ok(Some(info));
             }
             RawKind::Fork => {
@@ -2821,22 +3106,23 @@ impl Inner {
         let rip = self.rip()?;
         if sig == libc::SIGSEGV {
             let fault = self.target.as_ref().unwrap().fault_addr(tid).unwrap_or(0);
-            if self.guard_covers(fault) {
-                self.relax_guard(fault)?;
-                let _ = self.step_sync();
-                self.restrict_guard(fault)?;
-                self.capture()?;
-                let rip = self.rip()?;
-                self.source_left = 0;
-                self.record_trace_row();
-                self.refresh_stop();
-                let info = self.make_stop(
-                    StopReason::Breakpoint { addr: fault, kind: "page".into() },
-                    rip,
-                );
-                self.last = Some(info.clone());
-                self.log_line(format!("page breakpoint at {fault:#x}"));
-                return Ok(Some(info));
+            if self.page_exec_guarded(rip) {
+                if let Some(addr) = self.page_exec_at(rip) {
+                    self.capture()?;
+                    self.refresh_stop();
+                    let stop = self.consider(addr, 0)?;
+                    if stop.is_some() {
+                        self.source_left = 0;
+                        self.record_trace_row();
+                        self.log_line(format!("page breakpoint at {rip:#x}"));
+                    }
+                    return Ok(stop);
+                }
+                return self.pass_exec_miss(rip);
+            }
+            if self.page_data_guarded(fault) {
+                let hit = self.page_data_at(fault, rip);
+                return self.pass_page_fault(fault, hit);
             }
         }
         if sig == libc::SIGTRAP {
@@ -2931,6 +3217,18 @@ impl Inner {
             return self.on_init(addr);
         }
         let rip = self.rip()?;
+        if self.take_ret_catch(addr)? {
+            let user = self
+                .bps
+                .iter()
+                .any(|b| b.enabled && b.addr == addr && !b.temporary);
+            if self.until != Some(addr) && !user {
+                self.source_left = 0;
+                self.resume_passed()?;
+                self.running = true;
+                return Ok(None);
+            }
+        }
         if self.until == Some(addr) {
             let temporary = self
                 .bps
@@ -2986,13 +3284,15 @@ impl Inner {
                     b.condition.clone(),
                     b.log_only,
                     b.log_text.clone(),
+                    b.log_args,
+                    b.log_ret,
                     b.kind.name(),
                     b.once,
                     b.hits,
                     b.cap,
                 )
             });
-        if let Some((condition, log_only, log_text, kind, once, hits, cap)) = condition {
+        if let Some((condition, log_only, log_text, log_args, log_ret, kind, once, hits, cap)) = condition {
             if let Some(expr) = condition {
                 let pass = self.eval_named(&expr, &[("hits", u64::from(hits))]).unwrap_or(0) != 0;
                 if !pass {
@@ -3016,6 +3316,12 @@ impl Inner {
                     self.running = true;
                     return Ok(None);
                 }
+            }
+            if log_args {
+                self.log_line(self.logged_call_args());
+            }
+            if log_ret {
+                self.arm_ret_catch();
             }
             if log_only || log_text.is_some() {
                 let text = match log_text {
@@ -3060,6 +3366,211 @@ impl Inner {
         out
     }
 
+    fn mark_call_log(&mut self, addr: u64, log_args: bool, log_ret: bool) -> Result<()> {
+        let mut found = false;
+        for bp in &mut self.bps {
+            if bp.addr == addr && !bp.temporary {
+                bp.log_args = log_args;
+                bp.log_ret = log_ret;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(err(format!("no breakpoint at {addr:#x}")))
+        }
+    }
+
+    fn insn_here(&self, addr: u64) -> Option<disasm::Decoded> {
+        let bytes = self.read_vec(addr, 16).ok()?;
+        decode_at(&bytes, addr, addr)
+    }
+
+    /// Log the pending return at `addr` for this thread. Returns true when one matched.
+    fn take_ret_catch(&mut self, addr: u64) -> Result<bool> {
+        let tid = self.target.as_ref().map(|t| t.current()).unwrap_or(0);
+        let Some(index) = self
+            .ret_catches
+            .iter()
+            .rposition(|catch| catch.ret == addr && catch.tid == tid)
+        else {
+            return Ok(false);
+        };
+        let catch = self.ret_catches.remove(index);
+        let rax = self.regs.as_ref().map(|regs| regs.rax).unwrap_or(0);
+        let name = if catch.name.is_empty() {
+            format!("{addr:#x}")
+        } else {
+            catch.name
+        };
+        self.log_line(format!("{name} returned {rax:#x}"));
+        let still = self.ret_catches.iter().any(|other| other.ret == addr);
+        let user = self.bps.iter().any(|b| b.addr == addr && !b.temporary);
+        let held = self.until == Some(addr)
+            || self.loader_brk == Some(addr)
+            || self.init_brks.contains(&addr);
+        if catch.planted && !still && !user && !held {
+            let original = self
+                .bps
+                .iter()
+                .find(|b| b.temporary && b.addr == addr && b.kind == Kind::Soft)
+                .map(|b| b.original);
+            if let Some(byte) = original {
+                let _ = self.write_raw(addr, &[byte]);
+            }
+            self.bps.retain(|b| !(b.temporary && b.addr == addr));
+        }
+        Ok(true)
+    }
+
+    fn arm_ret_catch(&mut self) {
+        let Some((ret, name)) = self.return_site() else {
+            self.log_line("return address unknown".into());
+            return;
+        };
+        if self.ret_catches.len() >= 256 {
+            let old = self.ret_catches.remove(0);
+            let still = self.ret_catches.iter().any(|other| other.ret == old.ret);
+            if old.planted && !still {
+                let user = self.bps.iter().any(|b| b.addr == old.ret && !b.temporary);
+                if !user && self.until != Some(old.ret) {
+                    let original = self
+                        .bps
+                        .iter()
+                        .find(|b| b.temporary && b.addr == old.ret && b.kind == Kind::Soft)
+                        .map(|b| b.original);
+                    if let Some(byte) = original {
+                        let _ = self.write_raw(old.ret, &[byte]);
+                    }
+                    self.bps.retain(|b| !(b.temporary && b.addr == old.ret));
+                }
+            }
+        }
+        let already = self.bps.iter().any(|b| b.addr == ret && b.kind == Kind::Soft);
+        let planted = if already {
+            false
+        } else {
+            self.add_soft(ret, None, false, None, true, false).is_ok()
+        };
+        if !planted && !already {
+            self.log_line(format!("could not catch return at {ret:#x}"));
+            return;
+        }
+        let tid = self.target.as_ref().map(|t| t.current()).unwrap_or(0);
+        self.ret_catches.push(RetCatch {
+            tid,
+            ret,
+            name,
+            planted,
+        });
+    }
+
+    /// Call site: the instruction after the call. Function entry: the address at `[rsp]`.
+    fn return_site(&self) -> Option<(u64, String)> {
+        let rip = self.regs.as_ref()?.rip;
+        if let Some(insn) = self.insn_here(rip) {
+            if insn.flow == Flow::Call {
+                let name = self
+                    .resolved_call_target(&insn)
+                    .map(|target| self.call_name(target))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("{rip:#x}"));
+                return Some((insn.next, name));
+            }
+        }
+        let rsp = self.regs.as_ref()?.rsp;
+        let ret = self.read_u64(rsp).ok()?;
+        if ret == 0 {
+            return None;
+        }
+        let name = self.name_of(rip);
+        let name = if name.is_empty() {
+            format!("{rip:#x}")
+        } else {
+            name
+        };
+        Some((ret, name))
+    }
+
+    fn logged_call_args(&self) -> String {
+        let Some(rip) = self.regs.as_ref().map(|regs| regs.rip) else {
+            return "arguments unavailable".into();
+        };
+        let insn = self.insn_here(rip);
+        let at_call = insn.as_ref().is_some_and(|insn| insn.flow == Flow::Call);
+        let name = if at_call {
+            insn.as_ref()
+                .and_then(|insn| self.resolved_call_target(insn))
+                .map(|target| self.call_name(target))
+                .unwrap_or_default()
+        } else {
+            self.name_of(rip)
+        };
+        if let Some((args, variadic)) = crate::apilib::arguments(&name) {
+            let mut parts = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let Some(value) = self.sysv_arg_frame(index, !at_call) else {
+                    return format!("{name} arguments unavailable");
+                };
+                let mut part = format!("{arg}={value:#x}");
+                if crate::apilib::string_argument(arg) {
+                    if let Some(text) = self.preview_cstr(value) {
+                        part.push_str(&format!(" \"{text}\""));
+                    }
+                }
+                parts.push(part);
+            }
+            if variadic {
+                parts.push("...".into());
+            }
+            let base = name.split('@').next().unwrap_or(&name);
+            let base = base.rsplit('/').next().unwrap_or(base);
+            return format!("{base}({})", parts.join(", "));
+        }
+        const REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut parts = Vec::new();
+        for reg in REGS {
+            if let Some(value) = self.regs.as_ref().and_then(|regs| regs.get(reg)) {
+                parts.push(format!("{reg}={value:#x}"));
+            }
+        }
+        let label = if name.is_empty() {
+            format!("{rip:#x}")
+        } else {
+            name
+        };
+        format!("{label} {}", parts.join(" "))
+    }
+
+    /// Stack arguments sit at `[rsp]` before a call and at `[rsp+8]` after the return address is pushed.
+    fn sysv_arg_frame(&self, index: usize, entered: bool) -> Option<u64> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let regs = self.regs.as_ref()?;
+        if index < 6 {
+            regs.get(NAMES[index])
+        } else {
+            let slot = if entered { 8 } else { 0 };
+            self.read_u64(regs.rsp.wrapping_add(slot + (index - 6) as u64 * 8)).ok()
+        }
+    }
+
+    fn preview_cstr(&self, addr: u64) -> Option<String> {
+        if addr < 0x1000 {
+            return None;
+        }
+        let bytes = self.read_vec(addr, 64).ok()?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        if end == 0 {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes[..end]).ok()?;
+        if text.chars().any(|ch| ch.is_control() && ch != '\t') {
+            return None;
+        }
+        Some(text.to_string())
+    }
+
     /// Keep going while the source line is unchanged. Returns true when another
     /// step was started.
     fn continue_source(&mut self) -> Result<bool> {
@@ -3095,18 +3606,54 @@ impl Inner {
         }
     }
 
-    fn set_mod_break(&mut self, on: bool) -> Result<()> {
+    fn mod_break_text(&self) -> String {
+        if !self.mod_break {
+            "modbreak off".into()
+        } else if self.mod_only.is_empty() {
+            "modbreak on".into()
+        } else {
+            format!("modbreak only {}", self.mod_only.join(" "))
+        }
+    }
+
+    /// A chosen name matches the module path, its file name, or that file name ignoring case.
+    fn module_is_chosen(&self, path: &str) -> bool {
+        if self.mod_only.is_empty() {
+            return true;
+        }
+        let short = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        self.mod_only.iter().any(|want| {
+            let want_short = Path::new(want)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| want.clone());
+            want.eq_ignore_ascii_case(path)
+                || want.eq_ignore_ascii_case(&short)
+                || want_short.eq_ignore_ascii_case(&short)
+        })
+    }
+
+    fn set_mod_break(&mut self, on: bool, only: Option<Vec<String>>) -> Result<()> {
         self.pending_module = None;
+        self.pending_unload = None;
         if !on {
             self.mod_break = false;
             self.drop_loader_hook();
             self.drop_init_hooks();
             return Ok(());
         }
+        match only {
+            Some(names) => self.mod_only = names,
+            None => self.mod_only.clear(),
+        }
         // Snapshot the modules already mapped so they are not reported as new.
         self.mod_break = false;
         let _ = self.refresh();
         self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+        self.drop_init_hooks();
         self.mod_break = true;
         self.arm_loader_hook()
     }
@@ -3248,7 +3795,7 @@ impl Inner {
             return Err(err("process is not running"));
         }
         self.pause_requested = true;
-        let tids = self.tgt()?.thread_ids();
+        let tids = self.tgt()?.traced_ids();
         for tid in tids {
             let _ = self.tgt()?.interrupt_one(tid);
         }
@@ -3295,7 +3842,7 @@ impl Inner {
     fn stop_for_edit(&mut self) -> Result<(Vec<i32>, Option<RawStop>)> {
         let resume: Vec<i32> = self
             .tgt()?
-            .thread_ids()
+            .traced_ids()
             .into_iter()
             .filter(|tid| self.target.as_ref().is_some_and(|t| t.is_running(*tid)))
             .collect();
@@ -3304,7 +3851,7 @@ impl Inner {
             if self.target.as_ref().is_some_and(|t| t.all_stopped()) {
                 break;
             }
-            let tids = self.tgt()?.thread_ids();
+            let tids = self.tgt()?.traced_ids();
             for tid in tids {
                 if self.target.as_ref().is_some_and(|t| t.is_running(tid)) {
                     let _ = self.tgt()?.interrupt_one(tid);
@@ -3352,7 +3899,7 @@ impl Inner {
             let known = self
                 .target
                 .as_ref()
-                .is_some_and(|t| t.thread_ids().contains(tid) && !t.is_running(*tid));
+                .is_some_and(|t| t.traced_ids().contains(tid) && !t.is_running(*tid));
             if known {
                 self.tgt()?.cont_only(*tid)?;
             }
@@ -3448,6 +3995,8 @@ impl Inner {
             bp.condition = condition;
             bp.log_only = log_only;
             bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
             bp.once = once;
             return Ok(());
         }
@@ -3470,6 +4019,8 @@ impl Inner {
             condition,
             log_only,
             log_text,
+            log_args: false,
+            log_ret: false,
             temporary,
             once,
             hits: 0,
@@ -3645,6 +4196,76 @@ impl Inner {
         self.tgt()?.cont_only(tid)?;
         self.log_line(format!("only thread {tid} is running"));
         Ok(())
+    }
+
+    fn need_stopped(&self) -> Result<()> {
+        if self.target.is_none() {
+            return Err(err("no process"));
+        }
+        if self.running {
+            return Err(err("pause before changing a thread"));
+        }
+        Ok(())
+    }
+
+    fn suspend_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        self.tgt()?.set_held(tid, true)?;
+        Ok(format!("suspended {tid}"))
+    }
+
+    fn resume_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        if !self.tgt()?.is_held(tid) {
+            return Err(err(format!("thread {tid} is not suspended")));
+        }
+        self.tgt()?.set_held(tid, false)?;
+        Ok(format!("resumed {tid}"))
+    }
+
+    fn kill_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        self.tgt()?.exit_thread(tid)?;
+        let current = self.tgt()?.current();
+        let _ = self.tgt()?.set_current(current);
+        self.capture()?;
+        Ok(format!("ended thread {tid}"))
+    }
+
+    fn set_thread_priority(&mut self, tid: i32, nice: i32) -> Result<String> {
+        if !(-20..=19).contains(&nice) {
+            return Err(err("priority is a nice value from -20 to 19"));
+        }
+        let pid = self.tgt()?.pid();
+        if !self.tgt()?.thread_ids().contains(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        // On Linux the tid is the id setpriority uses for one thread.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as u32, nice) };
+        if rc != 0 {
+            return Err(err(format!(
+                "setpriority {tid}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let now = task_nice(pid, tid);
+        Ok(format!("thread {tid} nice {now}"))
+    }
+
+    fn thread_name(&mut self, tid: i32, name: Option<&str>) -> Result<String> {
+        let pid = self.tgt()?.pid();
+        if !self.tgt()?.thread_ids().contains(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        if let Some(name) = name {
+            self.need_stopped()?;
+            let name = name.trim();
+            if name.is_empty() || name.len() > 15 || name.contains('\0') {
+                return Err(err("thread name is 1 to 15 bytes"));
+            }
+            self.tgt()?.set_comm(tid, name)?;
+        }
+        Ok(task_name(pid, tid))
     }
 
     fn set_sig_act(&mut self, sig: i32, act: &str) -> Result<()> {
@@ -4097,7 +4718,30 @@ impl Inner {
             .collect()
     }
 
-    fn add_hw(&mut self, addr: u64, kind: Kind, len: u64, cap: u32) -> Result<()> {
+    fn add_hw(
+        &mut self,
+        addr: u64,
+        kind: Kind,
+        len: u64,
+        cap: u32,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.addr == addr && b.kind == kind && b.cap == cap)
+        {
+            bp.len = len;
+            bp.enabled = true;
+            bp.condition = condition;
+            bp.log_only = log_only;
+            bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
+            return self.sync_hw();
+        }
         if self.hw_slots().len() >= 4 && !self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
             return Err(err("only 4 hardware breakpoints fit in DR0-DR3"));
         }
@@ -4109,9 +4753,11 @@ impl Inner {
             enabled: true,
             armed: true,
             original: 0,
-            condition: None,
-            log_only: false,
-            log_text: None,
+            condition,
+            log_only,
+            log_text,
+            log_args: false,
+            log_ret: false,
             temporary: false,
             once: false,
             hits: 0,
@@ -4246,6 +4892,147 @@ impl Inner {
             return Err(err(format!("new thread stopped at {rip:#x}, not the stub {start:#x}")));
         }
         Ok(new_tid)
+    }
+
+    /// Start the library host with `path`, run until the library is mapped, and list its exports.
+    fn load_library(&mut self, path: &Path) -> Result<String> {
+        if self.target.is_some() && !self.dead {
+            return Err(err("kill or detach before loading a library"));
+        }
+        if self.dead {
+            self.target = None;
+            self.reset_run();
+        }
+        let lib = resolve_library(path)?;
+        symbols::check_elf(&lib)?;
+        let host = loadlib_host()?;
+        let saved_pause = self.first_pause;
+        self.first_pause = FirstPause::Loader;
+        let launched = self.launch_program(&host, &[lib.display().to_string()], true);
+        self.first_pause = saved_pause;
+        let stop = launched?;
+        let ready = symbols::find_name(&self.modules, "oliver_loadlib_ready")
+            .ok_or_else(|| err("library loader has no ready symbol"))?;
+        let stop = self.stop_at_address(stop, ready)?;
+        if matches!(stop.reason, StopReason::Exit { .. } | StopReason::Signal { .. })
+            || self.dead
+        {
+            return Err(err(format!(
+                "library did not load ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        let rip = self.rip().unwrap_or(stop.rip);
+        if rip != ready {
+            return Err(err(format!(
+                "library load stopped at {rip:#x} ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        let _ = self.refresh();
+        let module = self
+            .modules
+            .iter()
+            .find(|module| symbols::path_matches_map(&module.name, &lib))
+            .ok_or_else(|| err(format!("{} is not mapped", lib.display())))?;
+        let short = module.short();
+        let name = module.name.clone();
+        let exports = self.exports_text(Some(&name));
+        Ok(format!("loaded {short}\n{exports}"))
+    }
+
+    /// Run `addr` on the current thread. Integer arguments follow the SysV AMD64 convention.
+    fn call_function(&mut self, addr: u64, args: &[u64]) -> Result<String> {
+        if self.running {
+            return Err(err("already running"));
+        }
+        if args.len() > 16 {
+            return Err(err("call takes at most 16 arguments"));
+        }
+        let saved = self.regs.clone().ok_or_else(|| err("no registers"))?;
+        let pad = self.call_return_pad()?;
+        self.add_soft(pad, None, false, None, true, false)?;
+        let prepared = self.prepare_call(addr, args, pad, &saved);
+        if let Err(e) = prepared {
+            let _ = self.drop_call_pad(pad);
+            let _ = self.restore_regs(&saved);
+            return Err(e);
+        }
+        if let Err(e) = self.start_run() {
+            let _ = self.drop_call_pad(pad);
+            let _ = self.restore_regs(&saved);
+            return Err(e);
+        }
+        self.running = true;
+        let stop = self.wait_loop()?;
+        let rip = self.rip().unwrap_or(stop.rip);
+        let returned = !self.dead && (rip == pad || rip == pad.wrapping_add(1));
+        let rax = self.regs.as_ref().map(|regs| regs.rax).unwrap_or(0);
+        let _ = self.drop_call_pad(pad);
+        if !returned {
+            return Err(err(format!(
+                "call stopped at {rip:#x} ({})",
+                reason_text(&stop.reason)
+            )));
+        }
+        self.restore_regs(&saved)?;
+        self.running = false;
+        Ok(format!("returned {rax:#x}"))
+    }
+
+    fn prepare_call(&mut self, addr: u64, args: &[u64], pad: u64, saved: &crate::model::RegSet) -> Result<()> {
+        let extra = args.len().saturating_sub(6) as u64;
+        let mut rsp = saved.rsp.saturating_sub(256 + extra.saturating_mul(8)) & !0xf;
+        // Function entry wants [rsp] as the return address and rsp ≡ 8 (mod 16).
+        if rsp % 16 == 0 {
+            rsp = rsp.saturating_sub(8);
+        }
+        self.write_bytes(rsp, &pad.to_le_bytes(), false)?;
+        for (i, arg) in args.iter().skip(6).enumerate() {
+            let slot = rsp + 8 + (i as u64) * 8;
+            self.write_bytes(slot, &arg.to_le_bytes(), false)?;
+        }
+        let mut next = saved.clone();
+        next.rip = addr;
+        next.rsp = rsp;
+        next.rdi = args.first().copied().unwrap_or(0);
+        next.rsi = args.get(1).copied().unwrap_or(0);
+        next.rdx = args.get(2).copied().unwrap_or(0);
+        next.rcx = args.get(3).copied().unwrap_or(0);
+        next.r8 = args.get(4).copied().unwrap_or(0);
+        next.r9 = args.get(5).copied().unwrap_or(0);
+        self.tgt()?.set_regs(&next)?;
+        self.regs = Some(next);
+        Ok(())
+    }
+
+    fn call_return_pad(&mut self) -> Result<u64> {
+        if let Some(page) = self.call_scratch {
+            if self.maps.iter().any(|region| region.contains(page)) {
+                return Ok(page + 0x20);
+            }
+        }
+        let page = self.map_alloc(0x1000)?;
+        self.map_prot(page, "rwx")?;
+        self.call_scratch = Some(page);
+        Ok(page + 0x20)
+    }
+
+    fn drop_call_pad(&mut self, pad: u64) -> Result<()> {
+        self.bps.retain(|bp| !(bp.temporary && bp.addr == pad));
+        if let Ok(mut original) = self.read_vec(pad, 1) {
+            if original.first() == Some(&0xcc) {
+                original[0] = 0x90;
+                let _ = self.write_raw(pad, &original);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_regs(&mut self, saved: &crate::model::RegSet) -> Result<()> {
+        self.tgt()?.set_regs(saved)?;
+        self.regs = Some(saved.clone());
+        Ok(())
     }
 
     fn set_speed(&mut self, factor: f64) -> Result<String> {
@@ -4400,51 +5187,252 @@ impl Inner {
         Ok(addr)
     }
 
-    fn add_page(&mut self, addr: u64, len: u64, access: bool) -> Result<()> {
-        if let Ok(maps) = self.tgt()?.maps() {
-            self.maps = maps;
+    fn add_page(
+        &mut self,
+        addr: u64,
+        len: u64,
+        kind: Kind,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
+        if len == 0 || len > MAX_MEM_RANGE {
+            return Err(err("memory breakpoint length is 1..=1048576"));
         }
-        let page = addr & !(PAGE - 1);
-        let region = self
-            .maps
-            .iter()
-            .find(|r| r.contains(addr))
-            .cloned()
-            .ok_or_else(|| err("address is not mapped"))?;
-        if region.executable {
-            return Err(err(
-                "that page is executable. Use a hardware execute breakpoint instead of a page guard.",
-            ));
+        self.refresh()?;
+        self.check_page_range(addr, len, kind)?;
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.addr == addr && b.kind == kind)
+        {
+            bp.len = len;
+            bp.enabled = true;
+            bp.condition = condition;
+            bp.log_only = log_only;
+            bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
+        } else {
+            self.bps.push(Bp {
+                addr,
+                kind,
+                len,
+                enabled: true,
+                armed: true,
+                original: 0,
+                condition,
+                log_only,
+                log_text,
+                log_args: false,
+                log_ret: false,
+                temporary: false,
+                once: false,
+                hits: 0,
+                cap: 0,
+            });
         }
-        let original = region.prot();
-        let restricted = if access { 0 } else { original & !2 };
-        if self.guards.iter().any(|g| g.page == page) {
-            return Err(err("that page is already guarded"));
+        self.sync_pages()
+    }
+
+    fn check_page_range(&self, addr: u64, len: u64, kind: Kind) -> Result<()> {
+        let end = addr
+            .checked_add(len - 1)
+            .ok_or_else(|| err("memory breakpoint range wraps"))?;
+        let mut page = addr & !(PAGE - 1);
+        let last = end & !(PAGE - 1);
+        loop {
+            let region = self
+                .maps
+                .iter()
+                .find(|r| r.start < page + PAGE && r.end > page)
+                .ok_or_else(|| err("address is not mapped"))?;
+            if kind == Kind::PageExec && !region.executable {
+                return Err(err("that page is not executable"));
+            }
+            if kind.is_page_data() && region.executable {
+                return Err(err(
+                    "that page is executable. Use a hardware execute breakpoint instead of a page guard.",
+                ));
+            }
+            if page == last {
+                break;
+            }
+            page += PAGE;
         }
-        self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
-        self.guards.push(Guard { page, original, restricted });
-        self.bps.push(Bp {
-            addr,
-            kind: if access { Kind::PageAccess } else { Kind::PageWrite },
-            len,
-            enabled: true,
-            armed: true,
-            original: 0,
-            condition: None,
-            log_only: false,
-            log_text: None,
-            temporary: false,
-            once: false,
-            hits: 0,
-            cap: 0,
-        });
-        let _ = len;
         Ok(())
     }
 
-    fn guard_covers(&self, addr: u64) -> bool {
-        let page = addr & !(PAGE - 1);
+    fn page_exec_at(&self, rip: u64) -> Option<u64> {
+        self.bps.iter().find_map(|bp| {
+            (bp.enabled && bp.kind == Kind::PageExec && rip >= bp.addr && rip < bp.addr.saturating_add(bp.len))
+                .then_some(bp.addr)
+        })
+    }
+
+    fn page_exec_guarded(&self, rip: u64) -> bool {
+        let page = rip & !(PAGE - 1);
         self.guards.iter().any(|g| g.page == page)
+            && self.bps.iter().any(|bp| bp.enabled && bp.kind == Kind::PageExec && Self::covers_page(bp, page))
+    }
+
+    fn page_data_guarded(&self, fault: u64) -> bool {
+        let page = fault & !(PAGE - 1);
+        self.guards.iter().any(|g| g.page == page)
+            && self
+                .bps
+                .iter()
+                .any(|bp| bp.enabled && bp.kind.is_page_data() && Self::covers_page(bp, page))
+    }
+
+    fn page_data_at(&self, fault: u64, rip: u64) -> Option<u64> {
+        let spans = self.access_spans(rip, fault);
+        self.bps.iter().find_map(|bp| {
+            if !(bp.enabled && bp.kind.is_page_data()) {
+                return None;
+            }
+            spans
+                .iter()
+                .any(|&(at, len)| disasm::ranges_overlap(at, len, bp.addr, bp.len))
+                .then_some(bp.addr)
+        })
+    }
+
+    fn access_spans(&self, rip: u64, fault: u64) -> Vec<(u64, u64)> {
+        let mut spans = vec![(fault, 1)];
+        let Ok(bytes) = self.read_vec(rip, 15) else {
+            return spans;
+        };
+        let regs = self.regs.clone().unwrap_or_default();
+        for span in disasm::memory_accesses(&bytes, rip, |name| regs.get(name)) {
+            if !spans.contains(&span) {
+                spans.push(span);
+            }
+        }
+        spans
+    }
+
+    fn covers_page(bp: &Bp, page: u64) -> bool {
+        let end = bp.addr.saturating_add(bp.len.max(1));
+        bp.addr < page + PAGE && end > page
+    }
+
+    /// Step an instruction that faulted on a guarded code page outside the watched range.
+    /// If that step lands inside the range, stop there.
+    fn pass_exec_miss(&mut self, at: u64) -> Result<Option<StopInfo>> {
+        self.relax_guard(at)?;
+        let stepped = self.step_sync();
+        self.restrict_guard(at)?;
+        let raw = stepped?;
+        let stepped_ok = self.stepped_through(&raw)?;
+        self.clear_step_state(raw.tid)?;
+        self.capture()?;
+        self.refresh_stop();
+        let rip = self.rip()?;
+        if let Some(addr) = self.page_exec_at(rip) {
+            let stop = self.consider(addr, 0)?;
+            if stop.is_some() {
+                self.source_left = 0;
+                self.record_trace_row();
+                self.log_line(format!("page breakpoint at {rip:#x}"));
+            }
+            return Ok(stop);
+        }
+        if !stepped_ok {
+            self.pending_raw = Some(raw);
+        }
+        self.resume_passed()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    fn clear_step_state(&mut self, tid: i32) -> Result<()> {
+        let _ = self.tgt()?.clear_dr6(tid);
+        if let Ok(mut regs) = self.tgt()?.regs() {
+            if regs.eflags & 0x100 != 0 {
+                regs.eflags &= !0x100;
+                let _ = self.tgt()?.set_regs(&regs);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a guarded access. `hit` is the breakpoint address when the access
+    /// overlaps a watched range. A miss steps the access and keeps running.
+    fn pass_page_fault(&mut self, at: u64, hit: Option<u64>) -> Result<Option<StopInfo>> {
+        self.relax_guard(at)?;
+        let stepped = self.step_sync();
+        self.restrict_guard(at)?;
+        let raw = stepped?;
+        let stepped_ok = self.stepped_through(&raw)?;
+        self.clear_step_state(raw.tid)?;
+        self.capture()?;
+        self.refresh_stop();
+        if let Some(addr) = hit {
+            let stop = self.consider(addr, 0)?;
+            if stop.is_some() {
+                self.source_left = 0;
+                self.record_trace_row();
+                self.log_line(format!("page breakpoint at {at:#x}"));
+            }
+            return Ok(stop);
+        }
+        if !stepped_ok {
+            self.pending_raw = Some(raw);
+        }
+        self.resume_passed()?;
+        self.running = true;
+        Ok(None)
+    }
+
+    /// True when `raw` is the single step that finished a guarded access.
+    /// Relaxing the page runs an injected `mprotect` syscall first. That step
+    /// can leave DR6 clear and `si_code` at `TRAP_BRKPT`, so a later user step
+    /// is still the finished access unless it is an int3 or a hardware hit.
+    fn stepped_through(&self, raw: &RawStop) -> Result<bool> {
+        if self.is_plain_step(raw)? {
+            return Ok(true);
+        }
+        let RawKind::Signal(sig) = raw.kind else {
+            return Ok(false);
+        };
+        if sig != libc::SIGTRAP {
+            return Ok(false);
+        }
+        if !self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.step_requested(raw.tid))
+        {
+            return Ok(false);
+        }
+        let dr6 = self.target.as_ref().unwrap().dr6(raw.tid).unwrap_or(0);
+        if dr6 & 0xF != 0 {
+            return Ok(false);
+        }
+        let rip = self
+            .target
+            .as_ref()
+            .and_then(|target| target.regs().ok())
+            .map(|regs| regs.rip)
+            .unwrap_or(0);
+        Ok(!self.hit_int3(raw.tid, dr6, rip, None))
+    }
+
+    fn prepare_page_exec(&mut self) -> Result<()> {
+        let rip = self.rip()?;
+        if self.page_exec_at(rip).is_some() {
+            self.relax_guard(rip)?;
+            self.page_exec_hold = Some(rip);
+        }
+        Ok(())
+    }
+
+    fn rearm_page_exec(&mut self) -> Result<()> {
+        if let Some(rip) = self.page_exec_hold.take() {
+            self.restrict_guard(rip)?;
+        }
+        Ok(())
     }
 
     fn relax_guard(&mut self, addr: u64) -> Result<()> {
@@ -4464,21 +5452,82 @@ impl Inner {
     }
 
     fn sync_pages(&mut self) -> Result<()> {
-        let wanted: Vec<u64> = self
-            .bps
-            .iter()
-            .filter(|b| b.enabled && b.kind.is_page())
-            .map(|b| b.addr & !(PAGE - 1))
-            .collect();
-        let old = std::mem::take(&mut self.guards);
-        for g in old {
-            if wanted.contains(&g.page) {
-                self.guards.push(g);
-            } else if let Some(target) = self.target.as_mut() {
-                let _ = target.remote_mprotect(g.page, PAGE, g.original);
+        // Read maps for the protection to restore. Do not store them on the
+        // session: `refresh` rebuilds the module list only when the cached
+        // maps change, and a one-shot breakpoint removes itself before that.
+        let maps = self.tgt()?.maps().unwrap_or_else(|_| self.maps.clone());
+        let mut wanted: Vec<u64> = Vec::new();
+        for bp in self.bps.iter().filter(|b| b.enabled && b.kind.is_page()) {
+            let end = bp.addr.saturating_add(bp.len.max(1)).saturating_sub(1);
+            let mut page = bp.addr & !(PAGE - 1);
+            let last = end & !(PAGE - 1);
+            loop {
+                if !wanted.contains(&page) {
+                    wanted.push(page);
+                }
+                if page == last {
+                    break;
+                }
+                page += PAGE;
             }
         }
+        let old = std::mem::take(&mut self.guards);
+        for g in &old {
+            if !wanted.contains(&g.page) {
+                if let Some(target) = self.target.as_mut() {
+                    let _ = target.remote_mprotect(g.page, PAGE, g.original);
+                }
+            }
+        }
+        for page in wanted {
+            let Some(region) = maps
+                .iter()
+                .find(|r| r.start < page + PAGE && r.end > page)
+                .cloned()
+            else {
+                continue;
+            };
+            // A second sync sees the restricted mapping. Keep the protection
+            // recorded when the guard was first armed.
+            let original = old
+                .iter()
+                .find(|g| g.page == page)
+                .map(|g| g.original)
+                .unwrap_or_else(|| region.prot());
+            let restricted = self.restrict_prot(page, original);
+            self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
+            self.guards.push(Guard {
+                page,
+                original,
+                restricted,
+            });
+        }
         Ok(())
+    }
+
+    fn restrict_prot(&self, page: u64, original: i32) -> i32 {
+        let mut access = false;
+        let mut write = false;
+        let mut exec = false;
+        for bp in self.bps.iter().filter(|b| b.enabled && b.kind.is_page() && Self::covers_page(b, page)) {
+            match bp.kind {
+                Kind::PageAccess => access = true,
+                Kind::PageWrite => write = true,
+                Kind::PageExec => exec = true,
+                _ => {}
+            }
+        }
+        if access {
+            return 0;
+        }
+        let mut prot = original;
+        if write {
+            prot &= !2;
+        }
+        if exec {
+            prot &= !4;
+        }
+        prot
     }
 
     fn read_raw(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -5884,8 +6933,18 @@ impl Inner {
         }
     }
 
-    fn exports_text(&self) -> String {
-        let Some(module) = self.program_module() else {
+    fn exports_text(&self, wanted: Option<&str>) -> String {
+        let module = if let Some(wanted) = wanted {
+            let needle = wanted.to_ascii_lowercase();
+            self.modules.iter().find(|module| {
+                let path = module.name.to_ascii_lowercase();
+                let short = module.short().to_ascii_lowercase();
+                path == needle || short == needle || path.ends_with(&needle) || short.contains(&needle)
+            })
+        } else {
+            self.program_module()
+        };
+        let Some(module) = module else {
             return "no module".into();
         };
         let imported: HashSet<&str> = module.imports.values().map(String::as_str).collect();
@@ -5936,7 +6995,17 @@ impl Inner {
                     running,
                     current: tid == current,
                     priority: task_priority(pid, tid),
+                    nice: task_nice(pid, tid),
                     suspended: !running,
+                    held: target.is_held(tid),
+                    name: {
+                        let live = task_name(pid, tid);
+                        if live.is_empty() {
+                            target.core_name(tid).unwrap_or_default()
+                        } else {
+                            live
+                        }
+                    },
                     fs_base: target.fs_base(tid).unwrap_or(0),
                 }
             })
@@ -6506,6 +7575,8 @@ impl Inner {
                 log_only: b.log_only,
                 log_text: b.log_text.clone(),
                 once: b.once,
+                log_args: b.log_args,
+                log_ret: b.log_ret,
             })
             .collect();
         Session {
@@ -6631,13 +7702,74 @@ impl Inner {
                 "soft" => self
                     .add_soft(addr, bp.condition.clone(), bp.log_only, bp.log_text.clone(), false, bp.once)
                     .is_ok(),
-                "hw exec" => self.add_hw(addr, Kind::HwExec, bp.len.max(1), 0).is_ok(),
-                "hw write" => self.add_hw(addr, Kind::HwWrite, bp.len.max(1), 0).is_ok(),
-                "hw access" => self.add_hw(addr, Kind::HwAccess, bp.len.max(1), 0).is_ok(),
-                "page write" => self.add_page(addr, bp.len.max(1), false).is_ok(),
-                "page access" => self.add_page(addr, bp.len.max(1), true).is_ok(),
+                "hw exec" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwExec,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "hw write" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwWrite,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "hw access" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwAccess,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page write" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        Kind::PageWrite,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page access" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        Kind::PageAccess,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page exec" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        Kind::PageExec,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
                 _ => false,
             };
+            if applied {
+                let _ = self.mark_call_log(addr, bp.log_args, bp.log_ret);
+            }
             if applied && !bp.enabled {
                 let _ = self.set_enabled(addr, false);
             }
@@ -6647,21 +7779,36 @@ impl Inner {
 }
 
 fn bp_log_text(bp: &Bp) -> String {
-    if !bp.log_only && bp.log_text.is_none() {
+    if !bp.log_only && bp.log_text.is_none() && !bp.log_args && !bp.log_ret {
         return String::new();
     }
     let text = bp.log_text.clone().unwrap_or_default();
-    if bp.log_only {
+    let mut shown = if bp.log_only {
         if text.is_empty() {
             "log continue".into()
         } else {
             format!("log continue {text}")
         }
+    } else if text.is_empty() && (bp.log_args || bp.log_ret) && bp.log_text.is_none() {
+        String::new()
     } else if text.is_empty() {
         "log".into()
     } else {
         format!("log {text}")
+    };
+    if bp.log_args {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str("args");
     }
+    if bp.log_ret {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str("ret");
+    }
+    shown
 }
 
 fn seq_text(text: &str, extra: &str) -> String {
@@ -7327,6 +8474,7 @@ fn reason_text(reason: &StopReason) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),
@@ -7361,6 +8509,69 @@ const XMM_NAMES: [&str; 16] = [
 ];
 
 const SIGNATURES: &[(&str, &[u8])] = &[("dec_ecx", &[0xff, 0xc9])];
+
+const LOADLIB_C: &str = include_str!("../fixtures/loadlib.c");
+
+fn resolve_library(path: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| err(format!("cwd: {e}")))?
+            .join(path)
+    };
+    joined
+        .canonicalize()
+        .map_err(|e| err(format!("{}: {e}", joined.display())))
+}
+
+/// The host that maps a library for `loadlib`. A built copy is preferred.
+/// If none is present, the host is compiled from the embedded source.
+fn loadlib_host() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("OLIVERDBG_LOADLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Some(path) = option_env!("OLIVERDBG_LOADLIB") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["oliverdbg-loadlib", "loadlib"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    compile_loadlib_host()
+}
+
+fn compile_loadlib_host() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("oliverdbg-loadlib");
+    std::fs::create_dir_all(&dir).map_err(|e| err(format!("loadlib host: {e}")))?;
+    let src = dir.join("loadlib.c");
+    let bin = dir.join("loadlib");
+    std::fs::write(&src, LOADLIB_C).map_err(|e| err(format!("loadlib host: {e}")))?;
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer"])
+        .arg(&src)
+        .arg("-ldl")
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .map_err(|e| err(format!("gcc: {e}")))?;
+    if !status.success() {
+        return Err(err("could not build the library loader"));
+    }
+    Ok(bin)
+}
 
 const CORE_CAPS: &[(&str, &str)] = &[
     ("step.in", "core"),
@@ -7431,6 +8642,22 @@ fn task_priority(pid: i32, tid: i32) -> i64 {
         return 0;
     };
     rest.split_whitespace().nth(15).and_then(|word| word.parse().ok()).unwrap_or(0)
+}
+
+fn task_nice(pid: i32, tid: i32) -> i64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return 0;
+    };
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return 0;
+    };
+    rest.split_whitespace().nth(16).and_then(|word| word.parse().ok()).unwrap_or(0)
+}
+
+fn task_name(pid: i32, tid: i32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Addresses present in only one of the two trace texts. Each line is `only <addr>`.

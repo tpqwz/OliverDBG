@@ -13,6 +13,10 @@ pub struct SavedBp {
     pub log_text: Option<String>,
     #[serde(default)]
     pub once: bool,
+    #[serde(default)]
+    pub log_args: bool,
+    #[serde(default)]
+    pub log_ret: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

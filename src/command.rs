@@ -22,9 +22,19 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "help" | "?" => Ok(HELP.into()),
         "quit" | "q" | "exit" => Ok("quit".into()),
         "launch" | "open" => cmd_launch(dbg, &args[1..]),
+        "loadlib" => {
+            let path = need(&args, 1)?;
+            dbg.load_library(Path::new(path))
+        }
+        "call" => cmd_call(dbg, &args[1..]),
         "cwd" => match args.get(1).map(String::as_str) {
             None => Ok(dbg.launch_cwd_text()),
             Some(dir) => dbg.set_launch_cwd(Some(dir)),
+        }
+        "core" => {
+            let path = need(&args, 1)?;
+            let stop = dbg.open_core(Path::new(path))?;
+            Ok(fmt_stop(dbg, &stop))
         }
         "attach" => {
             let pid = need(&args, 1)?.parse::<i32>().map_err(|_| err("pid is not an integer"))?;
@@ -65,12 +75,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "bp" => cmd_bp(dbg, line),
         "bpo" => cmd_bpo(dbg, line),
-        "bph" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
-            dbg.set_hw_bp(addr, "x", 1)?;
-            Ok(format!("hw exec at {addr:#x}"))
-        }
-        "bpm" | "whatwrite" => cmd_bpm(dbg, &cmd, &args[1..]),
+        "bph" => cmd_bph(dbg, line),
+        "bpm" | "whatwrite" => cmd_bpm(dbg, &cmd, line),
         "bplog" => cmd_bplog(dbg, line),
         "bc" => {
             let arg = need(&args, 1)?;
@@ -139,7 +145,13 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "modules" | "lm" => Ok(fmt_modules(dbg)),
         "sysmod" => cmd_sysmod(dbg, &args[1..]),
         "imports" => Ok(dbg.imports_text()),
-        "exports" => Ok(dbg.exports_text()),
+        "exports" => {
+            if args.len() > 1 {
+                Ok(dbg.exports_named(&after_words(line, 1)))
+            } else {
+                Ok(dbg.exports_text())
+            }
+        }
         "maps" => {
             let _ = dbg.refresh_maps();
             Ok(fmt_maps(dbg))
@@ -179,6 +191,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             crate::lua::run(&source, |line| execute(dbg, line))
         }
         "threadbreak" => cmd_threadbreak(dbg, &args[1..]),
+        "threadexit" => cmd_threadexit(dbg, &args[1..]),
         "thread" => {
             let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
             dbg.select_thread(tid)?;
@@ -189,11 +202,33 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.only_thread(tid)?;
             Ok(format!("only {tid}"))
         }
-        "modbreak" => {
-            let off = args.get(1).is_some_and(|s| s == "off");
-            dbg.set_mod_break(!off)?;
-            Ok(if off { "modbreak off".into() } else { "modbreak on".into() })
+        "suspend" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.suspend_thread(tid)
         }
+        "resume" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.resume_thread(tid)
+        }
+        "killthread" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.kill_thread(tid)
+        }
+        "priority" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            let nice = need(&args, 2)?.parse::<i32>().map_err(|_| err("nice is not an integer"))?;
+            dbg.set_thread_priority(tid, nice)
+        }
+        "threadname" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            if args.len() == 2 {
+                dbg.thread_name(tid, None)
+            } else {
+                let name = after_words(line, 2);
+                dbg.thread_name(tid, Some(name.trim()))
+            }
+        }
+        "modbreak" => cmd_modbreak(dbg, &args[1..]),
         "forkfollow" => {
             let off = args.get(1).is_some_and(|s| s == "off");
             dbg.set_follow_fork(!off)?;
@@ -605,12 +640,12 @@ fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
 }
 
 const COMMANDS: &[&str] = &[
-    "help", "quit", "q", "exit", "launch", "open", "cwd", "attach", "detach", "kill", "restart", "run", "g",
+    "help", "quit", "q", "exit", "launch", "open", "loadlib", "call", "cwd", "core", "attach", "detach", "kill", "restart", "run", "g",
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -737,6 +772,15 @@ fn resume(dbg: &Debugger, how: Resume) -> Result<String> {
     }
 }
 
+fn cmd_call(dbg: &Debugger, args: &[String]) -> Result<String> {
+    let target = dbg.eval(args.first().ok_or_else(|| err("call <expr> [args...]"))?)?;
+    let mut values = Vec::new();
+    for arg in args.iter().skip(1) {
+        values.push(dbg.eval(arg)?);
+    }
+    dbg.call_function(target, &values)
+}
+
 fn cmd_launch(dbg: &Debugger, args: &[String]) -> Result<String> {
     let mut rest = args;
     if rest.first().map(String::as_str) == Some("--cwd") {
@@ -763,8 +807,9 @@ fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
     let addr_tok = need(&args, 1)?;
     let addr = dbg.eval(addr_tok)?;
     let rest = after_words(line, 2);
-    let (log, log_text, condition) = parse_bp_actions(&rest, false)?;
+    let (log, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, false)?;
     dbg.set_soft_bp_full(addr, condition, false, log.then_some(log_text.unwrap_or_default()), false)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("soft breakpoint at {addr:#x}"))
 }
 
@@ -772,8 +817,9 @@ fn cmd_bpo(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
     let rest = after_words(line, 2);
-    let (_, _, condition) = parse_bp_actions(&rest, false)?;
+    let (_, _, condition, log_args, log_ret) = parse_bp_actions(&rest, false)?;
     dbg.set_soft_bp_full(addr, condition, false, None, true)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("one-shot breakpoint at {addr:#x}"))
 }
 
@@ -781,30 +827,58 @@ fn cmd_bplog(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
     let rest = after_words(line, 2);
-    let (_, log_text, condition) = parse_bp_actions(&rest, true)?;
+    let (_, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, true)?;
     dbg.set_soft_bp_full(addr, condition, true, log_text, false)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("log breakpoint at {addr:#x}"))
+}
+
+/// Leading `args` and `ret` ask to log decoded arguments and the return value.
+fn take_call_flags(body: &str) -> (bool, bool, &str) {
+    let mut log_args = false;
+    let mut log_ret = false;
+    let mut rest = body.trim();
+    loop {
+        let Some(word) = rest.split_whitespace().next() else {
+            break;
+        };
+        if word.eq_ignore_ascii_case("args") && !log_args {
+            log_args = true;
+            rest = rest[word.len()..].trim_start();
+        } else if (word.eq_ignore_ascii_case("ret") || word.eq_ignore_ascii_case("retval")) && !log_ret {
+            log_ret = true;
+            rest = rest[word.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    (log_args, log_ret, rest)
 }
 
 /// `log` marks a breakpoint that writes its text. `if` is the stop or log condition.
 /// `bplog` treats the whole remainder as log text, except a trailing `if`.
-fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>, Option<String>)> {
+/// `args` and `ret` come first and are not log text.
+fn parse_bp_actions(
+    rest: &str,
+    log_only: bool,
+) -> Result<(bool, Option<String>, Option<String>, bool, bool)> {
     let rest = rest.trim();
     if rest.is_empty() {
-        return Ok((log_only, None, None));
+        return Ok((log_only, None, None, false, false));
     }
     let (body, condition) = split_if(rest);
     let condition = match condition {
         Some(expr) if expr.is_empty() => {
             return Err(err(if log_only {
-                "bplog <addr> [text] [if <expr>]"
+                "bplog <addr> [args] [ret] [text] [if <expr>]"
             } else {
-                "bp <addr> [log [text]] [if <expr>]"
+                "bp <addr> [args] [ret] [log [text]] [if <expr>]"
             }));
         }
         Some(expr) => Some(expr.to_string()),
         None => None,
     };
+    let (log_args, log_ret, body) = take_call_flags(body);
     if log_only {
         let text = body.trim();
         let log_text = if text.is_empty() {
@@ -812,15 +886,15 @@ fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>,
         } else {
             Some(text.to_string())
         };
-        return Ok((true, log_text, condition));
+        return Ok((true, log_text, condition, log_args, log_ret));
     }
     if body.is_empty() {
-        return Ok((false, None, condition));
+        return Ok((false, None, condition, log_args, log_ret));
     }
     let mut words = body.splitn(2, char::is_whitespace);
     let head = words.next().unwrap_or("");
     if !head.eq_ignore_ascii_case("log") {
-        return Err(err("bp <addr> [log [text]] [if <expr>]"));
+        return Err(err("bp <addr> [args] [ret] [log [text]] [if <expr>]"));
     }
     let text = words.next().unwrap_or("").trim();
     let log_text = if text.is_empty() {
@@ -828,7 +902,7 @@ fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>,
     } else {
         Some(text.to_string())
     };
-    Ok((true, log_text, condition))
+    Ok((true, log_text, condition, log_args, log_ret))
 }
 
 fn split_if(rest: &str) -> (&str, Option<&str>) {
@@ -851,14 +925,108 @@ fn split_if(rest: &str) -> (&str, Option<&str>) {
     (rest, None)
 }
 
-fn cmd_bpm(dbg: &Debugger, cmd: &str, args: &[String]) -> Result<String> {
-    let addr = dbg.eval(args.first().ok_or_else(|| err("bpm <addr> w|rw|x [size]"))?)?;
-    if cmd == "whatwrite" {
-        return dbg.set_memory_bp(addr, "w", opt_u64(args, 1, 4)?);
+fn cmd_bph(dbg: &Debugger, line: &str) -> Result<String> {
+    let args = split_args(line);
+    let addr = dbg.eval(need(&args, 1)?)?;
+    let rest = after_words(line, 2);
+    let (log, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, false).map_err(|_| {
+        err("bph <addr> [args] [ret] [log [text]] [if <expr>]")
+    })?;
+    dbg.set_hw_bp_full(
+        addr,
+        "x",
+        1,
+        condition,
+        false,
+        log.then_some(log_text.unwrap_or_default()),
+    )?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
+    Ok(format!("hw exec at {addr:#x}"))
+}
+
+fn cmd_bpm(dbg: &Debugger, cmd: &str, line: &str) -> Result<String> {
+    let args = split_args(line);
+    let addr = dbg.eval(args.get(1).map(String::as_str).ok_or_else(|| {
+        err(if cmd == "whatwrite" {
+            "whatwrite <addr> [size] [log [text]] [if <expr>]"
+        } else {
+            "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+        })
+    })?)?;
+    let rest = after_words(line, 2);
+    let (access, len, log, log_text, condition) = parse_mem_bp(&rest, cmd == "whatwrite")?;
+    let placed = dbg.set_memory_bp_full(
+        addr,
+        &access,
+        len,
+        condition,
+        false,
+        log.then_some(log_text.unwrap_or_default()),
+    )?;
+    Ok(placed)
+}
+
+/// `bpm` keeps the access and size in front of the same `log` and `if` actions as `bp`.
+fn parse_mem_bp(
+    rest: &str,
+    whatwrite: bool,
+) -> Result<(String, u64, bool, Option<String>, Option<String>)> {
+    let (body, condition) = split_if(rest);
+    let condition = match condition {
+        Some(expr) if expr.is_empty() => {
+            return Err(err(if whatwrite {
+                "whatwrite <addr> [size] [log [text]] [if <expr>]"
+            } else {
+                "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+            }));
+        }
+        Some(expr) => Some(expr.to_string()),
+        None => None,
+    };
+    let mut words = body.split_whitespace();
+    let mut access = "w".to_string();
+    if !whatwrite {
+        if let Some(word) = words.clone().next() {
+            let lower = word.to_ascii_lowercase();
+            if matches!(lower.as_str(), "w" | "write" | "rw" | "access" | "x" | "exec") {
+                access = lower;
+                words.next();
+            }
+        }
     }
-    let access = args.get(1).map(|s| s.as_str()).unwrap_or("w");
-    let len = opt_u64(args, 2, if access == "x" { 1 } else { 4 })?;
-    dbg.set_memory_bp(addr, access, len)
+    let mut len = if access == "x" || access == "exec" { 1 } else { 4 };
+    if let Some(word) = words.clone().next() {
+        if word.eq_ignore_ascii_case("log") {
+            // size stays at the default
+        } else if let Ok(size) = parse_bp_size(word) {
+            len = size;
+            words.next();
+        } else {
+            return Err(err(format!("not an integer: {word}")));
+        }
+    }
+    let tail: Vec<&str> = words.collect();
+    let (log, log_text) = if tail.is_empty() {
+        (false, None)
+    } else if tail[0].eq_ignore_ascii_case("log") {
+        let text = tail[1..].join(" ");
+        (true, Some(text))
+    } else {
+        return Err(err(if whatwrite {
+            "whatwrite <addr> [size] [log [text]] [if <expr>]"
+        } else {
+            "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+        }));
+    };
+    Ok((access, len, log, log_text, condition))
+}
+
+fn parse_bp_size(word: &str) -> Result<u64> {
+    if let Some(hex) = word.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).map_err(|_| err(format!("not an integer: {word}")))
+    } else {
+        word.parse().map_err(|_| err(format!("not an integer: {word}")))
+    }
 }
 
 fn cmd_asm(dbg: &Debugger, line: &str, args: &[String]) -> Result<String> {
@@ -1154,6 +1322,7 @@ fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),
@@ -1298,14 +1467,51 @@ fn cmd_threadbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
     }
 }
 
+fn cmd_modbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args {
+        [] => Ok(dbg.mod_break_text()),
+        [one] if one == "off" => {
+            dbg.set_mod_break(false)?;
+            Ok("modbreak off".into())
+        }
+        [one] if one == "on" => {
+            dbg.set_mod_break(true)?;
+            Ok("modbreak on".into())
+        }
+        [only, names @ ..] if only == "only" => dbg.set_mod_break_only(names),
+        _ => Err(err("modbreak [on|off|only <name>...]")),
+    }
+}
+
+fn cmd_threadexit(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args.first().map(String::as_str) {
+        None => Ok(if dbg.break_on_thread_exit() { "threadexit on" } else { "threadexit off" }.into()),
+        Some("on") => {
+            dbg.set_break_on_thread_exit(true)?;
+            Ok("threadexit on".into())
+        }
+        Some("off") => {
+            dbg.set_break_on_thread_exit(false)?;
+            Ok("threadexit off".into())
+        }
+        Some(_) => Err(err("threadexit on|off")),
+    }
+}
+
 fn fmt_threads(dbg: &Debugger) -> String {
     let mut out = String::new();
     for t in dbg.threads() {
         let mark = if t.current { "*" } else { " " };
-        let state = if t.suspended { "suspended" } else { "running" };
+        let state = if t.held {
+            "held"
+        } else if t.suspended {
+            "suspended"
+        } else {
+            "running"
+        };
         out.push_str(&format!(
-            "{mark}{} {state} priority {} fs {:#x}\n",
-            t.tid, t.priority, t.fs_base
+            "{mark}{} {state} priority {} nice {} {} fs {:#x}\n",
+            t.tid, t.priority, t.nice, t.name, t.fs_base
         ));
     }
     out
@@ -1447,7 +1653,10 @@ fn after_words(line: &str, n: usize) -> String {
 
 const HELP: &str = "\
 launch [--cwd <dir>] <path> [args...]  start a program and stop at the loader
+loadlib <path>             map a shared library and stop after it is loaded
+call <expr> [args...]      call that address. integer arguments, hex by default. prints the return
 cwd [dir|inherit]          working directory for the next launch
+core <path>                open a core dump. registers and memory, read-only
 attach <pid>               attach. Needs the target to be a child, or ptrace_scope=0
 detach | kill | restart    restart runs the last launch again, including while it is running. breakpoints stay
 g | run                    continue
@@ -1460,12 +1669,12 @@ rtr                        run until this function returns to its caller
 rtu | tilluser             run until the instruction pointer leaves system code
 sysmod [name system|user|auto]  list or mark a module as system or user
 rt <expr>                  run until address
-bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
-bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
-bph <expr>                 hardware execute breakpoint
-bpm <expr> w|rw|x [size]   memory breakpoint. size 1/2/4/8 aligned uses DR
-whatwrite <expr> [size]    hardware write watch
-bplog <expr> [text] [if <expr>]  log and continue. {expr} is evaluated, including hits. if skips the log when false
+bp <expr> [args] [ret] [log [text]] [if <expr>]  software breakpoint. args logs decoded arguments. ret logs the return. log writes and still stops. file:line is decimal. hits is the count
+bpo <expr> [args] [ret] [if <expr>]  one-shot breakpoint. it fires once and is removed
+bph <expr> [args] [ret] [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
+bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint on that range. aligned size 1/2/4/8 uses DR. a longer range stops only inside it
+whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
+bplog <expr> [args] [ret] [text] [if <expr>]  log and continue. args logs decoded arguments. ret logs the return value. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it
@@ -1483,17 +1692,23 @@ eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
-imports | exports        imported PLT names, and defined symbols of the executable
+imports | exports [module]  imported PLT names, and defined symbols of the executable or a module
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 cwd [dir|inherit]          working directory for the next launch. restart keeps it
-children [on|off]          keep fork children stopped and list them
+children [on|off]          keep fork and vfork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
+threadexit [on|off]        stop when a thread is exiting and another thread remains
 only <tid>                 continue one thread. the others stay stopped
-modbreak [on|off]          stop when a new ELF is mapped, a constructor runs, or one is unmapped
-forkfollow [on|off]        follow the child after fork. registers and memory then use it
+suspend <tid>              hold that thread. run and only leave it stopped
+resume <tid>               let a held thread run again
+killthread <tid>           end that thread. not the thread-group leader, and not the last thread
+priority <tid> <nice>      set that thread's nice value, -20 to 19. decimal
+threadname <tid> [name]    show or set the thread name, at most 15 bytes
+modbreak [on|off|only <name>...]  stop on a new ELF, its constructor, or an unmap. only limits that to the named modules
+forkfollow [on|off]        follow the child after fork or vfork. registers and memory then use it
 font <size>                window font size, 8 to 32. loaded on the next start
 color <rrggbb>             window panel color. loaded on the next start
 shortcut step <key>        key that steps. F7 is the default. loaded on the next start
@@ -1575,5 +1790,18 @@ mod tests {
         assert!(many.split_whitespace().count() > 1, "{many}");
         assert!(complete("zzzz").starts_with("no command"));
         assert!(!complete("zzzz").contains("profile"));
+    }
+
+    #[test]
+    fn call_log_flags_stay_in_front_of_the_text() {
+        let (log, text, cond, args, ret) = parse_bp_actions("args ret seen={hits} if hits == 2", true).unwrap();
+        assert!(log && args && ret);
+        assert_eq!(text.as_deref(), Some("seen={hits}"));
+        assert_eq!(cond.as_deref(), Some("hits == 2"));
+        let (_, _, _, args, ret) = parse_bp_actions("args", false).unwrap();
+        assert!(args && !ret);
+        let (log, text, _, args, ret) = parse_bp_actions("log args", false).unwrap();
+        assert!(log && !args && !ret);
+        assert_eq!(text.as_deref(), Some("args"));
     }
 }

@@ -438,6 +438,7 @@ fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
         menu_run(app, ui, "Remove breakpoint", &format!("bc {here}"));
     }
     menu_run(app, ui, "Log and continue", &format!("bplog {here}"));
+    menu_run(app, ui, "Log arguments and return", &format!("bplog {here} args ret"));
     let cond = menu_field(app, ui, "menu-cond", "hits == 2");
     let log = menu_field(app, ui, "menu-log", "log text");
     if ui.button("Breakpoint if").clicked() && !cond.trim().is_empty() {
@@ -1427,7 +1428,7 @@ impl App {
                 .dbg
                 .threads()
                 .iter()
-                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "suspended": t.suspended, "fs_base": t.fs_base}))
+                .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "nice": t.nice, "suspended": t.suspended, "held": t.held, "name": t.name, "fs_base": t.fs_base}))
                 .collect::<Vec<_>>()),
             "hits" => {
                 let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
@@ -1710,6 +1711,7 @@ fn format_stop(stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),
