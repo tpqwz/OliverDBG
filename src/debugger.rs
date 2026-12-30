@@ -289,6 +289,8 @@ struct Inner {
     trace_text: Option<String>,
     trace_range: Option<(u64, u64)>,
     trace_regs: Option<RegSet>,
+    /// Row whose saved registers the pane and `regs` show. The process is unchanged.
+    trace_browse: Option<usize>,
     source_left: u32,
     source_from: String,
     source_over: bool,
@@ -522,6 +524,16 @@ impl Debugger {
     }
     pub fn trace_load(&self, index: usize) -> Result<()> {
         self.inner.borrow_mut().trace_load(index)
+    }
+    /// Show the saved registers of a recorded row. Live registers stay as they are.
+    pub fn trace_view(&self, index: usize) -> Result<String> {
+        self.inner.borrow_mut().trace_view(index)
+    }
+    pub fn trace_view_clear(&self) {
+        self.inner.borrow_mut().trace_browse = None;
+    }
+    pub fn trace_selected(&self) -> Option<usize> {
+        self.inner.borrow().trace_browse
     }
     pub fn hittrace(&self) -> String {
         self.inner.borrow().hittrace_text()
@@ -1414,6 +1426,7 @@ impl Inner {
             trace_text: None,
             trace_range: None,
             trace_regs: None,
+            trace_browse: None,
             source_left: 0,
             source_from: String::new(),
             source_over: false,
@@ -1579,6 +1592,7 @@ impl Inner {
         self.animate_over = false;
         self.clear_trace_filter();
         self.trace_regs = None;
+        self.trace_browse = None;
         self.source_left = 0;
         self.source_from.clear();
         self.source_over = false;
@@ -1768,6 +1782,7 @@ impl Inner {
         if !matches!(how, Resume::Trace(_) | Resume::TraceOver(_)) {
             self.clear_trace_filter();
         }
+        self.trace_browse = None;
         if matches!(how, Resume::Source | Resume::SourceOver)
             && !symbols::module_has_lines(&self.modules, self.rip()?)
         {
@@ -1785,6 +1800,7 @@ impl Inner {
             Resume::Trace(n) => {
                 self.trace.clear();
                 self.trace_saved.clear();
+                self.trace_browse = None;
                 self.trace_over = false;
                 self.trace_left = n.max(1);
                 self.trace_regs = self.regs.clone().or_else(|| self.target.as_ref().and_then(|t| t.regs().ok()));
@@ -1793,6 +1809,7 @@ impl Inner {
             Resume::TraceOver(n) => {
                 self.trace.clear();
                 self.trace_saved.clear();
+                self.trace_browse = None;
                 self.trace_over = true;
                 self.trace_left = n.max(1);
                 self.trace_regs = self.regs.clone().or_else(|| self.target.as_ref().and_then(|t| t.regs().ok()));
@@ -2157,6 +2174,7 @@ impl Inner {
         self.trace_left = 0;
         self.trace_over = false;
         self.clear_trace_filter();
+        self.trace_browse = None;
         self.source_left = 0;
         self.source_over = false;
         if !self.running || self.dead {
@@ -2861,14 +2879,7 @@ impl Inner {
         if self.trace.len() >= MAX_TRACE {
             self.trace.pop_front();
             self.trace_saved.pop_front();
-        }
-        let text_ok = self
-            .trace_text
-            .as_ref()
-            .is_none_or(|needle| text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()));
-        let range_ok = self.trace_range.is_none_or(|(start, end)| rip >= start && rip < end);
-        if !text_ok || !range_ok {
-            return;
+            self.trace_browse = self.trace_browse.and_then(|index| index.checked_sub(1));
         }
         self.trace.push_back(format!("{rip:#x}  {text}{delta}"));
         self.trace_saved.push_back(self.trace_regs.clone().unwrap_or_default());
@@ -2901,7 +2912,21 @@ impl Inner {
         regs.eflags = saved.eflags;
         self.tgt()?.set_regs(&regs)?;
         self.regs = Some(regs);
+        self.trace_browse = None;
         Ok(())
+    }
+
+    fn trace_view(&mut self, index: usize) -> Result<String> {
+        let saved = self
+            .trace_saved
+            .get(index)
+            .cloned()
+            .ok_or_else(|| err(format!("no trace row {index}")))?;
+        self.trace_browse = Some(index);
+        Ok(format!(
+            "trace row {index}  rip {:#x}  rax {:#x}  rbx {:#x}  rcx {:#x}  rdx {:#x}  rsi {:#x}  rdi {:#x}  rbp {:#x}  rsp {:#x}",
+            saved.rip, saved.rax, saved.rbx, saved.rcx, saved.rdx, saved.rsi, saved.rdi, saved.rbp, saved.rsp
+        ))
     }
 
     /// User `bp` / `bplog` / `bpo`. An existing software breakpoint at this
@@ -4290,10 +4315,25 @@ impl Inner {
     }
 
     fn trace_should_stop(&self) -> bool {
-        let Some(expr) = self.trace_cond.as_deref() else {
+        if let Some(expr) = self.trace_cond.as_deref() {
+            if !expr.is_empty() && self.eval(expr).unwrap_or(0) != 0 {
+                return true;
+            }
+        }
+        let Ok(rip) = self.rip() else {
             return false;
         };
-        !expr.is_empty() && self.eval(expr).unwrap_or(0) != 0
+        if self.trace_range.is_some_and(|(start, end)| rip >= start && rip < end) {
+            return true;
+        }
+        let Some(needle) = self.trace_text.as_deref() else {
+            return false;
+        };
+        if needle.is_empty() {
+            return false;
+        }
+        let text = self.decode_one(rip).map(|d| d.text).unwrap_or_default();
+        text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
     }
 
     fn profile_text(&self) -> String {
@@ -4573,9 +4613,20 @@ impl Inner {
         expr::eval_val(expr, &env)
     }
 
+    fn shown_regs(&self) -> Result<RegSet> {
+        if let Some(index) = self.trace_browse {
+            if let Some(saved) = self.trace_saved.get(index) {
+                return Ok(saved.clone());
+            }
+        }
+        self.regs.clone().ok_or_else(|| err("no registers"))
+    }
+
     fn reg_rows(&self) -> Result<Vec<RegRow>> {
-        let regs = self.regs.as_ref().ok_or_else(|| err("no registers"))?;
-        let prev = self.prev_regs.as_ref();
+        let shown = self.shown_regs()?;
+        let regs = &shown;
+        let browsed_prev = self.trace_browse.and_then(|index| index.checked_sub(1)).and_then(|index| self.trace_saved.get(index));
+        let prev = if self.trace_browse.is_some() { browsed_prev } else { self.prev_regs.as_ref() };
         let mut rows = Vec::new();
         for name in ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip"] {
             let value = regs.get(name).unwrap_or(0);

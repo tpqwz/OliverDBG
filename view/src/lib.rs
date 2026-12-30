@@ -1371,8 +1371,16 @@ extern "C" fn trace_body(api: *const ViewApi) {
     let Ok(lines) = list::<String>(api, "trace") else {
         return;
     };
+    let selected = query_value(api, "tracesel").as_u64();
     for line in lines {
-        label(api, &line, DIM);
+        let index = line.split_whitespace().next().and_then(|tok| tok.parse::<u64>().ok());
+        let on = selected.is_some() && index == selected;
+        let shown = format!("{line}##trace-{}", index.unwrap_or(0));
+        if selectable(api, &shown, on, if on { GREEN } else { DIM }) & 1 != 0 {
+            if let Some(index) = index {
+                command(api, &format!("traceview {index}"));
+            }
+        }
     }
 }
 
@@ -1588,6 +1596,9 @@ mod tests {
         follow: String,
         prev: String,
         queries: Vec<String>,
+        click: bool,
+        trace: String,
+        tracesel: String,
     }
 
     thread_local! {
@@ -1606,6 +1617,9 @@ mod tests {
             follow: String::new(),
             prev: String::new(),
             queries: Vec::new(),
+            click: false,
+            trace: String::new(),
+            tracesel: String::new(),
         });
     }
 
@@ -1636,8 +1650,12 @@ mod tests {
     extern "C" fn stub_button(_: *mut c_void, _: *const c_char) -> i32 {
         0
     }
-    extern "C" fn stub_selectable(_: *mut c_void, _: *const c_char, _: i32, _: u32) -> i32 {
-        0
+    extern "C" fn stub_selectable(_: *mut c_void, text: *const c_char, _: i32, _: u32) -> i32 {
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            i32::from(sim.click && text.contains("##trace-"))
+        })
     }
     extern "C" fn stub_text(_: *mut c_void, id: *const c_char, _: *const c_char, _: f32) -> i32 {
         let id = unsafe { CStr::from_ptr(id) }.to_string_lossy();
@@ -1690,6 +1708,12 @@ mod tests {
             } else {
                 custom
             }
+        } else if what == "trace" {
+            let custom = FIELD.with(|field| field.borrow().trace.clone());
+            if custom.is_empty() { "[]".into() } else { custom }
+        } else if what == "tracesel" {
+            let custom = FIELD.with(|field| field.borrow().tracesel.clone());
+            if custom.is_empty() { "null".into() } else { custom }
         } else {
             "[]".into()
         };
@@ -1984,6 +2008,28 @@ mod tests {
             let mut sim = field.borrow_mut();
             assert_eq!(sim.ran, vec!["step".to_string()]);
             sim.key.clear();
+        });
+    }
+
+    #[test]
+    fn trace_row_click_shows_that_row() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.ran.clear();
+            sim.trace = r#"["1  0x2000  mov eax, 1"]"#.into();
+            sim.tracesel = "null".into();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("trace").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.ran, vec!["traceview 1".to_string()]);
+            sim.click = false;
+            sim.trace.clear();
+            sim.tracesel.clear();
+            sim.ran.clear();
         });
     }
 }
