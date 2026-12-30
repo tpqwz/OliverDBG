@@ -109,7 +109,11 @@ fn dumps_show_floats_utf16_disassembly_and_elf() {
     assert!(wide.contains("Hi"), "{wide}");
     let hit = dbg.symbol("hit").expect("hit");
     let dis = dbg.command(&format!("dump dis {hit:x}")).expect("dump dis");
-    assert!(dis.to_ascii_lowercase().contains("endbr64"), "{dis}");
+    // The first instruction depends on the compiler's defaults (endbr64 or push rbp).
+    let first = dbg.disasm(hit, 1).expect("disasm hit").remove(0);
+    let row = dis.lines().find(|line| line.contains(&format!("{hit:016x}"))).expect(&dis);
+    assert!(row.contains(&first.bytes) && row.contains(&first.text), "{dis}");
+    assert!(dis.contains("push rbp"), "{dis}");
     let elf = dbg.command("elf").expect("elf");
     assert!(elf.contains("section .text"), "{elf}");
     assert!(elf.contains("section .rela.dyn"), "{elf}");
@@ -686,10 +690,26 @@ fn listing_classes_dump_struct_fpu_and_asm() {
     dbg.command("set fcw 37f").unwrap();
     let fpu = dbg.command("fpu").unwrap();
     assert!(fpu.contains("fcw 0x37f"), "{fpu}");
+    // Compare the text after each row's class column. The address column can
+    // hold the same digits as an instruction byte.
+    let rows = dbg.disasm(spin, 2).unwrap();
+    let after_class = |listing: &str, addr: u64| -> String {
+        let row = listing.lines().find(|line| line.contains(&format!("{addr:016x} ["))).expect(listing);
+        row.split_once("] ").expect(row).1.to_string()
+    };
+    let shown = dbg.command(&format!("u {spin:x} 2")).unwrap();
     dbg.command("column bytes off").unwrap();
     let hidden = dbg.command(&format!("u {spin:x} 2")).unwrap();
-    assert!(!hidden.contains("0F") && !hidden.contains("55"), "{hidden}");
     dbg.command("column bytes on").unwrap();
+    for row in &rows {
+        let column = format!("{:<22} ", row.bytes);
+        let with = after_class(&shown, row.addr);
+        let without = after_class(&hidden, row.addr);
+        assert!(with.starts_with(&column), "{shown}");
+        assert!(without.starts_with(&row.text), "{hidden}");
+        assert_eq!(with.strip_prefix(&column), Some(without.as_str()), "{hidden}");
+    }
+    assert_eq!(dbg.command(&format!("u {spin:x} 2")).unwrap(), shown);
 }
 
 #[test]
@@ -1042,6 +1062,46 @@ fn animate_into_records_each_step() {
     assert!(stop.contains("step"), "{stop}");
     assert_eq!(dbg.trace_lines().len() - before, 3);
     assert!(!dbg.animating());
+
+    // The first step has finished before the wait starts.
+    dbg.begin(Resume::AnimateIn(3)).expect("animate");
+    std::thread::sleep(Duration::from_millis(50));
+    let stop = dbg.wait().expect("wait");
+    assert!(matches!(stop.reason, StopReason::Step), "{:?}", stop.reason);
+    assert_eq!(dbg.trace_lines().len() - before, 6);
+    assert!(!dbg.animating());
+}
+
+#[test]
+fn step_leaves_a_one_byte_breakpoint() {
+    let (dbg, _bomb) = launched();
+    let page = dbg.map_alloc(0x1000).expect("alloc");
+    // nop; nop; nop; nop; jmp $
+    dbg.write_mem(page, &[0x90, 0x90, 0x90, 0x90, 0xeb, 0xfe], false).expect("code");
+    dbg.map_prot(page, "rwx").expect("prot");
+    dbg.set_soft_bp(page).expect("bp");
+    dbg.set_soft_bp(page + 4).expect("bp at the end");
+    dbg.set_reg("rip", page).expect("rip");
+    for (how, want) in [(Resume::StepIn, 1), (Resume::StepOver, 2)] {
+        dbg.set_soft_bp(page + want - 1).expect("bp");
+        dbg.begin(how).expect("step");
+        let stop = dbg.wait().expect("step stop");
+        assert!(matches!(stop.reason, StopReason::Step), "{:?}", stop.reason);
+        assert_eq!(stop.rip, page + want);
+    }
+    dbg.set_soft_bp(page + 2).expect("bp");
+    dbg.begin(Resume::Trace(1)).expect("trace");
+    let stop = dbg.wait().expect("trace stop");
+    assert!(matches!(stop.reason, StopReason::Step), "{:?}", stop.reason);
+    assert_eq!(stop.rip, page + 3);
+    assert!(dbg.breakpoints().iter().all(|bp| bp.hits == 0), "{:?}", dbg.breakpoints());
+
+    // The breakpoint that was stepped off is armed again.
+    dbg.set_reg("rip", page).expect("back");
+    dbg.begin(Resume::Continue).expect("run");
+    let stop = dbg.wait().expect("next breakpoint");
+    assert!(matches!(stop.reason, StopReason::Breakpoint { .. }), "{:?}", stop.reason);
+    assert_eq!(stop.rip, page + 1);
 }
 
 #[test]
@@ -1382,9 +1442,16 @@ fn trace_over_usleep_lands_on_the_next_instruction() {
 fn trace_records_the_register_wide_writes() {
     let (dbg, _bomb) = launched();
     let wide = dbg.symbol("wide").expect("wide");
+    // Step past the compiler's prologue and the load of the constant.
+    let load = dbg
+        .disasm(wide, 24)
+        .expect("disasm wide")
+        .iter()
+        .position(|row| row.text.to_ascii_lowercase().contains("1122334455667788"))
+        .expect("load of the constant");
     let stop = run_until(&dbg, wide);
     assert_eq!(stop.rip, wide);
-    dbg.begin(Resume::Trace(5)).expect("trace");
+    dbg.begin(Resume::Trace(load as u32 + 2)).expect("trace");
     dbg.wait().expect("trace stop");
     let lines = dbg.trace_lines();
     assert!(
@@ -1442,11 +1509,36 @@ fn decompile_nfp_shows_a_patched_immediate() {
     let (dbg, _bomb) = launched();
     let nfp = dbg.symbol("nfp").expect("nfp");
     let rows = dbg.disasm(nfp, 8).expect("disasm");
-    let add = rows.iter().find(|row| row.text.contains('7')).expect("add 7");
-    let raw = dbg.read_mem(add.addr, 8).expect("bytes");
+    let add = rows.iter().find(|row| row.text.starts_with("add ") && row.text.ends_with(",7")).expect("add 7");
+    let len = add.bytes.split_whitespace().count();
+    let raw = dbg.read_mem(add.addr, len).expect("bytes");
     let off = raw.iter().position(|byte| *byte == 7).expect("immediate 7");
-    dbg.command(&format!("eb {:x} 09", add.addr + off as u64)).expect("patch");
-    let text = dbg.command("dec nfp").expect("dec of the patched bytes");
+    let at = add.addr + off as u64;
+    dbg.command(&format!("eb {at:x} 09")).expect("patch");
+    let diff = dbg.command("filediff").expect("diff");
+    let file_off = diff
+        .lines()
+        .find(|line| line.contains(&format!("{at:#x}")))
+        .and_then(|line| line.split("off ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .expect(&diff);
+    let file_off = usize::from_str_radix(file_off.trim_start_matches("0x"), 16).expect(file_off);
+
+    // Ghidra reads a file, so the file prepared for it must hold the patch.
+    // This holds whether or not Ghidra is installed.
+    let req = dbg.decompile_request("nfp").expect("decompile request");
+    assert_eq!(req.ghidra_query, "nfp");
+    assert_eq!(std::fs::read(fixture()).expect("fixture")[file_off], 7);
+    assert_eq!(std::fs::read(&req.path).expect("image for Ghidra")[file_off], 9);
+
+    let text = match dbg.command("dec nfp") {
+        Ok(text) => text,
+        Err(e) => {
+            assert!(oliverdbg::decomp::ghidra_root().is_none(), "dec of the patched bytes: {e}");
+            assert!(e.to_string().contains("not installed"), "{e}");
+            return;
+        }
+    };
     let imms = addition_immediates(&text);
     assert!(imms.contains(&9), "decompiled add is not the patched 9: {imms:?}\n{text}");
     assert!(!imms.contains(&7), "decompiled add is still the file immediate 7: {imms:?}\n{text}");
@@ -1869,24 +1961,33 @@ fn chain_reads_value(dbg: &Debugger, chain: &[u64], value: u32) -> bool {
 fn speed_factor_scales_the_process_clock_and_one_does_not() {
     let (dbg, _bomb) = launched();
     reach_hit(&dbg);
+    // Each read of the process clock happens somewhere inside its call. The
+    // host clock around both calls bounds the real time between the reads.
     let measure = |factor: f64| {
         dbg.command(&format!("speed {factor}")).expect("speed");
+        let a = std::time::Instant::now();
         let t0 = call_until_ret(&dbg, "take_clock") as i128;
-        let start = std::time::Instant::now();
+        let b = std::time::Instant::now();
         let _ = call_until_ret(&dbg, "nap");
-        let real = start.elapsed().as_nanos() as i128;
+        // Wait long enough that factor 1 and factor 2 cannot both fit the bounds.
+        let wait = ((b - a) * 4).clamp(Duration::from_millis(100), Duration::from_millis(1500));
+        std::thread::sleep(wait);
+        let c = std::time::Instant::now();
         let t1 = call_until_ret(&dbg, "take_clock") as i128;
-        let delta = t1 - t0;
-        (delta, real.max(1))
+        let d = std::time::Instant::now();
+        let least = (c - b).as_nanos() as f64;
+        let most = (d - a).as_nanos() as f64;
+        let delta = (t1 - t0) as f64;
+        // 1% covers rounding in the scaled clock.
+        assert!(
+            delta >= least * factor * 0.99 && delta <= most * factor * 1.01,
+            "factor {factor}: process clock moved {delta} ns in {least}..{most} ns"
+        );
+        most < least * 1.9
     };
-    let (d1, r1) = measure(1.0);
-    let (d2, r2) = measure(2.0);
-    let ratio1 = d1 as f64 / r1 as f64;
-    let ratio2 = d2 as f64 / r2 as f64;
-    assert!(ratio1 > 0.4 && ratio1 < 1.8, "factor 1 ratio {ratio1} delta {d1} real {r1}");
-    // The process clock also advances during the take_clock calls around the nap.
-    // A busy run has reached about 3.3. Factor 2 still has to beat the factor-1 ceiling.
-    assert!(ratio2 > 1.5 && ratio2 < 4.0, "factor 2 ratio {ratio2} delta {d2} real {r2}");
+    for factor in [1.0, 2.0] {
+        assert!((0..2).any(|_| measure(factor)), "factor {factor}: the clock reads took too long to measure");
+    }
 }
 
 #[test]

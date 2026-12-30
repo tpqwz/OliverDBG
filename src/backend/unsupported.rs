@@ -34,6 +34,7 @@ impl Target {
     pub fn set_hw(&mut self, _slots: &[HwSlot]) -> Result<()> { Err(err("no process")) }
     pub fn dr6(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
     pub fn clear_dr6(&self, _tid: i32) -> Result<()> { Err(err("no process")) }
+    pub fn sig_code(&self, _tid: i32) -> Result<i32> { Err(err("no process")) }
     pub fn fault_addr(&self, _tid: i32) -> Result<u64> { Err(err("no process")) }
     pub fn remote_mprotect(&mut self, _addr: u64, _len: u64, _prot: i32) -> Result<()> { Err(err("no process")) }
     pub fn remote_syscall(&mut self, _nr: u64, _args: [u64; 6]) -> Result<u64> { Err(err("no process")) }

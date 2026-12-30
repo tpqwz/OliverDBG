@@ -685,6 +685,12 @@ impl Target {
         write_dr(Pid::from_raw(tid), 6, 0)
     }
 
+    /// `si_code` of the signal this thread stopped for.
+    pub fn sig_code(&self, tid: i32) -> Result<i32> {
+        let info = ptrace::getsiginfo(Pid::from_raw(tid)).map_err(|e| err(format!("siginfo: {e}")))?;
+        Ok(info.si_code)
+    }
+
     pub fn fault_addr(&self, tid: i32) -> Result<u64> {
         let info = ptrace::getsiginfo(Pid::from_raw(tid)).map_err(|e| err(format!("siginfo: {e}")))?;
         // SAFETY: the thread is stopped. For SIGSEGV the kernel fills the
