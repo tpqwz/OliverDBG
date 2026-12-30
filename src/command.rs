@@ -1502,7 +1502,7 @@ speed <factor>             decimal. 1 leaves the process clock alone
 table add|save|load|apply  named module-relative entries and a value type
 asm <expr> <instruction>
 patches | filediff | patchfile <path> | restore [expr]
-session save|load <path>
+session save|load <path>   a launch or attach also restores that program's automatic session
 plugin load <path> | plugins | caps | log [save <path>]
 eval <expr>                expression, hex by default, 0n for decimal
 signal <n> stop|pass|ignore   or signal swallow|pass for the one just raised

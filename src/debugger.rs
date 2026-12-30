@@ -342,6 +342,11 @@ struct Inner {
     speed_real: Option<i128>,
     speed_shown: Option<i128>,
     table: Vec<CheatEntry>,
+    /// When set, launch and attach restore this program's session, and kill, detach, exit, and drop save it.
+    auto_session: bool,
+    session_dir: PathBuf,
+    /// Program path the automatic session is keyed by. Kept after detach so a later save still finds the file.
+    session_key: Option<PathBuf>,
 }
 
 struct CheatEntry {
@@ -364,7 +369,17 @@ impl Debugger {
             inner: RefCell::new(Inner::new()),
         }
     }
+}
 
+impl Drop for Debugger {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.save_auto_session();
+        }
+    }
+}
+
+impl Debugger {
     pub fn set_blocking(&self, blocking: bool) {
         self.inner.borrow_mut().blocking = blocking;
     }
@@ -1221,6 +1236,16 @@ impl Debugger {
     pub fn load_session(&self, path: &Path) -> Result<()> {
         self.inner.borrow_mut().load_session(path)
     }
+    /// Automatic sessions are on unless `OLIVERDBG_SESSIONS=off`. Tests turn them off so fixtures do not share state.
+    pub fn set_auto_session(&self, on: bool) {
+        self.inner.borrow_mut().auto_session = on;
+    }
+    /// Use this directory for automatic sessions and turn them on.
+    pub fn set_session_dir(&self, dir: &Path) {
+        let mut inner = self.inner.borrow_mut();
+        inner.session_dir = dir.to_path_buf();
+        inner.auto_session = true;
+    }
     pub fn load_plugin(&self, path: &Path) -> Result<String> {
         let opened = plugin::open(path)?;
         let name = opened.plugin.name.clone();
@@ -1475,6 +1500,9 @@ impl Inner {
             speed_real: None,
             speed_shown: None,
             table: Vec::new(),
+            auto_session: crate::session::sessions_dir().is_some(),
+            session_dir: crate::session::sessions_dir().unwrap_or_else(|| PathBuf::from(".")),
+            session_key: None,
         }
     }
 
@@ -1493,12 +1521,23 @@ impl Inner {
     }
 
     fn launch(&mut self, path: &Path, args: &[String]) -> Result<StopInfo> {
+        self.launch_program(path, args, true)
+    }
+
+    fn launch_program(&mut self, path: &Path, args: &[String], restore: bool) -> Result<StopInfo> {
+        if restore {
+            self.begin_auto_session();
+        }
         let target = Target::launch(path, args)?;
         self.launched = Some((path.to_path_buf(), args.to_vec()));
         self.target = Some(target);
         self.dead = false;
         self.running = false;
         let stop = self.after_attach(StopReason::Entry)?;
+        self.remember_session_key();
+        if restore {
+            self.restore_auto_session();
+        }
         if self.entry_pause {
             self.stop_at_main_entry(stop)
         } else {
@@ -1545,7 +1584,8 @@ impl Inner {
         self.reset_run();
         self.pending_bps = session.breakpoints;
         self.watches = session.watches;
-        let stop = self.launch(&path, &args)?;
+        // Restart already holds the session in memory, including patches the session file does not store.
+        let stop = self.launch_program(&path, &args, false)?;
         for (loc, name) in session.labels {
             if let Some(addr) = symbols::resolve_loc(&self.modules, &loc) {
                 self.set_label(addr, &name);
@@ -1628,10 +1668,14 @@ impl Inner {
     }
 
     fn attach(&mut self, pid: i32) -> Result<StopInfo> {
+        self.begin_auto_session();
         self.target = Some(Target::attach(pid)?);
         self.dead = false;
         self.running = false;
-        self.after_attach(StopReason::Entry)
+        let stop = self.after_attach(StopReason::Entry)?;
+        self.remember_session_key();
+        self.restore_auto_session();
+        Ok(stop)
     }
 
     fn after_attach(&mut self, reason: StopReason) -> Result<StopInfo> {
@@ -1723,6 +1767,7 @@ impl Inner {
     }
 
     fn detach(&mut self) -> Result<()> {
+        self.save_auto_session();
         self.restore_all()?;
         if let Some(target) = self.target.take() {
             target.detach()?;
@@ -1734,6 +1779,7 @@ impl Inner {
     }
 
     fn kill(&mut self) -> Result<Option<StopInfo>> {
+        self.save_auto_session();
         self.restore_all()?;
         self.running = false;
         self.dead = true;
@@ -2371,6 +2417,7 @@ impl Inner {
             RawKind::Exited(code) => {
                 self.source_left = 0;
                 self.dead = true;
+                self.save_auto_session();
                 let info = self.make_stop(StopReason::Exit { code }, 0);
                 self.last = Some(info.clone());
                 self.log_line(format!("exited {code}"));
@@ -2379,6 +2426,7 @@ impl Inner {
             RawKind::Signaled(sig) => {
                 self.source_left = 0;
                 self.dead = true;
+                self.save_auto_session();
                 let info = self.make_stop(
                     StopReason::Signal { signo: sig, name: sig_name(sig).into() },
                     0,
@@ -6022,6 +6070,70 @@ impl Inner {
         self.user_session().save(path)
     }
 
+    fn begin_auto_session(&mut self) {
+        if !self.auto_session {
+            return;
+        }
+        self.save_auto_session();
+        self.clear_user_session();
+    }
+
+    fn clear_user_session(&mut self) {
+        self.bps.clear();
+        self.labels.clear();
+        self.label_names.clear();
+        self.comments.clear();
+        self.watches.clear();
+        self.bookmarks.clear();
+        self.pending_bps.clear();
+        self.note.clear();
+    }
+
+    fn remember_session_key(&mut self) {
+        self.session_key = self.session_program();
+    }
+
+    fn session_program(&self) -> Option<PathBuf> {
+        if let Ok(path) = self.program_elf_path() {
+            return Some(path);
+        }
+        if let Some(key) = &self.session_key {
+            return Some(key.clone());
+        }
+        self.launched.as_ref().map(|(path, _)| path.clone())
+    }
+
+    fn auto_session_path(&self) -> Option<PathBuf> {
+        if !self.auto_session {
+            return None;
+        }
+        let program = self.session_program()?;
+        Some(crate::session::file_for(&self.session_dir, &program))
+    }
+
+    fn save_auto_session(&mut self) {
+        let Some(path) = self.auto_session_path() else {
+            return;
+        };
+        match self.user_session().save(&path) {
+            Ok(()) => self.log_line(format!("session saved to {}", path.display())),
+            Err(e) => self.log_line(format!("session not saved: {e}")),
+        }
+    }
+
+    fn restore_auto_session(&mut self) {
+        let Some(path) = self.auto_session_path() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        match self.load_session(&path) {
+            Ok(()) => self.log_line(format!("session restored from {}", path.display())),
+            Err(e) => self.log_line(format!("session not restored: {e}")),
+        }
+    }
+
     fn loc(&self, addr: u64) -> String {
         if let Some((name, off)) = symbols::module_offset(&self.modules, addr) {
             format!("{name}+{off:#x}")
@@ -6863,6 +6975,7 @@ mod recover_tests {
 
     fn launched() -> (Debugger, u64) {
         let dbg = Debugger::new();
+        dbg.set_auto_session(false);
         let path = PathBuf::from(env!("OUT_DIR")).join("loop");
         dbg.launch(&path, &[]).expect("launch");
         let hit = dbg.symbol("hit").expect("hit");

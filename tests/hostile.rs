@@ -1,16 +1,22 @@
 use oliverdbg::Debugger;
 use std::path::Path;
 
+fn fresh() -> Debugger {
+    let dbg = Debugger::new();
+    dbg.set_auto_session(false);
+    dbg
+}
+
 #[test]
 fn huge_read_is_refused_before_use() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let err = dbg.read_mem(0, 100_000_000).unwrap_err();
     assert!(err.to_string().contains("refusing to read"), "{err}");
 }
 
 #[test]
 fn session_rejects_junk_and_oversize() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let dir = std::env::temp_dir();
     let junk = dir.join("oliverdbg-junk-session.json");
     std::fs::write(&junk, b"{not json").unwrap();
@@ -29,7 +35,7 @@ fn session_rejects_junk_and_oversize() {
 fn launch_does_not_use_a_shell() {
     let marker = Path::new("/tmp/oliverdbg-pwned");
     let _ = std::fs::remove_file(marker);
-    let dbg = Debugger::new();
+    let dbg = fresh();
     dbg.set_blocking(true);
     dbg.command("launch /bin/echo hello && touch /tmp/oliverdbg-pwned")
         .expect("launch");
@@ -51,7 +57,7 @@ fn wrong_plugin_abi_does_not_run_init() {
     let marker = Path::new("/tmp/oliverdbg-evil-plugin-ran");
     let _ = std::fs::remove_file(marker);
     let so = Path::new(env!("OUT_DIR")).join("evilplugin.so");
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let err = dbg.load_plugin(&so).unwrap_err();
     assert!(err.to_string().contains("ABI"), "{err}");
     assert!(!marker.exists(), "init ran despite the ABI mismatch");
@@ -59,7 +65,7 @@ fn wrong_plugin_abi_does_not_run_init() {
 
 #[test]
 fn missing_plugin_is_an_error() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let err = dbg
         .load_plugin(Path::new("/tmp/oliverdbg-no-such-plugin.so"))
         .unwrap_err();
@@ -76,7 +82,7 @@ fn deep_expression_is_rejected() {
 
 fn live_launch() -> (Debugger, i32) {
     let path = Path::new(env!("OUT_DIR")).join("loop");
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&path, &[]).expect("launch");
     (dbg, stop.pid)
 }
