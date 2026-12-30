@@ -2067,18 +2067,16 @@ impl Inner {
         if let Some(raw) = self.pending_raw.take() {
             self.abandon(&raw);
         }
-        let mut asked = HashSet::new();
         for round in 0..200 {
             let target = self.target.as_mut().unwrap();
             if target.all_stopped() {
                 break;
             }
-            // Give a single step in flight a moment to finish on its own.
-            if round >= 5 {
-                for tid in target.thread_ids() {
-                    if target.is_running(tid) && asked.insert(tid) {
-                        let _ = target.interrupt_one(tid);
-                    }
+            for tid in target.thread_ids() {
+                // A single step ends by itself. Interrupt one only when it
+                // looks blocked, as in a syscall that waits.
+                if !target.is_stepping(tid) || round >= 100 {
+                    let _ = target.interrupt_one(tid);
                 }
             }
             match target.wait(true) {
@@ -6347,6 +6345,48 @@ mod recover_tests {
         dbg.begin(Resume::Continue).expect("run");
         // Let the breakpoint fire, so recovery has to put the thread back on it.
         std::thread::sleep(std::time::Duration::from_millis(200));
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.wait().is_err());
+        assert_resumable(&dbg, hit);
+    }
+
+    /// Interrupt a thread whose stop is already waiting to be collected, so
+    /// the SIGSTOP stays queued behind that stop.
+    fn interrupt_late(dbg: &Debugger) {
+        let mut inner = dbg.inner.borrow_mut();
+        let target = inner.target.as_mut().unwrap();
+        let tid = target.current();
+        let stat = format!("/proc/{}/task/{tid}/stat", target.pid());
+        let stopped = || {
+            let text = std::fs::read_to_string(&stat).unwrap();
+            text.rsplit(')').next().unwrap().trim().starts_with('t')
+        };
+        for _ in 0..2000 {
+            if stopped() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(stopped(), "thread did not stop");
+        target.interrupt_one(tid).expect("interrupt");
+    }
+
+    #[test]
+    fn a_late_interrupt_does_not_surface_after_recovery() {
+        let (dbg, hit) = launched();
+        dbg.begin(Resume::StepIn).expect("step");
+        interrupt_late(&dbg);
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.wait().is_err());
+        assert!(!dbg.is_running());
+        dbg.begin(Resume::StepIn).expect("step after recovery");
+        let stop = dbg.wait().expect("step stop");
+        assert!(matches!(stop.reason, StopReason::Step), "{:?}", stop.reason);
+        dbg.begin(Resume::Continue).expect("run");
+        assert_eq!(dbg.wait().expect("next hit").rip, hit);
+
+        dbg.begin(Resume::Continue).expect("run");
+        interrupt_late(&dbg);
         dbg.inner.borrow_mut().fail_wait = true;
         assert!(dbg.wait().is_err());
         assert_resumable(&dbg, hit);
