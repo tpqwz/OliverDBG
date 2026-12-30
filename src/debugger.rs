@@ -23,6 +23,8 @@ const PAGE: u64 = 4096;
 const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
 const SI_KERNEL: i32 = 0x80;
+/// Instructions `rtu` will step while the instruction pointer stays in system code.
+const TILL_USER_CAP: u32 = 2_000_000;
 
 /// Where a launch stops before the user continues. The loader is the default.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,8 @@ pub enum Resume {
     Source,
     /// Step over calls until the source line changes.
     SourceOver,
+    /// Step while the instruction pointer is in a system module.
+    TillUser,
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +328,11 @@ struct Inner {
     source_left: u32,
     source_from: String,
     source_over: bool,
+    /// `rtu` is stepping until the instruction pointer leaves system code.
+    till_user: bool,
+    till_user_left: u32,
+    /// Module path or short name marked system (`true`) or user (`false`).
+    module_roles: HashMap<String, bool>,
     log: VecDeque<String>,
     plugins: Vec<LoadedPlugin>,
     xrefs: HashMap<u64, Vec<u64>>,
@@ -481,7 +490,9 @@ impl Debugger {
         loop {
             let mut inner = self.inner.borrow_mut();
             let stop = inner.poll_once()?;
-            let more = stop.is_none() && inner.source_left > 0 && inner.running;
+            let more = stop.is_none()
+                && inner.running
+                && (inner.source_left > 0 || inner.till_user);
             drop(inner);
             if let Some(stop) = stop {
                 self.emit(plugin::EVENT_STOP, stop.rip);
@@ -691,6 +702,12 @@ impl Debugger {
     }
     pub fn set_mod_break(&self, on: bool) -> Result<()> {
         self.inner.borrow_mut().set_mod_break(on)
+    }
+    pub fn sysmod_text(&self) -> Result<String> {
+        self.inner.borrow().sysmod_text()
+    }
+    pub fn set_sysmod(&self, name: &str, role: Option<bool>) -> Result<String> {
+        self.inner.borrow_mut().set_sysmod(name, role)
     }
     pub fn set_follow_fork(&self, on: bool) -> Result<()> {
         self.inner.borrow_mut().tgt()?.set_follow_fork(on);
@@ -1516,6 +1533,9 @@ impl Inner {
             source_left: 0,
             source_from: String::new(),
             source_over: false,
+            till_user: false,
+            till_user_left: 0,
+            module_roles: HashMap::new(),
             log: VecDeque::new(),
             plugins: Vec::new(),
             xrefs: HashMap::new(),
@@ -1738,6 +1758,8 @@ impl Inner {
         self.source_left = 0;
         self.source_from.clear();
         self.source_over = false;
+        self.till_user = false;
+        self.till_user_left = 0;
         self.xrefs.clear();
         self.data_xrefs.clear();
         self.dec_epoch = self.dec_epoch.saturating_add(1);
@@ -1923,6 +1945,8 @@ impl Inner {
         self.sync_hw()?;
         self.source_left = 0;
         self.source_over = false;
+        self.till_user = false;
+        self.till_user_left = 0;
         if !matches!(how, Resume::AnimateIn(_) | Resume::AnimateOver(_)) {
             self.animate_left = 0;
             self.animate_over = false;
@@ -1984,6 +2008,7 @@ impl Inner {
                 self.source_over = true;
                 self.start_over()?;
             }
+            Resume::TillUser => self.start_till_user()?,
         }
         if self.pending_raw.is_none() {
             self.running = true;
@@ -2253,6 +2278,142 @@ impl Inner {
         Err(err("could not find a return address on the stack"))
     }
 
+    /// Step until the instruction pointer is not in a system module.
+    fn start_till_user(&mut self) -> Result<()> {
+        let _ = self.refresh();
+        let rip = self.rip()?;
+        if !self.addr_is_system(rip) {
+            return Err(err("already in user code"));
+        }
+        self.till_user = true;
+        self.till_user_left = TILL_USER_CAP;
+        self.start_step()
+    }
+
+    /// Keep stepping while `rtu` is still in system code. Returns true when
+    /// another step was started.
+    fn continue_till_user(&mut self) -> Result<bool> {
+        if !self.till_user {
+            return Ok(false);
+        }
+        let _ = self.refresh();
+        let rip = self.rip()?;
+        if !self.addr_is_system(rip) {
+            self.till_user = false;
+            self.till_user_left = 0;
+            return Ok(false);
+        }
+        if self.till_user_left == 0 {
+            self.till_user = false;
+            self.log_line("execute till user code stopped after 2000000 instructions still in system code".into());
+            return Ok(false);
+        }
+        self.till_user_left -= 1;
+        self.start_step()?;
+        self.running = true;
+        Ok(true)
+    }
+
+    fn resume_passed(&mut self) -> Result<()> {
+        if self.till_user {
+            self.start_step()
+        } else {
+            self.start_run()
+        }
+    }
+
+    fn addr_is_system(&self, addr: u64) -> bool {
+        if let Some(module) = self.modules.iter().find(|module| module.contains(addr)) {
+            return self.module_is_system(module);
+        }
+        let Some(region) = self.maps.iter().find(|region| region.contains(addr)) else {
+            return false;
+        };
+        if self.in_program(addr) {
+            return false;
+        }
+        system_library_path(&region.path)
+    }
+
+    fn module_is_system(&self, module: &Module) -> bool {
+        if self.is_program_module(module) {
+            return false;
+        }
+        if let Some(role) = self.role_override(module) {
+            return role;
+        }
+        system_library_path(&module.name)
+    }
+
+    fn is_program_module(&self, module: &Module) -> bool {
+        self.program_module().is_some_and(|program| program.name == module.name && program.base == module.base)
+    }
+
+    fn role_override(&self, module: &Module) -> Option<bool> {
+        if let Some(role) = self.module_roles.get(&module.name) {
+            return Some(*role);
+        }
+        let short = module.short();
+        if let Some(role) = self.module_roles.get(&short) {
+            return Some(*role);
+        }
+        self.module_roles.iter().find_map(|(name, role)| {
+            if name.eq_ignore_ascii_case(&short) || name.eq_ignore_ascii_case(&module.name) {
+                Some(*role)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn sysmod_text(&self) -> Result<String> {
+        if self.modules.is_empty() {
+            return Ok("no modules".into());
+        }
+        let mut out = String::new();
+        for module in &self.modules {
+            let role = if self.module_is_system(module) { "system" } else { "user" };
+            out.push_str(&format!("{role}  {}\n", module.short()));
+        }
+        Ok(out)
+    }
+
+    fn set_sysmod(&mut self, name: &str, role: Option<bool>) -> Result<String> {
+        let key = self.sysmod_key(name)?;
+        match role {
+            Some(system) => {
+                self.module_roles.insert(key.clone(), system);
+                let word = if system { "system" } else { "user" };
+                Ok(format!("{key} {word}"))
+            }
+            None => {
+                self.module_roles.remove(&key);
+                self.module_roles.remove(name);
+                Ok(format!("{key} auto"))
+            }
+        }
+    }
+
+    fn sysmod_key(&self, name: &str) -> Result<String> {
+        let mut hits: Vec<&Module> = self
+            .modules
+            .iter()
+            .filter(|module| {
+                module.name == name
+                    || module.short() == name
+                    || module.short().eq_ignore_ascii_case(name)
+                    || module.name.ends_with(&format!("/{name}"))
+            })
+            .collect();
+        hits.sort_by(|a, b| a.name.cmp(&b.name));
+        hits.dedup_by(|a, b| a.name == b.name);
+        match hits.as_slice() {
+            [module] => Ok(module.name.clone()),
+            [] => Ok(name.to_string()),
+            _ => Err(err(format!("{name} matches more than one module"))),
+        }
+    }
+
     fn step_sync(&mut self) -> Result<RawStop> {
         let tid = self.tgt()?.current();
         self.tgt()?.step_one(tid)?;
@@ -2279,8 +2440,23 @@ impl Inner {
     }
 
     /// True when this SIGTRAP ends a single step.
+    /// Stepping a `syscall` can stop on the following instruction with DR6 clear
+    /// and a stale `si_code` left from an earlier breakpoint.
     fn finished_step(&self, tid: i32, dr6: u64) -> bool {
-        dr6 & (1 << 14) != 0 || self.trap_code(tid) == TRAP_TRACE
+        if dr6 & (1 << 14) != 0 || self.trap_code(tid) == TRAP_TRACE {
+            return true;
+        }
+        let stepped = self.target.as_ref().is_some_and(|target| target.step_requested(tid));
+        stepped && self.stepped_syscall()
+    }
+
+    fn stepped_syscall(&self) -> bool {
+        let Some(at) = self.timing_from else {
+            return false;
+        };
+        self.decode_one(at)
+            .map(|insn| insn.text == "syscall" || insn.text.starts_with("syscall "))
+            .unwrap_or(false)
     }
 
     /// True when this SIGTRAP came from the int3 of a software breakpoint at
@@ -2334,6 +2510,8 @@ impl Inner {
         self.trace_browse = None;
         self.source_left = 0;
         self.source_over = false;
+        self.till_user = false;
+        self.till_user_left = 0;
         if !self.running || self.dead {
             return;
         }
@@ -2658,6 +2836,9 @@ impl Inner {
                         self.animate_over = false;
                     }
                 }
+                if self.continue_till_user()? {
+                    return Ok(None);
+                }
                 if self.continue_source()? {
                     return Ok(None);
                 }
@@ -2668,12 +2849,12 @@ impl Inner {
         match self.sig_act.get(&sig).copied().unwrap_or(SigAct::Stop) {
             SigAct::Pass => {
                 self.pending_signal = Some(sig);
-                self.start_run()?;
+                self.resume_passed()?;
                 self.running = true;
                 Ok(None)
             }
             SigAct::Ignore => {
-                self.start_run()?;
+                self.resume_passed()?;
                 self.running = true;
                 Ok(None)
             }
@@ -2733,6 +2914,9 @@ impl Inner {
                         self.animate_over = false;
                     }
                 }
+                if self.continue_till_user()? {
+                    return Ok(None);
+                }
                 if self.continue_source()? {
                     return Ok(None);
                 }
@@ -2766,7 +2950,7 @@ impl Inner {
                 let pass = self.eval_named(&expr, &[("hits", u64::from(hits))]).unwrap_or(0) != 0;
                 if !pass {
                     self.source_left = 0;
-                    self.start_run()?;
+                    self.resume_passed()?;
                     self.running = true;
                     return Ok(None);
                 }
@@ -2781,7 +2965,7 @@ impl Inner {
                 self.log_line(format!("{word} {addr:#x} by {at:#x} {text}"));
                 if hits < cap {
                     self.source_left = 0;
-                    self.start_run()?;
+                    self.resume_passed()?;
                     self.running = true;
                     return Ok(None);
                 }
@@ -2795,7 +2979,7 @@ impl Inner {
             }
             if log_only {
                 self.source_left = 0;
-                self.start_run()?;
+                self.resume_passed()?;
                 self.running = true;
                 return Ok(None);
             }
@@ -2979,6 +3163,8 @@ impl Inner {
         }
         self.source_left = 0;
         self.source_over = false;
+        self.till_user = false;
+        self.till_user_left = 0;
         let _ = self.apply_freezes();
         let info = self.make_stop(reason.clone(), rip);
         self.last = Some(info.clone());
@@ -3009,6 +3195,8 @@ impl Inner {
     fn interrupt(&mut self) -> Result<()> {
         self.animate_left = 0;
         self.animate_over = false;
+        self.till_user = false;
+        self.till_user_left = 0;
         if !self.running {
             return Err(err("process is not running"));
         }
@@ -6842,6 +7030,34 @@ fn prot_bits(spec: &str) -> Result<i32> {
     Ok(prot)
 }
 
+/// True when a maps path is a system library. The program module is still user
+/// code even when its file lives under one of these directories.
+fn system_library_path(path: &str) -> bool {
+    let path = symbols::mapped_path(path);
+    if path == "[vdso]" || path == "linux-vdso.so.1" || path.ends_with("/linux-vdso.so.1") {
+        return true;
+    }
+    if system_prefix(path) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|real| real.to_str().map(system_prefix))
+        .unwrap_or(false)
+}
+
+fn system_prefix(path: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "/lib/",
+        "/lib64/",
+        "/lib32/",
+        "/usr/lib/",
+        "/usr/lib64/",
+        "/usr/lib32/",
+    ];
+    PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
 fn is_shared_object(name: &str) -> bool {
     let Some((_, tail)) = name.split_once(".so") else {
         return false;
@@ -7340,6 +7556,18 @@ mod layout_tests {
         assert!(diff.contains("only 0x1004"), "{diff}");
         assert!(diff.contains("only 0x2000"), "{diff}");
         assert!(!diff.contains("0x1000"), "{diff}");
+    }
+
+    #[test]
+    fn system_paths_cover_loader_libraries_and_vdso() {
+        assert!(system_library_path("/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(system_library_path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"));
+        assert!(system_library_path("/lib64/ld-linux-x86-64.so.2"));
+        assert!(system_library_path("[vdso]"));
+        assert!(system_library_path("linux-vdso.so.1"));
+        assert!(!system_library_path("/tmp/loop"));
+        assert!(!system_library_path("/home/me/plugin.so"));
+        assert!(!system_library_path(""));
     }
 
     #[test]

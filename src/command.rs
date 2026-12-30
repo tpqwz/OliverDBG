@@ -58,6 +58,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "srcnext" | "sn" => resume(dbg, Resume::SourceOver),
         "stepover" | "so" | "p" | "sto" => resume(dbg, Resume::StepOver),
         "stepout" | "rtr" => resume(dbg, Resume::StepOut),
+        "rtu" | "tilluser" => resume(dbg, Resume::TillUser),
         "runto" | "rt" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             resume(dbg, Resume::RunTo(addr))
@@ -136,6 +137,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "callstack" | "k" => fmt_callstack(dbg),
         "locals" => dbg.locals(),
         "modules" | "lm" => Ok(fmt_modules(dbg)),
+        "sysmod" => cmd_sysmod(dbg, &args[1..]),
         "imports" => Ok(dbg.imports_text()),
         "exports" => Ok(dbg.exports_text()),
         "maps" => {
@@ -605,9 +607,9 @@ fn clause<'a>(rest: &'a str, word: &str) -> Option<&'a str> {
 const COMMANDS: &[&str] = &[
     "help", "quit", "q", "exit", "launch", "open", "cwd", "attach", "detach", "kill", "restart", "run", "g",
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
-    "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "runto", "rt", "bp", "bpo", "bph",
+    "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
-    "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "imports", "exports", "maps", "mapdump", "column",
+    "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
@@ -1226,6 +1228,23 @@ fn fmt_bps(dbg: &Debugger) -> String {
     out
 }
 
+fn cmd_sysmod(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args {
+        [] => dbg.sysmod_text(),
+        [name] => Err(err(format!("sysmod {name} system|user|auto"))),
+        [name, role] => {
+            let role = match role.to_ascii_lowercase().as_str() {
+                "system" | "on" => Some(true),
+                "user" | "off" => Some(false),
+                "auto" => None,
+                _ => return Err(err("sysmod <name> system|user|auto")),
+            };
+            dbg.set_sysmod(name, role)
+        }
+        _ => Err(err("sysmod [name system|user|auto]")),
+    }
+}
+
 fn fmt_modules(dbg: &Debugger) -> String {
     let mut out = String::new();
     for m in dbg.modules() {
@@ -1438,6 +1457,8 @@ ss | srcstep               step until the source line changes
 sn | srcnext               step over calls until the source line changes
 p | so                     step over
 rtr                        run until this function returns to its caller
+rtu | tilluser             run until the instruction pointer leaves system code
+sysmod [name system|user|auto]  list or mark a module as system or user
 rt <expr>                  run until address
 bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
 bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed

@@ -29,6 +29,7 @@ impl Target {
     pub fn cont_all(&mut self, _sig: Option<i32>) -> Result<()> { Err(err("no process")) }
     pub fn step_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn is_stepping(&self, _tid: i32) -> bool { false }
+    pub fn step_requested(&self, _tid: i32) -> bool { false }
     pub fn interrupt_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn wait(&mut self, _nonblock: bool) -> Result<Option<RawStop>> { Err(err("no process")) }
     pub fn set_hw(&mut self, _slots: &[HwSlot]) -> Result<()> { Err(err("no process")) }
