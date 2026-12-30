@@ -238,11 +238,25 @@ struct Bp {
     condition: Option<String>,
     log_only: bool,
     log_text: Option<String>,
+    /// Log decoded arguments when this breakpoint is hit.
+    log_args: bool,
+    /// Log the return value when the call or function returns.
+    log_ret: bool,
     temporary: bool,
     once: bool,
     hits: u32,
     /// Log this many hits and keep running. 0 means stop on the hit.
     cap: u32,
+}
+
+/// A return the debugger is waiting to log. `planted` means this catch owns
+/// the temporary breakpoint at `ret`.
+#[derive(Clone)]
+struct RetCatch {
+    tid: i32,
+    ret: u64,
+    name: String,
+    planted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -315,6 +329,8 @@ struct Inner {
     regs: Option<RegSet>,
     prev_regs: Option<RegSet>,
     bps: Vec<Bp>,
+    /// Returns still waiting to be logged.
+    ret_catches: Vec<RetCatch>,
     until: Option<u64>,
     rearm_after_step: Option<u64>,
     /// Instruction pointer whose page-exec guard was lifted so that instruction can run.
@@ -1197,6 +1213,24 @@ impl Debugger {
             inner.place_soft(addr, condition, log_only, log_text, once)
         })
     }
+    /// Mark every user breakpoint at `addr` to log decoded arguments and/or the return value.
+    pub fn set_call_log(&self, addr: u64, log_args: bool, log_ret: bool) -> Result<()> {
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            let mut found = false;
+            for bp in &mut inner.bps {
+                if bp.addr == addr && !bp.temporary {
+                    bp.log_args = log_args;
+                    bp.log_ret = log_ret;
+                    found = true;
+                }
+            }
+            if found {
+                Ok(())
+            } else {
+                Err(err(format!("no breakpoint at {addr:#x}")))
+            }
+        })
+    }
     pub fn set_hw_bp(&self, addr: u64, kind: &str, len: u64) -> Result<()> {
         self.set_hw_bp_full(addr, kind, len, None, false, None)
     }
@@ -1629,6 +1663,7 @@ impl Inner {
             regs: None,
             prev_regs: None,
             bps: Vec::new(),
+            ret_catches: Vec::new(),
             until: None,
             rearm_after_step: None,
             page_exec_hold: None,
@@ -1866,6 +1901,7 @@ impl Inner {
         self.regs = None;
         self.prev_regs = None;
         self.bps.clear();
+        self.ret_catches.clear();
         self.until = None;
         self.rearm_after_step = None;
         self.page_exec_hold = None;
@@ -1993,6 +2029,7 @@ impl Inner {
     fn rebase_after_exec(&mut self) -> Result<()> {
         let session = self.user_session();
         self.bps.clear();
+        self.ret_catches.clear();
         self.until = None;
         self.rearm_after_step = None;
         self.page_exec_hold = None;
@@ -3180,6 +3217,18 @@ impl Inner {
             return self.on_init(addr);
         }
         let rip = self.rip()?;
+        if self.take_ret_catch(addr)? {
+            let user = self
+                .bps
+                .iter()
+                .any(|b| b.enabled && b.addr == addr && !b.temporary);
+            if self.until != Some(addr) && !user {
+                self.source_left = 0;
+                self.resume_passed()?;
+                self.running = true;
+                return Ok(None);
+            }
+        }
         if self.until == Some(addr) {
             let temporary = self
                 .bps
@@ -3235,13 +3284,15 @@ impl Inner {
                     b.condition.clone(),
                     b.log_only,
                     b.log_text.clone(),
+                    b.log_args,
+                    b.log_ret,
                     b.kind.name(),
                     b.once,
                     b.hits,
                     b.cap,
                 )
             });
-        if let Some((condition, log_only, log_text, kind, once, hits, cap)) = condition {
+        if let Some((condition, log_only, log_text, log_args, log_ret, kind, once, hits, cap)) = condition {
             if let Some(expr) = condition {
                 let pass = self.eval_named(&expr, &[("hits", u64::from(hits))]).unwrap_or(0) != 0;
                 if !pass {
@@ -3265,6 +3316,12 @@ impl Inner {
                     self.running = true;
                     return Ok(None);
                 }
+            }
+            if log_args {
+                self.log_line(self.logged_call_args());
+            }
+            if log_ret {
+                self.arm_ret_catch();
             }
             if log_only || log_text.is_some() {
                 let text = match log_text {
@@ -3307,6 +3364,211 @@ impl Inner {
         }
         out.push_str(rest);
         out
+    }
+
+    fn mark_call_log(&mut self, addr: u64, log_args: bool, log_ret: bool) -> Result<()> {
+        let mut found = false;
+        for bp in &mut self.bps {
+            if bp.addr == addr && !bp.temporary {
+                bp.log_args = log_args;
+                bp.log_ret = log_ret;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(err(format!("no breakpoint at {addr:#x}")))
+        }
+    }
+
+    fn insn_here(&self, addr: u64) -> Option<disasm::Decoded> {
+        let bytes = self.read_vec(addr, 16).ok()?;
+        decode_at(&bytes, addr, addr)
+    }
+
+    /// Log the pending return at `addr` for this thread. Returns true when one matched.
+    fn take_ret_catch(&mut self, addr: u64) -> Result<bool> {
+        let tid = self.target.as_ref().map(|t| t.current()).unwrap_or(0);
+        let Some(index) = self
+            .ret_catches
+            .iter()
+            .rposition(|catch| catch.ret == addr && catch.tid == tid)
+        else {
+            return Ok(false);
+        };
+        let catch = self.ret_catches.remove(index);
+        let rax = self.regs.as_ref().map(|regs| regs.rax).unwrap_or(0);
+        let name = if catch.name.is_empty() {
+            format!("{addr:#x}")
+        } else {
+            catch.name
+        };
+        self.log_line(format!("{name} returned {rax:#x}"));
+        let still = self.ret_catches.iter().any(|other| other.ret == addr);
+        let user = self.bps.iter().any(|b| b.addr == addr && !b.temporary);
+        let held = self.until == Some(addr)
+            || self.loader_brk == Some(addr)
+            || self.init_brks.contains(&addr);
+        if catch.planted && !still && !user && !held {
+            let original = self
+                .bps
+                .iter()
+                .find(|b| b.temporary && b.addr == addr && b.kind == Kind::Soft)
+                .map(|b| b.original);
+            if let Some(byte) = original {
+                let _ = self.write_raw(addr, &[byte]);
+            }
+            self.bps.retain(|b| !(b.temporary && b.addr == addr));
+        }
+        Ok(true)
+    }
+
+    fn arm_ret_catch(&mut self) {
+        let Some((ret, name)) = self.return_site() else {
+            self.log_line("return address unknown".into());
+            return;
+        };
+        if self.ret_catches.len() >= 256 {
+            let old = self.ret_catches.remove(0);
+            let still = self.ret_catches.iter().any(|other| other.ret == old.ret);
+            if old.planted && !still {
+                let user = self.bps.iter().any(|b| b.addr == old.ret && !b.temporary);
+                if !user && self.until != Some(old.ret) {
+                    let original = self
+                        .bps
+                        .iter()
+                        .find(|b| b.temporary && b.addr == old.ret && b.kind == Kind::Soft)
+                        .map(|b| b.original);
+                    if let Some(byte) = original {
+                        let _ = self.write_raw(old.ret, &[byte]);
+                    }
+                    self.bps.retain(|b| !(b.temporary && b.addr == old.ret));
+                }
+            }
+        }
+        let already = self.bps.iter().any(|b| b.addr == ret && b.kind == Kind::Soft);
+        let planted = if already {
+            false
+        } else {
+            self.add_soft(ret, None, false, None, true, false).is_ok()
+        };
+        if !planted && !already {
+            self.log_line(format!("could not catch return at {ret:#x}"));
+            return;
+        }
+        let tid = self.target.as_ref().map(|t| t.current()).unwrap_or(0);
+        self.ret_catches.push(RetCatch {
+            tid,
+            ret,
+            name,
+            planted,
+        });
+    }
+
+    /// Call site: the instruction after the call. Function entry: the address at `[rsp]`.
+    fn return_site(&self) -> Option<(u64, String)> {
+        let rip = self.regs.as_ref()?.rip;
+        if let Some(insn) = self.insn_here(rip) {
+            if insn.flow == Flow::Call {
+                let name = self
+                    .resolved_call_target(&insn)
+                    .map(|target| self.call_name(target))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("{rip:#x}"));
+                return Some((insn.next, name));
+            }
+        }
+        let rsp = self.regs.as_ref()?.rsp;
+        let ret = self.read_u64(rsp).ok()?;
+        if ret == 0 {
+            return None;
+        }
+        let name = self.name_of(rip);
+        let name = if name.is_empty() {
+            format!("{rip:#x}")
+        } else {
+            name
+        };
+        Some((ret, name))
+    }
+
+    fn logged_call_args(&self) -> String {
+        let Some(rip) = self.regs.as_ref().map(|regs| regs.rip) else {
+            return "arguments unavailable".into();
+        };
+        let insn = self.insn_here(rip);
+        let at_call = insn.as_ref().is_some_and(|insn| insn.flow == Flow::Call);
+        let name = if at_call {
+            insn.as_ref()
+                .and_then(|insn| self.resolved_call_target(insn))
+                .map(|target| self.call_name(target))
+                .unwrap_or_default()
+        } else {
+            self.name_of(rip)
+        };
+        if let Some((args, variadic)) = crate::apilib::arguments(&name) {
+            let mut parts = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let Some(value) = self.sysv_arg_frame(index, !at_call) else {
+                    return format!("{name} arguments unavailable");
+                };
+                let mut part = format!("{arg}={value:#x}");
+                if crate::apilib::string_argument(arg) {
+                    if let Some(text) = self.preview_cstr(value) {
+                        part.push_str(&format!(" \"{text}\""));
+                    }
+                }
+                parts.push(part);
+            }
+            if variadic {
+                parts.push("...".into());
+            }
+            let base = name.split('@').next().unwrap_or(&name);
+            let base = base.rsplit('/').next().unwrap_or(base);
+            return format!("{base}({})", parts.join(", "));
+        }
+        const REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut parts = Vec::new();
+        for reg in REGS {
+            if let Some(value) = self.regs.as_ref().and_then(|regs| regs.get(reg)) {
+                parts.push(format!("{reg}={value:#x}"));
+            }
+        }
+        let label = if name.is_empty() {
+            format!("{rip:#x}")
+        } else {
+            name
+        };
+        format!("{label} {}", parts.join(" "))
+    }
+
+    /// Stack arguments sit at `[rsp]` before a call and at `[rsp+8]` after the return address is pushed.
+    fn sysv_arg_frame(&self, index: usize, entered: bool) -> Option<u64> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let regs = self.regs.as_ref()?;
+        if index < 6 {
+            regs.get(NAMES[index])
+        } else {
+            let slot = if entered { 8 } else { 0 };
+            self.read_u64(regs.rsp.wrapping_add(slot + (index - 6) as u64 * 8)).ok()
+        }
+    }
+
+    fn preview_cstr(&self, addr: u64) -> Option<String> {
+        if addr < 0x1000 {
+            return None;
+        }
+        let bytes = self.read_vec(addr, 64).ok()?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        if end == 0 {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes[..end]).ok()?;
+        if text.chars().any(|ch| ch.is_control() && ch != '\t') {
+            return None;
+        }
+        Some(text.to_string())
     }
 
     /// Keep going while the source line is unchanged. Returns true when another
@@ -3733,6 +3995,8 @@ impl Inner {
             bp.condition = condition;
             bp.log_only = log_only;
             bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
             bp.once = once;
             return Ok(());
         }
@@ -3755,6 +4019,8 @@ impl Inner {
             condition,
             log_only,
             log_text,
+            log_args: false,
+            log_ret: false,
             temporary,
             once,
             hits: 0,
@@ -4472,6 +4738,8 @@ impl Inner {
             bp.condition = condition;
             bp.log_only = log_only;
             bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
             return self.sync_hw();
         }
         if self.hw_slots().len() >= 4 && !self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
@@ -4488,6 +4756,8 @@ impl Inner {
             condition,
             log_only,
             log_text,
+            log_args: false,
+            log_ret: false,
             temporary: false,
             once: false,
             hits: 0,
@@ -4941,6 +5211,8 @@ impl Inner {
             bp.condition = condition;
             bp.log_only = log_only;
             bp.log_text = log_text;
+            bp.log_args = false;
+            bp.log_ret = false;
         } else {
             self.bps.push(Bp {
                 addr,
@@ -4952,6 +5224,8 @@ impl Inner {
                 condition,
                 log_only,
                 log_text,
+                log_args: false,
+                log_ret: false,
                 temporary: false,
                 once: false,
                 hits: 0,
@@ -7301,6 +7575,8 @@ impl Inner {
                 log_only: b.log_only,
                 log_text: b.log_text.clone(),
                 once: b.once,
+                log_args: b.log_args,
+                log_ret: b.log_ret,
             })
             .collect();
         Session {
@@ -7491,6 +7767,9 @@ impl Inner {
                     .is_ok(),
                 _ => false,
             };
+            if applied {
+                let _ = self.mark_call_log(addr, bp.log_args, bp.log_ret);
+            }
             if applied && !bp.enabled {
                 let _ = self.set_enabled(addr, false);
             }
@@ -7500,21 +7779,36 @@ impl Inner {
 }
 
 fn bp_log_text(bp: &Bp) -> String {
-    if !bp.log_only && bp.log_text.is_none() {
+    if !bp.log_only && bp.log_text.is_none() && !bp.log_args && !bp.log_ret {
         return String::new();
     }
     let text = bp.log_text.clone().unwrap_or_default();
-    if bp.log_only {
+    let mut shown = if bp.log_only {
         if text.is_empty() {
             "log continue".into()
         } else {
             format!("log continue {text}")
         }
+    } else if text.is_empty() && (bp.log_args || bp.log_ret) && bp.log_text.is_none() {
+        String::new()
     } else if text.is_empty() {
         "log".into()
     } else {
         format!("log {text}")
+    };
+    if bp.log_args {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str("args");
     }
+    if bp.log_ret {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str("ret");
+    }
+    shown
 }
 
 fn seq_text(text: &str, extra: &str) -> String {

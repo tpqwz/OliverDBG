@@ -2289,6 +2289,74 @@ fn log_breakpoint_records_the_box_value() {
 }
 
 #[test]
+fn log_breakpoint_records_decoded_arguments_and_the_return() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let hit = dbg.symbol("hit").expect("hit");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call");
+    dbg.command(&format!("bplog {:x} args ret", call.addr)).expect("bplog");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("args"), "{list}");
+    assert!(list.contains("ret"), "{list}");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    dbg.command("g").expect("stop at hit before usleep");
+    let stop = dbg.command("g").expect("run through usleep");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("usleep(usec=0x4e20)"), "{log}");
+    assert!(log.contains("usleep returned 0x0"), "{log}");
+}
+
+#[test]
+fn argument_log_waits_for_the_condition() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let hit = dbg.symbol("hit").expect("hit");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call")
+        .addr;
+    dbg.command(&format!("bplog {call:x} args ret if hits == 2")).expect("bplog");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    dbg.command("g").expect("hit before the first usleep");
+    dbg.command("g").expect("first usleep, condition false");
+    let first = dbg.log().join("\n");
+    assert!(!first.contains("usleep(usec=0x4e20)"), "{first}");
+    assert!(!first.contains("usleep returned"), "{first}");
+    dbg.command("g").expect("second usleep");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("usleep(usec=0x4e20)"), "{log}");
+    assert!(log.contains("usleep returned 0x0"), "{log}");
+}
+
+#[test]
+fn call_log_flags_survive_restart() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let rows = dbg.disasm(main, 160).expect("disasm");
+    let call = rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call")
+        .addr;
+    dbg.command(&format!("bplog {call:x} args ret")).expect("bplog");
+    dbg.command("restart").expect("restart");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("args"), "{list}");
+    assert!(list.contains("ret"), "{list}");
+}
+
+#[test]
 fn trace_over_usleep_lands_on_the_next_instruction() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);

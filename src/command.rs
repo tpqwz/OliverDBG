@@ -807,8 +807,9 @@ fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
     let addr_tok = need(&args, 1)?;
     let addr = dbg.eval(addr_tok)?;
     let rest = after_words(line, 2);
-    let (log, log_text, condition) = parse_bp_actions(&rest, false)?;
+    let (log, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, false)?;
     dbg.set_soft_bp_full(addr, condition, false, log.then_some(log_text.unwrap_or_default()), false)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("soft breakpoint at {addr:#x}"))
 }
 
@@ -816,8 +817,9 @@ fn cmd_bpo(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
     let rest = after_words(line, 2);
-    let (_, _, condition) = parse_bp_actions(&rest, false)?;
+    let (_, _, condition, log_args, log_ret) = parse_bp_actions(&rest, false)?;
     dbg.set_soft_bp_full(addr, condition, false, None, true)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("one-shot breakpoint at {addr:#x}"))
 }
 
@@ -825,30 +827,58 @@ fn cmd_bplog(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
     let rest = after_words(line, 2);
-    let (_, log_text, condition) = parse_bp_actions(&rest, true)?;
+    let (_, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, true)?;
     dbg.set_soft_bp_full(addr, condition, true, log_text, false)?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("log breakpoint at {addr:#x}"))
+}
+
+/// Leading `args` and `ret` ask to log decoded arguments and the return value.
+fn take_call_flags(body: &str) -> (bool, bool, &str) {
+    let mut log_args = false;
+    let mut log_ret = false;
+    let mut rest = body.trim();
+    loop {
+        let Some(word) = rest.split_whitespace().next() else {
+            break;
+        };
+        if word.eq_ignore_ascii_case("args") && !log_args {
+            log_args = true;
+            rest = rest[word.len()..].trim_start();
+        } else if (word.eq_ignore_ascii_case("ret") || word.eq_ignore_ascii_case("retval")) && !log_ret {
+            log_ret = true;
+            rest = rest[word.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    (log_args, log_ret, rest)
 }
 
 /// `log` marks a breakpoint that writes its text. `if` is the stop or log condition.
 /// `bplog` treats the whole remainder as log text, except a trailing `if`.
-fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>, Option<String>)> {
+/// `args` and `ret` come first and are not log text.
+fn parse_bp_actions(
+    rest: &str,
+    log_only: bool,
+) -> Result<(bool, Option<String>, Option<String>, bool, bool)> {
     let rest = rest.trim();
     if rest.is_empty() {
-        return Ok((log_only, None, None));
+        return Ok((log_only, None, None, false, false));
     }
     let (body, condition) = split_if(rest);
     let condition = match condition {
         Some(expr) if expr.is_empty() => {
             return Err(err(if log_only {
-                "bplog <addr> [text] [if <expr>]"
+                "bplog <addr> [args] [ret] [text] [if <expr>]"
             } else {
-                "bp <addr> [log [text]] [if <expr>]"
+                "bp <addr> [args] [ret] [log [text]] [if <expr>]"
             }));
         }
         Some(expr) => Some(expr.to_string()),
         None => None,
     };
+    let (log_args, log_ret, body) = take_call_flags(body);
     if log_only {
         let text = body.trim();
         let log_text = if text.is_empty() {
@@ -856,15 +886,15 @@ fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>,
         } else {
             Some(text.to_string())
         };
-        return Ok((true, log_text, condition));
+        return Ok((true, log_text, condition, log_args, log_ret));
     }
     if body.is_empty() {
-        return Ok((false, None, condition));
+        return Ok((false, None, condition, log_args, log_ret));
     }
     let mut words = body.splitn(2, char::is_whitespace);
     let head = words.next().unwrap_or("");
     if !head.eq_ignore_ascii_case("log") {
-        return Err(err("bp <addr> [log [text]] [if <expr>]"));
+        return Err(err("bp <addr> [args] [ret] [log [text]] [if <expr>]"));
     }
     let text = words.next().unwrap_or("").trim();
     let log_text = if text.is_empty() {
@@ -872,7 +902,7 @@ fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>,
     } else {
         Some(text.to_string())
     };
-    Ok((true, log_text, condition))
+    Ok((true, log_text, condition, log_args, log_ret))
 }
 
 fn split_if(rest: &str) -> (&str, Option<&str>) {
@@ -899,8 +929,8 @@ fn cmd_bph(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
     let rest = after_words(line, 2);
-    let (log, log_text, condition) = parse_bp_actions(&rest, false).map_err(|_| {
-        err("bph <addr> [log [text]] [if <expr>]")
+    let (log, log_text, condition, log_args, log_ret) = parse_bp_actions(&rest, false).map_err(|_| {
+        err("bph <addr> [args] [ret] [log [text]] [if <expr>]")
     })?;
     dbg.set_hw_bp_full(
         addr,
@@ -910,6 +940,7 @@ fn cmd_bph(dbg: &Debugger, line: &str) -> Result<String> {
         false,
         log.then_some(log_text.unwrap_or_default()),
     )?;
+    dbg.set_call_log(addr, log_args, log_ret)?;
     Ok(format!("hw exec at {addr:#x}"))
 }
 
@@ -1638,12 +1669,12 @@ rtr                        run until this function returns to its caller
 rtu | tilluser             run until the instruction pointer leaves system code
 sysmod [name system|user|auto]  list or mark a module as system or user
 rt <expr>                  run until address
-bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
-bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
-bph <expr> [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
+bp <expr> [args] [ret] [log [text]] [if <expr>]  software breakpoint. args logs decoded arguments. ret logs the return. log writes and still stops. file:line is decimal. hits is the count
+bpo <expr> [args] [ret] [if <expr>]  one-shot breakpoint. it fires once and is removed
+bph <expr> [args] [ret] [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
 bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint on that range. aligned size 1/2/4/8 uses DR. a longer range stops only inside it
 whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
-bplog <expr> [text] [if <expr>]  log and continue. {expr} is evaluated, including hits. if skips the log when false
+bplog <expr> [args] [ret] [text] [if <expr>]  log and continue. args logs decoded arguments. ret logs the return value. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it
@@ -1759,5 +1790,18 @@ mod tests {
         assert!(many.split_whitespace().count() > 1, "{many}");
         assert!(complete("zzzz").starts_with("no command"));
         assert!(!complete("zzzz").contains("profile"));
+    }
+
+    #[test]
+    fn call_log_flags_stay_in_front_of_the_text() {
+        let (log, text, cond, args, ret) = parse_bp_actions("args ret seen={hits} if hits == 2", true).unwrap();
+        assert!(log && args && ret);
+        assert_eq!(text.as_deref(), Some("seen={hits}"));
+        assert_eq!(cond.as_deref(), Some("hits == 2"));
+        let (_, _, _, args, ret) = parse_bp_actions("args", false).unwrap();
+        assert!(args && !ret);
+        let (log, text, _, args, ret) = parse_bp_actions("log args", false).unwrap();
+        assert!(log && !args && !ret);
+        assert_eq!(text.as_deref(), Some("args"));
     }
 }
