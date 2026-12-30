@@ -464,8 +464,14 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok(format!("wrote {n} bytes to {path}"))
         },
         "restore" => {
-            let n = dbg.restore_patches()?;
-            Ok(format!("restored {n} patches"))
+            if args.len() == 1 {
+                let n = dbg.restore_patches()?;
+                Ok(format!("restored {n} patches"))
+            } else {
+                let addr = dbg.eval(need(&args, 1)?)?;
+                dbg.restore_patch(addr)?;
+                Ok(format!("restored patch at {addr:#x}"))
+            }
         }
         "session" => cmd_session(dbg, &args[1..]),
         "plugin" => {
@@ -1311,8 +1317,9 @@ fn fmt_patches(dbg: &Debugger) -> String {
     }
     rows.into_iter()
         .map(|p| {
+            let was = p.original.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
             let now = p.current.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-            format!("{:#x}  {now}", p.addr)
+            format!("{:#x}  {was} -> {now}", p.addr)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1494,7 +1501,7 @@ ptr <expr> [depth]        pointer chains. depth 1..=6. a chain still reads the v
 speed <factor>             decimal. 1 leaves the process clock alone
 table add|save|load|apply  named module-relative entries and a value type
 asm <expr> <instruction>
-patches | filediff | patchfile <path> | restore
+patches | filediff | patchfile <path> | restore [expr]
 session save|load <path>
 plugin load <path> | plugins | caps | log [save <path>]
 eval <expr>                expression, hex by default, 0n for decimal

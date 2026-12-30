@@ -1349,6 +1349,30 @@ fn a_code_patch_is_listed_written_and_kept_across_restart() {
 }
 
 #[test]
+fn undoing_one_patch_restores_its_bytes_and_keeps_a_later_patch() {
+    let (dbg, _bomb) = launched();
+    let hit = dbg.symbol("hit").expect("hit");
+    let later = hit + 1;
+    let orig_hit = dbg.read_mem(hit, 1).expect("hit")[0];
+    let orig_later = dbg.read_mem(later, 1).expect("later")[0];
+    let patch_hit = orig_hit ^ 0x5a;
+    let patch_later = orig_later ^ 0xa5;
+    dbg.command(&format!("eb {hit:x} {patch_hit:02x}")).expect("first");
+    dbg.command(&format!("eb {later:x} {patch_later:02x}")).expect("second");
+    let listed = dbg.command("patches").expect("patches");
+    assert!(listed.contains(&format!("{orig_hit:02x} -> {patch_hit:02x}")), "{listed}");
+    assert!(listed.contains(&format!("{orig_later:02x} -> {patch_later:02x}")), "{listed}");
+    let undone = dbg.command(&format!("restore {hit:x}")).expect("restore one");
+    assert!(undone.contains(&format!("{hit:#x}")), "{undone}");
+    assert_eq!(dbg.read_mem(hit, 1).expect("restored")[0], orig_hit);
+    assert_eq!(dbg.read_mem(later, 1).expect("kept")[0], patch_later);
+    let left = dbg.command("patches").expect("left");
+    assert!(!left.contains(&format!("{hit:#x}")), "{left}");
+    assert!(left.contains(&format!("{later:#x}")), "{left}");
+    assert!(left.contains(&format!("{orig_later:02x} -> {patch_later:02x}")), "{left}");
+}
+
+#[test]
 fn trace_row_can_be_found_and_its_registers_restored() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);

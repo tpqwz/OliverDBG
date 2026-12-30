@@ -55,6 +55,12 @@ enum Line {
         expr: String,
         value: String,
     },
+    Patch {
+        index: usize,
+        addr: u64,
+        original: String,
+        current: String,
+    },
     Hit {
         addr: u64,
         value: String,
@@ -569,6 +575,7 @@ struct Watch {
 #[derive(Deserialize)]
 struct Patch {
     addr: u64,
+    original: String,
     current: String,
 }
 
@@ -1346,8 +1353,26 @@ extern "C" fn patch_body(api: *const ViewApi) {
     let Ok(rows) = list::<Patch>(api, "patches") else {
         return;
     };
-    for p in rows {
-        label(api, &format!("{:#x}  {}", p.addr, p.current), AMBER);
+    for (i, p) in rows.into_iter().enumerate() {
+        LINE.with(|c| {
+            *c.borrow_mut() = Line::Patch {
+                index: i,
+                addr: p.addr,
+                original: p.original,
+                current: p.current,
+            }
+        });
+        horizontal(api, patch_line);
+    }
+}
+
+extern "C" fn patch_line(api: *const ViewApi) {
+    let Line::Patch { index, addr, original, current } = LINE.with(|c| take_line(&c)) else {
+        return;
+    };
+    label(api, &format!("{addr:#x}  {original} -> {current}"), AMBER);
+    if btn(api, "restore", &format!("patch-{index}-{addr:x}")) {
+        command(api, &format!("restore {addr:x}"));
     }
 }
 
