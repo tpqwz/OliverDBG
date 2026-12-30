@@ -24,6 +24,36 @@ const TRAP_BRKPT: i32 = 1;
 const TRAP_TRACE: i32 = 2;
 const SI_KERNEL: i32 = 0x80;
 
+/// Where a launch stops before the user continues. The loader is the default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstPause {
+    Loader,
+    Entry,
+    Main,
+    Run,
+}
+
+impl FirstPause {
+    fn parse(text: &str) -> Result<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "off" | "loader" => Ok(Self::Loader),
+            "on" | "entry" => Ok(Self::Entry),
+            "main" => Ok(Self::Main),
+            "run" | "none" => Ok(Self::Run),
+            _ => Err(err("entrypause loader|entry|main|run")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Loader => "loader",
+            Self::Entry => "entry",
+            Self::Main => "main",
+            Self::Run => "run",
+        }
+    }
+}
+
 /// Inputs for one Ghidra run. The window owns the thread. `command dec` waits.
 pub struct DecRequest {
     pub path: PathBuf,
@@ -334,7 +364,7 @@ struct Inner {
     show_bytes: bool,
     recursive: HashSet<u64>,
     kept_refs: Vec<u64>,
-    entry_pause: bool,
+    first_pause: FirstPause,
     note: String,
     speed_factor: f64,
     speed_site: Option<u64>,
@@ -387,7 +417,9 @@ impl Debugger {
     pub fn launch(&self, path: &Path, args: &[String]) -> Result<StopInfo> {
         symbols::check_elf(path)?;
         let stop = self.inner.borrow_mut().launch(path, args)?;
-        self.emit(plugin::EVENT_STOP, stop.rip);
+        if !self.is_running() {
+            self.emit(plugin::EVENT_STOP, stop.rip);
+        }
         Ok(stop)
     }
 
@@ -412,7 +444,9 @@ impl Debugger {
     pub fn restart(&self) -> Result<StopInfo> {
         let stop = self.inner.borrow_mut().restart()?;
         self.emit(plugin::EVENT_EXIT, 0);
-        self.emit(plugin::EVENT_STOP, stop.rip);
+        if !self.is_running() {
+            self.emit(plugin::EVENT_STOP, stop.rip);
+        }
         Ok(stop)
     }
 
@@ -647,7 +681,15 @@ impl Debugger {
         Ok(())
     }
     pub fn set_entry_pause(&self, on: bool) {
-        self.inner.borrow_mut().entry_pause = on;
+        self.inner.borrow_mut().first_pause = if on { FirstPause::Entry } else { FirstPause::Loader };
+    }
+    pub fn set_first_pause(&self, mode: &str) -> Result<String> {
+        let mode = FirstPause::parse(mode)?;
+        self.inner.borrow_mut().first_pause = mode;
+        Ok(format!("entrypause {}", mode.name()))
+    }
+    pub fn first_pause_name(&self) -> String {
+        format!("entrypause {}", self.inner.borrow().first_pause.name())
     }
     pub fn set_keep_children(&self, on: bool) -> Result<()> {
         self.inner.borrow_mut().tgt()?.set_keep_children(on);
@@ -1492,7 +1534,7 @@ impl Inner {
             show_bytes: true,
             recursive: HashSet::new(),
             kept_refs: Vec::new(),
-            entry_pause: false,
+            first_pause: FirstPause::Loader,
             note: String::new(),
             speed_factor: 1.0,
             speed_site: None,
@@ -1538,30 +1580,61 @@ impl Inner {
         if restore {
             self.restore_auto_session();
         }
-        if self.entry_pause {
-            self.stop_at_main_entry(stop)
-        } else {
-            Ok(stop)
+        self.apply_first_pause(stop)
+    }
+
+    fn apply_first_pause(&mut self, stop: StopInfo) -> Result<StopInfo> {
+        match self.first_pause {
+            FirstPause::Loader => Ok(stop),
+            FirstPause::Entry => {
+                let entry = self.program_elf_entry()?;
+                self.stop_at_address(stop, entry)
+            }
+            FirstPause::Main => {
+                let main = self.program_main()?;
+                self.stop_at_address(stop, main)
+            }
+            FirstPause::Run => self.run_after_launch(stop),
         }
     }
 
-    fn stop_at_main_entry(&mut self, stop: StopInfo) -> Result<StopInfo> {
-        let entry = self.main_entry()?;
-        if stop.rip == entry {
+    fn stop_at_address(&mut self, stop: StopInfo, addr: u64) -> Result<StopInfo> {
+        if stop.rip == addr {
             return Ok(stop);
         }
-        self.add_soft(entry, None, false, None, false, true)?;
+        self.add_soft(addr, None, false, None, false, true)?;
         self.start_run()?;
         self.running = true;
         self.wait_loop()
     }
 
-    fn main_entry(&self) -> Result<u64> {
+    fn run_after_launch(&mut self, stop: StopInfo) -> Result<StopInfo> {
+        self.start_run()?;
+        self.running = true;
+        if self.blocking {
+            self.wait_loop()
+        } else {
+            Ok(stop)
+        }
+    }
+
+    fn program_elf_entry(&self) -> Result<u64> {
         let module = self.program_module().ok_or_else(|| err("no program module"))?;
         let path = self.program_elf_path()?;
         let bias = module.bias;
         let facts = symbols::module_facts(&path.to_string_lossy()).ok_or_else(|| err("no executable entry"))?;
         Ok(facts.entry.wrapping_add(bias))
+    }
+
+    /// `main` in the launched executable. Another module's `main` is ignored.
+    fn program_main(&self) -> Result<u64> {
+        let module = self.program_module().ok_or_else(|| err("no program module"))?;
+        module
+            .symbols
+            .iter()
+            .find(|sym| sym.name == "main" || sym.name.starts_with("main@"))
+            .map(|sym| sym.addr)
+            .ok_or_else(|| err("no main symbol"))
     }
 
     fn restart(&mut self) -> Result<StopInfo> {
