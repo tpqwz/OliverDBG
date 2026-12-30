@@ -439,8 +439,33 @@ fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
     }
     menu_run(app, ui, "Log and continue", &format!("bplog {here}"));
     let cond = menu_field(app, ui, "menu-cond", "hits == 2");
+    let log = menu_field(app, ui, "menu-log", "log text");
     if ui.button("Breakpoint if").clicked() && !cond.trim().is_empty() {
         app.run_cmd(&format!("bp {here} if {}", cond.trim()));
+        ui.close();
+    }
+    if ui.button("Log and stop").clicked() {
+        let mut cmd = format!("bp {here} log");
+        if !log.trim().is_empty() {
+            cmd.push(' ');
+            cmd.push_str(log.trim());
+        }
+        if !cond.trim().is_empty() {
+            cmd.push_str(" if ");
+            cmd.push_str(cond.trim());
+        }
+        app.run_cmd(&cmd);
+        ui.close();
+    }
+    if ui.button("Log and continue if").clicked() && !cond.trim().is_empty() {
+        let mut cmd = format!("bplog {here}");
+        if !log.trim().is_empty() {
+            cmd.push(' ');
+            cmd.push_str(log.trim());
+        }
+        cmd.push_str(" if ");
+        cmd.push_str(cond.trim());
+        app.run_cmd(&cmd);
         ui.close();
     }
     ui.separator();
@@ -1323,6 +1348,7 @@ impl App {
                     "kind": bp.kind,
                     "enabled": bp.enabled,
                     "condition": bp.condition,
+                    "log": bp.log,
                     "hits": bp.hits,
                     "source": bp.source,
                 }))

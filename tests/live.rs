@@ -1832,6 +1832,46 @@ fn restart_keeps_the_breakpoint_on_a_new_process() {
 }
 
 #[test]
+fn typed_condition_stops_on_a_negative_byte() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    let box_addr = dbg.symbol("box").expect("box");
+    dbg.command(&format!("eb {box_addr:x} ff")).expect("write");
+    assert_eq!(dbg.command("eval sbyte [box]").expect("eval"), "-0x1");
+    assert_eq!(dbg.command("eval sbyte [box] < 0").expect("cmp"), "0x1");
+    assert_eq!(dbg.command("eval byte [box] < 0").expect("unsigned"), "0x0");
+    dbg.command("bp hit if sbyte [box] < 0").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("sbyte [box] < 0"), "{list}");
+}
+
+#[test]
+fn breakpoint_logs_and_stops_on_the_same_hit() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command("bp hit log seen={hits} box={[box]} if hits == 2").expect("bp");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains("hits == 2"), "{list}");
+    assert!(list.contains("log seen={hits}"), "{list}");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
+    let bp = dbg.breakpoints().into_iter().find(|bp| bp.addr == hit).expect("bp");
+    assert_eq!(bp.hits, 2, "{bp:?}");
+    assert_eq!(bp.condition, "hits == 2");
+    assert!(bp.log.contains("seen={hits}"), "{bp:?}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("seen=0x2"), "{log}");
+    assert!(log.contains("box=0x"), "{log}");
+    assert!(!log.contains("seen=0x1"), "{log}");
+}
+
+#[test]
 fn breakpoint_condition_stops_on_the_second_hit() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);

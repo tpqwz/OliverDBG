@@ -5,7 +5,7 @@ use crate::error::{
     err, Result, MAX_ANALYZE_INSNS, MAX_ANALYZE_MAP, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_SEARCH_BYTES,
     MAX_SEARCH_HITS, MAX_SEARCH_INSNS, MAX_TRACE,
 };
-use crate::expr::{self, ExprEnv};
+use crate::expr::{self, ExprEnv, Val};
 use crate::model::{RegSet, Region};
 use crate::pattern::Pattern;
 use crate::plugin::{self, GbdHost, LoadedPlugin};
@@ -149,6 +149,7 @@ pub struct BpInfo {
     pub kind: String,
     pub enabled: bool,
     pub condition: String,
+    pub log: String,
     pub temporary: bool,
     pub hits: u32,
     pub source: String,
@@ -465,7 +466,10 @@ impl Debugger {
         g.watches
             .iter()
             .map(|w| {
-                let shown = g.eval(w).map(|v| format!("{v:#x}")).unwrap_or_else(|e| e.to_string());
+                let shown = g
+                    .eval_val(w)
+                    .map(expr::show)
+                    .unwrap_or_else(|e| e.to_string());
                 (w.clone(), shown)
             })
             .collect()
@@ -856,6 +860,9 @@ impl Debugger {
     pub fn eval(&self, expr: &str) -> Result<u64> {
         self.inner.borrow().eval(expr)
     }
+    pub fn eval_val(&self, expr: &str) -> Result<Val> {
+        self.inner.borrow().eval_val(expr)
+    }
     pub fn read_mem(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
         self.inner.borrow().read_vec(addr, len)
     }
@@ -1003,7 +1010,7 @@ impl Debugger {
     ) -> Result<()> {
         self.inner
             .borrow_mut()
-            .add_soft(addr, condition, log_only, log_text, false, once)
+            .place_soft(addr, condition, log_only, log_text, once)
     }
     pub fn set_hw_bp(&self, addr: u64, kind: &str, len: u64) -> Result<()> {
         let kind = match kind {
@@ -2598,12 +2605,14 @@ impl Inner {
                     return Ok(None);
                 }
             }
-            if log_only {
+            if log_only || log_text.is_some() {
                 let text = match log_text {
-                    Some(template) => self.expand_log(&template, hits),
-                    None => format!("breakpoint {addr:#x}"),
+                    Some(template) if !template.is_empty() => self.expand_log(&template, hits),
+                    _ => format!("breakpoint {addr:#x}"),
                 };
                 self.log_line(text);
+            }
+            if log_only {
                 self.source_left = 0;
                 self.start_run()?;
                 self.running = true;
@@ -2629,8 +2638,8 @@ impl Inner {
                 return out;
             };
             let expr = after[..end].trim();
-            match self.eval_named(expr, &[("hits", u64::from(hits))]) {
-                Ok(value) => out.push_str(&format!("{value:#x}")),
+            match self.eval_named_val(expr, &[("hits", u64::from(hits))]) {
+                Ok(value) => out.push_str(&expr::show(value)),
                 Err(err) => out.push_str(&format!("{{{expr}}} ({err})")),
             }
             rest = &after[end + 1..];
@@ -2889,6 +2898,30 @@ impl Inner {
         self.tgt()?.set_regs(&regs)?;
         self.regs = Some(regs);
         Ok(())
+    }
+
+    /// User `bp` / `bplog` / `bpo`. An existing software breakpoint at this
+    /// address keeps its hit count and takes the new condition and log action.
+    fn place_soft(
+        &mut self,
+        addr: u64,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+        once: bool,
+    ) -> Result<()> {
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.addr == addr && b.kind == Kind::Soft && !b.temporary)
+        {
+            bp.condition = condition;
+            bp.log_only = log_only;
+            bp.log_text = log_text;
+            bp.once = once;
+            return Ok(());
+        }
+        self.add_soft(addr, condition, log_only, log_text, false, once)
     }
 
     fn add_soft(&mut self, addr: u64, condition: Option<String>, log_only: bool, log_text: Option<String>, temporary: bool, once: bool) -> Result<()> {
@@ -4433,7 +4466,15 @@ impl Inner {
         self.eval_named(expr, &[])
     }
 
+    fn eval_val(&self, expr: &str) -> Result<Val> {
+        self.eval_named_val(expr, &[])
+    }
+
     fn eval_named(&self, expr: &str, extra: &[(&str, u64)]) -> Result<u64> {
+        Ok(self.eval_named_val(expr, extra)?.bits)
+    }
+
+    fn eval_named_val(&self, expr: &str, extra: &[(&str, u64)]) -> Result<Val> {
         let target = self.target.as_ref().ok_or_else(|| err("no process"))?;
         let regs = self.regs.clone().unwrap_or_default();
         let env = ExprEnv {
@@ -4457,7 +4498,7 @@ impl Inner {
                 Some(buf)
             },
         };
-        expr::eval(expr, &env)
+        expr::eval_val(expr, &env)
     }
 
     fn reg_rows(&self) -> Result<Vec<RegRow>> {
@@ -5229,6 +5270,7 @@ impl Inner {
                 },
                 enabled: b.enabled,
                 condition: b.condition.clone().unwrap_or_default(),
+                log: bp_log_text(b),
                 temporary: b.temporary,
                 hits: b.hits,
                 source: symbols::source_line(&self.modules, b.addr).unwrap_or_default(),
@@ -5851,6 +5893,24 @@ impl Inner {
             }
         }
         self.pending_bps = keep;
+    }
+}
+
+fn bp_log_text(bp: &Bp) -> String {
+    if !bp.log_only && bp.log_text.is_none() {
+        return String::new();
+    }
+    let text = bp.log_text.clone().unwrap_or_default();
+    if bp.log_only {
+        if text.is_empty() {
+            "log continue".into()
+        } else {
+            format!("log continue {text}")
+        }
+    } else if text.is_empty() {
+        "log".into()
+    } else {
+        format!("log {text}")
     }
 }
 
