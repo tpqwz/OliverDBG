@@ -1497,7 +1497,15 @@ impl App {
             match self.dbg.poll() {
                 Ok(Some(stop)) => self.note_stop(&stop),
                 Ok(None) => self.status = "running".into(),
-                Err(e) => self.status = e.to_string(),
+                Err(e) => {
+                    if !self.dbg.is_running() {
+                        if let Some(stop) = self.dbg.stop() {
+                            self.note_stop(&stop);
+                        }
+                        self.output = e.to_string();
+                    }
+                    self.status = e.to_string();
+                }
             }
             let _ = self.dbg.apply_freezes();
         }

@@ -6,7 +6,7 @@ use nix::sys::ptrace::{self, Options};
 use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
@@ -14,12 +14,25 @@ use std::path::Path;
 const DR_BASE: u64 = 848;
 const EVENT_STOP: i32 = 128;
 
+/// How a thread was last resumed.
+#[derive(Clone, Copy)]
+enum Resumed {
+    Cont(Option<i32>),
+    Step,
+}
+
 pub struct Target {
     pid: i32,
     mem: i32,
     current: i32,
     /// tid -> currently running
     threads: HashMap<i32, bool>,
+    resumed: HashMap<i32, Resumed>,
+    /// Threads with a SIGSTOP from `interrupt_one` that has not arrived.
+    stopping: HashSet<i32>,
+    /// Threads that stopped for another reason before that SIGSTOP arrived.
+    /// It is still queued and would surface on the next resume.
+    stale_stops: HashSet<i32>,
     opts: Options,
     hw: Vec<HwSlot>,
     gadget: Option<u64>,
@@ -115,6 +128,9 @@ impl Target {
             mem,
             current: pid,
             threads,
+            resumed: HashMap::new(),
+            stopping: HashSet::new(),
+            stale_stops: HashSet::new(),
             opts,
             hw: Vec::new(),
             gadget: None,
@@ -401,13 +417,20 @@ impl Target {
         let signal = sig.and_then(|s| Signal::try_from(s).ok());
         ptrace::cont(Pid::from_raw(tid), signal).map_err(|e| err(format!("cont {tid}: {e}")))?;
         self.threads.insert(tid, true);
+        self.resumed.insert(tid, Resumed::Cont(sig));
         Ok(())
     }
 
     pub fn step_one(&mut self, tid: i32) -> Result<()> {
         ptrace::step(Pid::from_raw(tid), None).map_err(|e| err(format!("step {tid}: {e}")))?;
         self.threads.insert(tid, true);
+        self.resumed.insert(tid, Resumed::Step);
         Ok(())
+    }
+
+    /// True while a single step on this thread has not finished.
+    pub fn is_stepping(&self, tid: i32) -> bool {
+        self.is_running(tid) && matches!(self.resumed.get(&tid), Some(Resumed::Step))
     }
 
     pub fn interrupt_one(&mut self, tid: i32) -> Result<()> {
@@ -418,6 +441,14 @@ impl Target {
         // Launch uses TRACEME, so a directed SIGSTOP is what actually stops
         // the other threads. The stop is consumed by the debugger and is not
         // delivered to the target.
+        if self.stopping.contains(&tid) {
+            return Ok(());
+        }
+        if self.stale_stops.remove(&tid) {
+            // The queued SIGSTOP will do.
+            self.stopping.insert(tid);
+            return Ok(());
+        }
         let rc = unsafe { libc::syscall(libc::SYS_tgkill, self.pid, tid, libc::SIGSTOP) };
         if rc != 0 {
             return Err(err(format!(
@@ -425,6 +456,7 @@ impl Target {
                 std::io::Error::last_os_error()
             )));
         }
+        self.stopping.insert(tid);
         Ok(())
     }
 
@@ -455,7 +487,20 @@ impl Target {
                     continue;
                 }
                 progressed = true;
-                if let Some(stop) = self.consume(status)? {
+                let consumed = self.consume(status);
+                if !matches!(consumed, Ok(None)) {
+                    // These threads stay stopped, so a SIGSTOP still on its
+                    // way to them is no longer needed.
+                    let (threads, stale) = (&self.threads, &mut self.stale_stops);
+                    self.stopping.retain(|tid| {
+                        let running = threads.get(tid).copied().unwrap_or(false);
+                        if !running && threads.contains_key(tid) {
+                            stale.insert(*tid);
+                        }
+                        running
+                    });
+                }
+                if let Some(stop) = consumed? {
                     return Ok(Some(stop));
                 }
             }
@@ -477,6 +522,7 @@ impl Target {
             WaitStatus::Exited(pid, code) => {
                 let tid = pid.as_raw();
                 self.threads.remove(&tid);
+                self.forget_resume(tid);
                 if tid == self.pid || self.threads.is_empty() {
                     Ok(Some(RawStop { tid, kind: RawKind::Exited(code) }))
                 } else {
@@ -487,6 +533,7 @@ impl Target {
             WaitStatus::Signaled(pid, sig, _) => {
                 let tid = pid.as_raw();
                 self.threads.remove(&tid);
+                self.forget_resume(tid);
                 if tid == self.pid || self.threads.is_empty() {
                     Ok(Some(RawStop { tid, kind: RawKind::Signaled(sig as i32) }))
                 } else {
@@ -497,6 +544,17 @@ impl Target {
             WaitStatus::Stopped(pid, sig) => {
                 let tid = pid.as_raw();
                 self.threads.insert(tid, false);
+                if sig == Signal::SIGSTOP {
+                    self.stopping.remove(&tid);
+                    if self.stale_stops.remove(&tid) {
+                        match self.resumed.get(&tid).copied() {
+                            Some(Resumed::Step) => self.step_one(tid)?,
+                            Some(Resumed::Cont(deliver)) => self.cont_tid(tid, deliver)?,
+                            None => self.cont_tid(tid, None)?,
+                        }
+                        return Ok(None);
+                    }
+                }
                 Ok(Some(RawStop { tid, kind: RawKind::Signal(sig as i32) }))
             }
             WaitStatus::PtraceEvent(pid, _, ev) => self.on_event(pid.as_raw(), ev),
@@ -509,6 +567,12 @@ impl Target {
         }
     }
 
+    fn forget_resume(&mut self, tid: i32) {
+        self.resumed.remove(&tid);
+        self.stopping.remove(&tid);
+        self.stale_stops.remove(&tid);
+    }
+
     fn on_event(&mut self, tid: i32, ev: i32) -> Result<Option<RawStop>> {
         self.threads.insert(tid, false);
         if ev == libc::PTRACE_EVENT_CLONE
@@ -516,16 +580,18 @@ impl Target {
             || ev == libc::PTRACE_EVENT_VFORK
         {
             let new = ptrace::getevent(Pid::from_raw(tid)).map_err(|e| err(e.to_string()))? as i32;
+            if !wait_first_stop(new)? {
+                self.notes.push(format!("thread {new} exited before its first stop"));
+                self.cont_tid(tid, None)?;
+                return Ok(None);
+            }
             self.threads.insert(new, false);
             let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
             if ev == libc::PTRACE_EVENT_FORK && self.follow_fork {
-                // The child is stopped already. Collect that stop before reading it.
-                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
                 self.notes.push(format!("fork child {new} from {tid}"));
                 return Ok(Some(RawStop { tid: new, kind: RawKind::Fork }));
             }
             if ev == libc::PTRACE_EVENT_FORK && self.keep_children {
-                let _ = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL));
                 self.threads.remove(&new);
                 if !self.children.contains(&new) {
                     self.children.push(new);
@@ -763,6 +829,24 @@ impl Drop for Target {
                 let _ = waitpid(Pid::from_raw(pid), Some(WaitPidFlag::__WALL));
             }
             self.kill_on_drop = false;
+        }
+    }
+}
+
+/// Collect the initial stop of a child reported by a clone or fork event.
+/// The kernel can report that event before the child has stopped, and ptrace
+/// answers ESRCH until it has. `Target::wait` polls only known threads, so
+/// this stop is still waiting here. Returns false when the child is gone.
+fn wait_first_stop(tid: i32) -> Result<bool> {
+    loop {
+        match waitpid(Pid::from_raw(tid), Some(WaitPidFlag::__WALL)) {
+            Ok(WaitStatus::Stopped(..) | WaitStatus::PtraceEvent(..)) => return Ok(true),
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD) => {
+                return Ok(false);
+            }
+            Err(Errno::EINTR) => {}
+            Ok(other) => return Err(err(format!("unexpected stop of new thread {tid}: {other:?}"))),
+            Err(e) => return Err(err(format!("wait for new thread {tid}: {e}"))),
         }
     }
 }

@@ -246,6 +246,8 @@ struct Inner {
     target: Option<Target>,
     blocking: bool,
     running: bool,
+    #[cfg(test)]
+    fail_wait: bool,
     last: Option<StopInfo>,
     regs: Option<RegSet>,
     prev_regs: Option<RegSet>,
@@ -1349,6 +1351,8 @@ impl Inner {
             target: None,
             blocking: false,
             running: false,
+            #[cfg(test)]
+            fail_wait: false,
             last: None,
             regs: None,
             prev_regs: None,
@@ -2021,8 +2025,122 @@ impl Inner {
     }
 
     fn wait_loop(&mut self) -> Result<StopInfo> {
+        let result = self.wait_events();
+        if let Err(e) = &result {
+            self.recover(e);
+        }
+        result
+    }
+
+    fn poll_once(&mut self) -> Result<Option<StopInfo>> {
+        let result = self.poll_event();
+        if let Err(e) = &result {
+            self.recover(e);
+        }
+        result
+    }
+
+    fn next_event(&mut self, nonblock: bool) -> Result<Option<RawStop>> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_wait) {
+            return Err(err("injected wait failure"));
+        }
+        self.tgt()?.wait(nonblock)
+    }
+
+    /// Bring every thread to a stop after waiting failed, so the session can
+    /// be resumed. `running` stays set when the threads cannot be stopped.
+    fn recover(&mut self, cause: &crate::error::Error) {
+        self.animate_left = 0;
+        self.animate_over = false;
+        self.trace_left = 0;
+        self.trace_over = false;
+        self.clear_trace_filter();
+        self.source_left = 0;
+        self.source_over = false;
+        if !self.running || self.dead {
+            return;
+        }
+        self.log_line(format!("waiting failed: {cause}"));
+        let Some(target) = self.target.as_mut() else { return };
+        let current = target.current();
+        if let Some(raw) = self.pending_raw.take() {
+            self.abandon(&raw);
+        }
+        for round in 0..200 {
+            let target = self.target.as_mut().unwrap();
+            if target.all_stopped() {
+                break;
+            }
+            for tid in target.thread_ids() {
+                // A single step ends by itself. Interrupt one only when it
+                // looks blocked, as in a syscall that waits.
+                if !target.is_stepping(tid) || round >= 100 {
+                    let _ = target.interrupt_one(tid);
+                }
+            }
+            match target.wait(true) {
+                Ok(Some(raw)) => {
+                    if matches!(raw.kind, RawKind::Exited(_) | RawKind::Signaled(_)) {
+                        let _ = self.finish_stop(raw);
+                        return;
+                    }
+                    self.abandon(&raw);
+                }
+                Ok(None) | Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+        let target = self.target.as_mut().unwrap();
+        let tids = target.thread_ids();
+        if tids.is_empty() || !target.all_stopped() {
+            return;
+        }
+        for &tid in &tids {
+            let _ = target.clear_dr6(tid);
+            // An interrupted single step can leave the trap flag set.
+            if target.set_current(tid).is_ok() {
+                if let Ok(mut regs) = target.regs() {
+                    if regs.eflags & 0x100 != 0 {
+                        regs.eflags &= !0x100;
+                        let _ = target.set_regs(&regs);
+                    }
+                }
+            }
+        }
+        let tid = if tids.contains(&current) { current } else { tids[0] };
+        let _ = target.set_current(tid);
+        if let Err(e) = self.finish_stop(RawStop { tid, kind: RawKind::Interrupt }) {
+            self.drop_until();
+            self.log_line(format!("could not read the stopped process: {e}"));
+        }
+    }
+
+    /// Drop a stop that will not be handled. A thread that hit a software
+    /// breakpoint goes back onto it, so the next resume hits it again.
+    fn abandon(&mut self, raw: &RawStop) {
+        let RawKind::Signal(sig) = raw.kind else { return };
+        if sig != libc::SIGTRAP {
+            if sig != libc::SIGSTOP {
+                self.log_line(format!("dropped {} on thread {}", sig_name(sig), raw.tid));
+            }
+            return;
+        }
+        let Some(target) = self.target.as_mut() else { return };
+        let dr6 = target.dr6(raw.tid).unwrap_or(0);
+        if dr6 & 0xF != 0 || target.set_current(raw.tid).is_err() {
+            return;
+        }
+        let Ok(mut regs) = target.regs() else { return };
+        let at = regs.rip.wrapping_sub(1);
+        if self.bps.iter().any(|b| b.kind == Kind::Soft && b.armed && b.addr == at) {
+            regs.rip = at;
+            let _ = self.target.as_ref().unwrap().set_regs(&regs);
+        }
+    }
+
+    fn wait_events(&mut self) -> Result<StopInfo> {
         loop {
-            if let Some(stop) = self.poll_once()? {
+            if let Some(stop) = self.poll_event()? {
                 return Ok(stop);
             }
             if !self.running {
@@ -2034,12 +2152,12 @@ impl Inner {
                 return self.last.clone().ok_or_else(|| err("not running"));
             }
             let raw = loop {
-                match self.tgt()?.wait(false)? {
+                match self.next_event(false)? {
                     Some(raw) => break raw,
                     None => continue,
                 }
             };
-            self.settle(raw.tid)?;
+            self.settle_or_abandon(&raw)?;
             if let Some(stop) = self.finish_stop(raw)? {
                 if self.animate_left > 0 && matches!(stop.reason, StopReason::Step) {
                     self.animate_step()?;
@@ -2051,9 +2169,9 @@ impl Inner {
         }
     }
 
-    fn poll_once(&mut self) -> Result<Option<StopInfo>> {
+    fn poll_event(&mut self) -> Result<Option<StopInfo>> {
         if let Some(raw) = self.pending_raw.take() {
-            self.settle(raw.tid)?;
+            self.settle_or_abandon(&raw)?;
             return self.finish_stop(raw);
         }
         if !self.running {
@@ -2066,11 +2184,23 @@ impl Inner {
             }
             return Ok(None);
         }
-        let Some(raw) = self.tgt()?.wait(true)? else {
+        let Some(raw) = self.next_event(true)? else {
             return Ok(None);
         };
-        self.settle(raw.tid)?;
+        self.settle_or_abandon(&raw)?;
         self.finish_stop(raw)
+    }
+
+    fn settle_or_abandon(&mut self, raw: &RawStop) -> Result<()> {
+        let result = self.settle(raw.tid);
+        if result.is_err() {
+            if matches!(raw.kind, RawKind::Exited(_) | RawKind::Signaled(_)) {
+                let _ = self.finish_stop(raw.clone());
+            } else {
+                self.abandon(raw);
+            }
+        }
+        result
     }
 
     fn settle(&mut self, primary: i32) -> Result<()> {
@@ -6184,6 +6314,93 @@ fn trace_addresses(text: &str) -> BTreeSet<u64> {
         }
     }
     found
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod recover_tests {
+    use super::*;
+
+    fn launched() -> (Debugger, u64) {
+        let dbg = Debugger::new();
+        let path = PathBuf::from(env!("OUT_DIR")).join("loop");
+        dbg.launch(&path, &[]).expect("launch");
+        let hit = dbg.symbol("hit").expect("hit");
+        dbg.set_soft_bp(hit).expect("bp");
+        dbg.begin(Resume::Continue).expect("run");
+        dbg.wait().expect("first hit");
+        (dbg, hit)
+    }
+
+    fn assert_resumable(dbg: &Debugger, hit: u64) {
+        assert!(!dbg.is_running(), "still marked running");
+        assert!(dbg.threads().iter().all(|t| !t.running), "a thread is still running");
+        assert!(matches!(dbg.stop().expect("stop").reason, StopReason::Interrupt));
+        dbg.begin(Resume::Continue).expect("resume after the error");
+        assert_eq!(dbg.wait().expect("next hit").rip, hit);
+    }
+
+    #[test]
+    fn a_failed_wait_leaves_the_process_stopped() {
+        let (dbg, hit) = launched();
+        dbg.begin(Resume::Continue).expect("run");
+        // Let the breakpoint fire, so recovery has to put the thread back on it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.wait().is_err());
+        assert_resumable(&dbg, hit);
+    }
+
+    /// Interrupt a thread whose stop is already waiting to be collected, so
+    /// the SIGSTOP stays queued behind that stop.
+    fn interrupt_late(dbg: &Debugger) {
+        let mut inner = dbg.inner.borrow_mut();
+        let target = inner.target.as_mut().unwrap();
+        let tid = target.current();
+        let stat = format!("/proc/{}/task/{tid}/stat", target.pid());
+        let stopped = || {
+            let text = std::fs::read_to_string(&stat).unwrap();
+            text.rsplit(')').next().unwrap().trim().starts_with('t')
+        };
+        for _ in 0..2000 {
+            if stopped() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(stopped(), "thread did not stop");
+        target.interrupt_one(tid).expect("interrupt");
+    }
+
+    #[test]
+    fn a_late_interrupt_does_not_surface_after_recovery() {
+        let (dbg, hit) = launched();
+        dbg.begin(Resume::StepIn).expect("step");
+        interrupt_late(&dbg);
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.wait().is_err());
+        assert!(!dbg.is_running());
+        dbg.begin(Resume::StepIn).expect("step after recovery");
+        let stop = dbg.wait().expect("step stop");
+        assert!(matches!(stop.reason, StopReason::Step), "{:?}", stop.reason);
+        dbg.begin(Resume::Continue).expect("run");
+        assert_eq!(dbg.wait().expect("next hit").rip, hit);
+
+        dbg.begin(Resume::Continue).expect("run");
+        interrupt_late(&dbg);
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.wait().is_err());
+        assert_resumable(&dbg, hit);
+    }
+
+    #[test]
+    fn a_failed_poll_ends_a_trace() {
+        let (dbg, hit) = launched();
+        dbg.begin(Resume::Trace(50)).expect("trace");
+        dbg.inner.borrow_mut().fail_wait = true;
+        assert!(dbg.poll().is_err());
+        assert!(dbg.poll().expect("idle poll").is_none());
+        assert_resumable(&dbg, hit);
+    }
 }
 
 #[cfg(test)]
