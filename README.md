@@ -63,6 +63,38 @@ Keys, when the command field is not focused: F7 step into, F8 step over, F9 run,
 
 `help` in the command line lists the commands.
 
+## Lua scripting
+
+`lua <file> [args...]` runs a Lua 5.4 script in an embedded interpreter. `lua -e <code>` runs one line, and `lua --help` lists the API. Scripts written for the earlier subset, such as `return command("regs")`, still work.
+
+```lua
+local box = dbg.symbol("box")
+local calls = 0
+
+dbg.breakpoint("hit", function(hit)
+  calls = calls + 1
+  log(string.format("hit %d from %s, box=%d", hit.hits, dbg.hex(dbg.read_u64(dbg.reg("rsp"))), dbg.read_u32(box)))
+  dbg.write_u32(box, 0)
+  return calls == 3   -- true stops here; false or nil keeps running
+end)
+
+local stop = command("g")
+print(stop)
+print(dbg.hex(dbg.reg("rip")))
+```
+
+- `command(line)` runs any debugger command and returns its output. A failed command raises a Lua error, which `pcall` can catch. Inside a script, commands that resume the process wait for the next stop, in the window too.
+- `dbg.reg(name)`, `dbg.set_reg(name, value)`, and `dbg.regs()` read and write registers and flags.
+- `dbg.read`, `dbg.read_bytes`, `dbg.read_cstr`, and `dbg.write` handle raw bytes. `dbg.read_u32(addr)` and `dbg.write_u32(addr, value)` and the other `u8`–`u64`, `i8`–`i64`, `f32`, and `f64` forms handle typed values. Writes are recorded as patches, like `eb`.
+- An address is a Lua integer or a debugger expression in a string, such as `"main+10"`. Lua numbers are decimal unless written `0x`. Numbers inside command and expression strings stay hexadecimal.
+- `dbg.breakpoint(addr, fn, opts)` attaches a callback. `opts` can hold `once = true`, `condition = "rax == 1"`, or `kind = "w"` (`"rw"`, `"x"`) with `len`. The callback gets `addr`, `hits`, `rip`, `tid`, `pid`, and `kind`. It returns `true` to stop and anything false to continue. An error in a callback is logged and stops the process.
+- `dbg.run()`, `dbg.step()`, `dbg.step_over()`, `dbg.step_out()`, and `dbg.run_to(addr)` resume and return a table describing the stop. `dbg.disasm`, `dbg.modules`, `dbg.threads`, `dbg.callstack`, `dbg.breakpoints`, `dbg.eval`, `dbg.symbol`, and `dbg.name` inspect the process.
+- `log(...)` writes to the debugger log. `print(...)` goes to the command output, followed by the values the script returns. In a callback, `print` writes to the log.
+
+Globals and callbacks stay for the life of the debugger, so callbacks also fire when you later run from the window or the command line. Callbacks follow their breakpoints across `restart`. `lua --reset` clears the Lua state and removes the breakpoints scripts created. Callbacks are not saved in session files.
+
+Scripts are not sandboxed. They have the standard `io` and `os` libraries, except `os.exit`, and can run any debugger command. A script is stopped after about a billion Lua instructions (100 million in a callback), and the interpreter is limited to 256 MiB.
+
 ## Test
 
 ```

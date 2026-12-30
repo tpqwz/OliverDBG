@@ -35,6 +35,7 @@ pub struct DecRequest {
 /// of the process state. Callbacks run only after that borrow has been dropped.
 pub struct Debugger {
     inner: RefCell<Inner>,
+    script: crate::lua::Host,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,6 +344,7 @@ impl Debugger {
     pub fn new() -> Self {
         Self {
             inner: RefCell::new(Inner::new()),
+            script: Default::default(),
         }
     }
 
@@ -353,12 +355,14 @@ impl Debugger {
     pub fn launch(&self, path: &Path, args: &[String]) -> Result<StopInfo> {
         symbols::check_elf(path)?;
         let stop = self.inner.borrow_mut().launch(path, args)?;
+        self.script.forget_callbacks();
         self.emit(plugin::EVENT_STOP, stop.rip);
         Ok(stop)
     }
 
     pub fn attach(&self, pid: i32) -> Result<StopInfo> {
         let stop = self.inner.borrow_mut().attach(pid)?;
+        self.script.forget_callbacks();
         self.emit(plugin::EVENT_STOP, stop.rip);
         Ok(stop)
     }
@@ -383,11 +387,22 @@ impl Debugger {
     }
 
     pub fn begin(&self, how: Resume) -> Result<()> {
-        self.inner.borrow_mut().begin(how)
+        self.script.guard_resume()?;
+        self.script.prune(self);
+        self.inner.borrow_mut().begin(how)?;
+        if self.script.has_callbacks() {
+            let g = self.inner.borrow();
+            self.script.set_target(if g.trace_left > 0 { None } else { g.until });
+        }
+        Ok(())
     }
 
     pub fn wait(&self) -> Result<StopInfo> {
-        let stop = self.inner.borrow_mut().wait_loop()?;
+        let live = self.script.has_callbacks() && self.script_pending();
+        let mut stop = self.inner.borrow_mut().wait_loop()?;
+        while live && self.script.on_stop(self, &stop)? {
+            stop = self.inner.borrow_mut().wait_loop()?;
+        }
         self.emit(plugin::EVENT_STOP, stop.rip);
         Ok(stop)
     }
@@ -400,6 +415,9 @@ impl Debugger {
             let more = stop.is_none() && inner.source_left > 0 && inner.running;
             drop(inner);
             if let Some(stop) = stop {
+                if self.script.has_callbacks() && self.script.on_stop(self, &stop)? {
+                    return Ok(None);
+                }
                 self.emit(plugin::EVENT_STOP, stop.rip);
                 return Ok(Some(stop));
             }
@@ -967,7 +985,9 @@ impl Debugger {
         self.inner.borrow_mut().add_soft(addr, None, false, None, false, false)
     }
     pub fn remove_bp_at(&self, addr: u64) -> Result<()> {
-        self.inner.borrow_mut().remove_at(addr)
+        let done = self.inner.borrow_mut().remove_at(addr);
+        self.script.prune(self);
+        done
     }
     pub fn set_soft_bp_full(
         &self,
@@ -1021,7 +1041,9 @@ impl Debugger {
         self.inner.borrow_mut().set_all_enabled(enabled)
     }
     pub fn clear_breakpoints(&self) -> Result<usize> {
-        self.inner.borrow_mut().clear_user_bps()
+        let done = self.inner.borrow_mut().clear_user_bps();
+        self.script.prune(self);
+        done
     }
     pub fn blocking(&self) -> bool {
         self.inner.borrow().blocking
@@ -1239,8 +1261,60 @@ impl Debugger {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| cb(&host, event, addr)));
         }
     }
-    fn log_line(&self, text: String) {
+    pub(crate) fn log_line(&self, text: String) {
         self.inner.borrow_mut().log_line(text);
+    }
+}
+
+/// What `crate::lua` needs beyond the public API.
+impl Debugger {
+    pub(crate) fn script(&self) -> &crate::lua::Host {
+        &self.script
+    }
+
+    fn script_pending(&self) -> bool {
+        let g = self.inner.borrow();
+        g.running || g.pending_raw.is_some()
+    }
+
+    /// `module+offset`, the form restart keeps breakpoints in.
+    pub(crate) fn script_loc(&self, addr: u64) -> String {
+        self.inner.borrow().loc(addr)
+    }
+
+    pub(crate) fn script_resolve(&self, loc: &str) -> Option<u64> {
+        symbols::resolve_loc(&self.inner.borrow().modules, loc)
+    }
+
+    pub(crate) fn script_name(&self, addr: u64) -> Option<String> {
+        let g = self.inner.borrow();
+        g.labels.get(&addr).cloned().or_else(|| symbols::symbolize(&g.modules, addr))
+    }
+
+    pub(crate) fn script_reg(&self, name: &str) -> Result<u64> {
+        let g = self.inner.borrow();
+        let regs = g.regs.as_ref().ok_or_else(|| err("no registers"))?;
+        regs.get(name).ok_or_else(|| err(format!("unknown register {name}")))
+    }
+
+    pub(crate) fn script_bp_exists(&self, loc: &str) -> bool {
+        let g = self.inner.borrow();
+        if g.pending_bps.iter().any(|bp| bp.loc == loc) {
+            return true;
+        }
+        symbols::resolve_loc(&g.modules, loc)
+            .is_some_and(|addr| g.bps.iter().any(|bp| bp.addr == addr && !bp.temporary))
+    }
+
+    /// Carry on with the run a script callback interrupted.
+    pub(crate) fn script_continue(&self) -> Result<()> {
+        let mut g = self.inner.borrow_mut();
+        if g.trace_left > 0 {
+            g.trace_step()?;
+            g.running = true;
+            return Ok(());
+        }
+        g.begin(Resume::Continue)
     }
 }
 
