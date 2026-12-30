@@ -710,7 +710,9 @@ impl Debugger {
             1
         };
         let kind = if access { Kind::HwAccess } else { Kind::HwWrite };
-        self.inner.borrow_mut().add_hw(addr, kind, len, cap)?;
+        self.inner
+            .borrow_mut()
+            .add_hw(addr, kind, len, cap, None, false, None)?;
         let word = if access { "access" } else { "write" };
         Ok(format!("{word} {addr:#x} cap {cap}"))
     }
@@ -1187,6 +1189,18 @@ impl Debugger {
         })
     }
     pub fn set_hw_bp(&self, addr: u64, kind: &str, len: u64) -> Result<()> {
+        self.set_hw_bp_full(addr, kind, len, None, false, None)
+    }
+    /// Hardware breakpoint with the same condition and log action as `bp`.
+    pub fn set_hw_bp_full(
+        &self,
+        addr: u64,
+        kind: &str,
+        len: u64,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
         let kind = match kind {
             "x" | "exec" => Kind::HwExec,
             "w" | "write" => Kind::HwWrite,
@@ -1194,15 +1208,27 @@ impl Debugger {
             other => return Err(err(format!("unknown hardware breakpoint kind {other}"))),
         };
         let len = if matches!(kind, Kind::HwExec) { 1 } else { len.max(1) };
-        self.inner
-            .borrow_mut()
-            .with_run_hold(|inner| inner.add_hw(addr, kind, len, 0))
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            inner.add_hw(addr, kind, len, 0, condition, log_only, log_text)
+        })
     }
     /// Hardware watch when the length is 1, 2, 4, or 8 and aligned. Otherwise a page guard.
     pub fn set_memory_bp(&self, addr: u64, access: &str, len: u64) -> Result<String> {
+        self.set_memory_bp_full(addr, access, len, None, false, None)
+    }
+    /// Memory breakpoint with the same condition and log action as `bp`.
+    pub fn set_memory_bp_full(
+        &self,
+        addr: u64,
+        access: &str,
+        len: u64,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<String> {
         let len = len.max(1);
         if matches!(access, "x" | "exec") {
-            self.set_hw_bp(addr, "x", 1)?;
+            self.set_hw_bp_full(addr, "x", 1, condition, log_only, log_text)?;
             return Ok(format!("hw exec at {addr:#x}"));
         }
         let write = matches!(access, "w" | "write");
@@ -1212,12 +1238,12 @@ impl Debugger {
         let aligned = matches!(len, 1 | 2 | 4 | 8) && addr % len == 0;
         if aligned {
             let kind = if write { "w" } else { "rw" };
-            self.set_hw_bp(addr, kind, len)?;
+            self.set_hw_bp_full(addr, kind, len, condition, log_only, log_text)?;
             return Ok(format!("hw {kind} {len} at {addr:#x}"));
         }
-        self.inner
-            .borrow_mut()
-            .with_run_hold(|inner| inner.add_page(addr, len, !write))?;
+        self.inner.borrow_mut().with_run_hold(|inner| {
+            inner.add_page(addr, len, !write, condition, log_only, log_text)
+        })?;
         Ok(format!(
             "page {} at {addr:#x}",
             if write { "write" } else { "access" }
@@ -2529,6 +2555,9 @@ impl Inner {
     }
 
     fn resume_passed(&mut self) -> Result<()> {
+        // A failed condition continues without going through `begin`, so a
+        // hardware execute breakpoint still needs the resume flag.
+        self.apply_rf()?;
         if self.till_user {
             self.start_step()
         } else {
@@ -3003,22 +3032,19 @@ impl Inner {
         let rip = self.rip()?;
         if sig == libc::SIGSEGV {
             let fault = self.target.as_ref().unwrap().fault_addr(tid).unwrap_or(0);
-            if self.guard_covers(fault) {
+            if let Some(addr) = self.page_bp_at(fault) {
                 self.relax_guard(fault)?;
                 let _ = self.step_sync();
                 self.restrict_guard(fault)?;
                 self.capture()?;
-                let rip = self.rip()?;
-                self.source_left = 0;
-                self.record_trace_row();
                 self.refresh_stop();
-                let info = self.make_stop(
-                    StopReason::Breakpoint { addr: fault, kind: "page".into() },
-                    rip,
-                );
-                self.last = Some(info.clone());
-                self.log_line(format!("page breakpoint at {fault:#x}"));
-                return Ok(Some(info));
+                let stop = self.consider(addr, 0)?;
+                if stop.is_some() {
+                    self.source_left = 0;
+                    self.record_trace_row();
+                    self.log_line(format!("page breakpoint at {fault:#x}"));
+                }
+                return Ok(stop);
             }
         }
         if sig == libc::SIGTRAP {
@@ -4385,7 +4411,28 @@ impl Inner {
             .collect()
     }
 
-    fn add_hw(&mut self, addr: u64, kind: Kind, len: u64, cap: u32) -> Result<()> {
+    fn add_hw(
+        &mut self,
+        addr: u64,
+        kind: Kind,
+        len: u64,
+        cap: u32,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
+        if let Some(bp) = self
+            .bps
+            .iter_mut()
+            .find(|b| b.addr == addr && b.kind == kind && b.cap == cap)
+        {
+            bp.len = len;
+            bp.enabled = true;
+            bp.condition = condition;
+            bp.log_only = log_only;
+            bp.log_text = log_text;
+            return self.sync_hw();
+        }
         if self.hw_slots().len() >= 4 && !self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
             return Err(err("only 4 hardware breakpoints fit in DR0-DR3"));
         }
@@ -4397,9 +4444,9 @@ impl Inner {
             enabled: true,
             armed: true,
             original: 0,
-            condition: None,
-            log_only: false,
-            log_text: None,
+            condition,
+            log_only,
+            log_text,
             temporary: false,
             once: false,
             hits: 0,
@@ -4829,9 +4876,48 @@ impl Inner {
         Ok(addr)
     }
 
-    fn add_page(&mut self, addr: u64, len: u64, access: bool) -> Result<()> {
+    fn add_page(
+        &mut self,
+        addr: u64,
+        len: u64,
+        access: bool,
+        condition: Option<String>,
+        log_only: bool,
+        log_text: Option<String>,
+    ) -> Result<()> {
         if let Ok(maps) = self.tgt()?.maps() {
             self.maps = maps;
+        }
+        let kind = if access { Kind::PageAccess } else { Kind::PageWrite };
+        if self.bps.iter().any(|b| b.addr == addr && b.kind == kind) {
+            if let Some(bp) = self
+                .bps
+                .iter_mut()
+                .find(|b| b.addr == addr && b.kind == kind)
+            {
+                bp.len = len;
+                bp.enabled = true;
+                bp.condition = condition;
+                bp.log_only = log_only;
+                bp.log_text = log_text;
+            }
+            let page = addr & !(PAGE - 1);
+            if !self.guards.iter().any(|g| g.page == page) {
+                if let Ok(maps) = self.tgt()?.maps() {
+                    self.maps = maps;
+                }
+                let region = self
+                    .maps
+                    .iter()
+                    .find(|r| r.contains(addr))
+                    .cloned()
+                    .ok_or_else(|| err("address is not mapped"))?;
+                let original = region.prot();
+                let restricted = if access { 0 } else { original & !2 };
+                self.tgt()?.remote_mprotect(page, PAGE, restricted)?;
+                self.guards.push(Guard { page, original, restricted });
+            }
+            return Ok(());
         }
         let page = addr & !(PAGE - 1);
         let region = self
@@ -4854,26 +4940,27 @@ impl Inner {
         self.guards.push(Guard { page, original, restricted });
         self.bps.push(Bp {
             addr,
-            kind: if access { Kind::PageAccess } else { Kind::PageWrite },
+            kind,
             len,
             enabled: true,
             armed: true,
             original: 0,
-            condition: None,
-            log_only: false,
-            log_text: None,
+            condition,
+            log_only,
+            log_text,
             temporary: false,
             once: false,
             hits: 0,
             cap: 0,
         });
-        let _ = len;
         Ok(())
     }
 
-    fn guard_covers(&self, addr: u64) -> bool {
-        let page = addr & !(PAGE - 1);
-        self.guards.iter().any(|g| g.page == page)
+    fn page_bp_at(&self, fault: u64) -> Option<u64> {
+        let page = fault & !(PAGE - 1);
+        self.bps.iter().find_map(|bp| {
+            (bp.enabled && bp.kind.is_page() && (bp.addr & !(PAGE - 1)) == page).then_some(bp.addr)
+        })
     }
 
     fn relax_guard(&mut self, addr: u64) -> Result<()> {
@@ -7080,11 +7167,59 @@ impl Inner {
                 "soft" => self
                     .add_soft(addr, bp.condition.clone(), bp.log_only, bp.log_text.clone(), false, bp.once)
                     .is_ok(),
-                "hw exec" => self.add_hw(addr, Kind::HwExec, bp.len.max(1), 0).is_ok(),
-                "hw write" => self.add_hw(addr, Kind::HwWrite, bp.len.max(1), 0).is_ok(),
-                "hw access" => self.add_hw(addr, Kind::HwAccess, bp.len.max(1), 0).is_ok(),
-                "page write" => self.add_page(addr, bp.len.max(1), false).is_ok(),
-                "page access" => self.add_page(addr, bp.len.max(1), true).is_ok(),
+                "hw exec" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwExec,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "hw write" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwWrite,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "hw access" => self
+                    .add_hw(
+                        addr,
+                        Kind::HwAccess,
+                        bp.len.max(1),
+                        0,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page write" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        false,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
+                "page access" => self
+                    .add_page(
+                        addr,
+                        bp.len.max(1),
+                        true,
+                        bp.condition.clone(),
+                        bp.log_only,
+                        bp.log_text.clone(),
+                    )
+                    .is_ok(),
                 _ => false,
             };
             if applied && !bp.enabled {

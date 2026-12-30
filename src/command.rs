@@ -75,12 +75,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "bp" => cmd_bp(dbg, line),
         "bpo" => cmd_bpo(dbg, line),
-        "bph" => {
-            let addr = dbg.eval(need(&args, 1)?)?;
-            dbg.set_hw_bp(addr, "x", 1)?;
-            Ok(format!("hw exec at {addr:#x}"))
-        }
-        "bpm" | "whatwrite" => cmd_bpm(dbg, &cmd, &args[1..]),
+        "bph" => cmd_bph(dbg, line),
+        "bpm" | "whatwrite" => cmd_bpm(dbg, &cmd, line),
         "bplog" => cmd_bplog(dbg, line),
         "bc" => {
             let arg = need(&args, 1)?;
@@ -899,14 +895,107 @@ fn split_if(rest: &str) -> (&str, Option<&str>) {
     (rest, None)
 }
 
-fn cmd_bpm(dbg: &Debugger, cmd: &str, args: &[String]) -> Result<String> {
-    let addr = dbg.eval(args.first().ok_or_else(|| err("bpm <addr> w|rw|x [size]"))?)?;
-    if cmd == "whatwrite" {
-        return dbg.set_memory_bp(addr, "w", opt_u64(args, 1, 4)?);
+fn cmd_bph(dbg: &Debugger, line: &str) -> Result<String> {
+    let args = split_args(line);
+    let addr = dbg.eval(need(&args, 1)?)?;
+    let rest = after_words(line, 2);
+    let (log, log_text, condition) = parse_bp_actions(&rest, false).map_err(|_| {
+        err("bph <addr> [log [text]] [if <expr>]")
+    })?;
+    dbg.set_hw_bp_full(
+        addr,
+        "x",
+        1,
+        condition,
+        false,
+        log.then_some(log_text.unwrap_or_default()),
+    )?;
+    Ok(format!("hw exec at {addr:#x}"))
+}
+
+fn cmd_bpm(dbg: &Debugger, cmd: &str, line: &str) -> Result<String> {
+    let args = split_args(line);
+    let addr = dbg.eval(args.get(1).map(String::as_str).ok_or_else(|| {
+        err(if cmd == "whatwrite" {
+            "whatwrite <addr> [size] [log [text]] [if <expr>]"
+        } else {
+            "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+        })
+    })?)?;
+    let rest = after_words(line, 2);
+    let (access, len, log, log_text, condition) = parse_mem_bp(&rest, cmd == "whatwrite")?;
+    let placed = dbg.set_memory_bp_full(
+        addr,
+        &access,
+        len,
+        condition,
+        false,
+        log.then_some(log_text.unwrap_or_default()),
+    )?;
+    Ok(placed)
+}
+
+/// `bpm` keeps the access and size in front of the same `log` and `if` actions as `bp`.
+fn parse_mem_bp(
+    rest: &str,
+    whatwrite: bool,
+) -> Result<(String, u64, bool, Option<String>, Option<String>)> {
+    let (body, condition) = split_if(rest);
+    let condition = match condition {
+        Some(expr) if expr.is_empty() => {
+            return Err(err(if whatwrite {
+                "whatwrite <addr> [size] [log [text]] [if <expr>]"
+            } else {
+                "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+            }));
+        }
+        Some(expr) => Some(expr.to_string()),
+        None => None,
+    };
+    let mut words = body.split_whitespace();
+    let mut access = "w".to_string();
+    if !whatwrite {
+        if let Some(word) = words.clone().next() {
+            let lower = word.to_ascii_lowercase();
+            if matches!(lower.as_str(), "w" | "write" | "rw" | "access" | "x" | "exec") {
+                access = lower;
+                words.next();
+            }
+        }
     }
-    let access = args.get(1).map(|s| s.as_str()).unwrap_or("w");
-    let len = opt_u64(args, 2, if access == "x" { 1 } else { 4 })?;
-    dbg.set_memory_bp(addr, access, len)
+    let mut len = if access == "x" || access == "exec" { 1 } else { 4 };
+    if let Some(word) = words.clone().next() {
+        if word.eq_ignore_ascii_case("log") {
+            // size stays at the default
+        } else if let Ok(size) = parse_bp_size(word) {
+            len = size;
+            words.next();
+        } else {
+            return Err(err(format!("not an integer: {word}")));
+        }
+    }
+    let tail: Vec<&str> = words.collect();
+    let (log, log_text) = if tail.is_empty() {
+        (false, None)
+    } else if tail[0].eq_ignore_ascii_case("log") {
+        let text = tail[1..].join(" ");
+        (true, Some(text))
+    } else {
+        return Err(err(if whatwrite {
+            "whatwrite <addr> [size] [log [text]] [if <expr>]"
+        } else {
+            "bpm <addr> w|rw|x [size] [log [text]] [if <expr>]"
+        }));
+    };
+    Ok((access, len, log, log_text, condition))
+}
+
+fn parse_bp_size(word: &str) -> Result<u64> {
+    if let Some(hex) = word.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).map_err(|_| err(format!("not an integer: {word}")))
+    } else {
+        word.parse().map_err(|_| err(format!("not an integer: {word}")))
+    }
 }
 
 fn cmd_asm(dbg: &Debugger, line: &str, args: &[String]) -> Result<String> {
@@ -1551,9 +1640,9 @@ sysmod [name system|user|auto]  list or mark a module as system or user
 rt <expr>                  run until address
 bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
 bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
-bph <expr>                 hardware execute breakpoint
-bpm <expr> w|rw|x [size]   memory breakpoint. size 1/2/4/8 aligned uses DR
-whatwrite <expr> [size]    hardware write watch
+bph <expr> [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
+bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint. size 1/2/4/8 aligned uses DR
+whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
 bplog <expr> [text] [if <expr>]  log and continue. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
