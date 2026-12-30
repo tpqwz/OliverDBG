@@ -531,9 +531,14 @@ fn analyze_lists_referenced_strings_and_rip_relative_data() {
     assert!(report.contains("referenced strings"), "{report}");
     assert!(report.contains("oliverdbg-xref-ascii"), "{report}");
     assert!(report.contains("oliverdbg-xref-utf8-caf\u{e9}"), "{report}");
+    assert!(report.contains("utf16 oliverdbg-xref-utf16-caf\u{e9}"), "{report}");
     assert!(
         dbg.strings().iter().any(|(_, text)| text.contains("oliverdbg-xref-utf8-caf\u{e9}")),
         "collector missed the UTF-8 string"
+    );
+    assert!(
+        dbg.strings().iter().any(|(_, text)| text.contains("oliverdbg-xref-utf16-caf\u{e9}")),
+        "collector missed the UTF-16 string"
     );
     let word = dbg.symbol("xref_word").expect("xref_word");
     let listed = dbg.command(&format!("xref {word:x}")).expect("xref");
@@ -551,6 +556,13 @@ fn analyze_lists_referenced_strings_and_rip_relative_data() {
         !ascii_from.is_empty(),
         "no RIP-relative xref to the ASCII string at {ascii:#x}\n{}",
         disasm_text(&dbg, "load_ascii")
+    );
+    let utf16 = dbg.symbol("xref_utf16").expect("xref_utf16");
+    let utf16_from = dbg.xrefs(utf16);
+    assert!(
+        !utf16_from.is_empty(),
+        "no RIP-relative xref to the UTF-16 string at {utf16:#x}\n{}",
+        disasm_text(&dbg, "load_utf16")
     );
 }
 
