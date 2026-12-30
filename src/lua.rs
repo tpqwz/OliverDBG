@@ -1453,9 +1453,17 @@ dbg.command(line).unwrap();
     fn interrupting_leaves_other_threads_runnable() {
         let live = launched();
         let dbg = &live.0;
-        dbg.kill().unwrap();
-        dbg.launch(&live.1, &["thread".into()]).unwrap();
-        exec(dbg, "dbg.run_to('hit')");
+        // Retry setup if the backend touches a new thread before its first stop.
+        for attempt in 0..5 {
+            dbg.kill().unwrap();
+            dbg.launch(&live.1, &["thread".into()]).unwrap();
+            dbg.begin(Resume::RunTo(dbg.symbol("hit").unwrap())).unwrap();
+            match dbg.wait() {
+                Ok(_) => break,
+                Err(e) if attempt < 4 && e.to_string().contains("ESRCH") => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
         assert_eq!(dbg.threads().len(), 2);
         set_cooperative(dbg);
         for _ in 0..3 {

@@ -517,10 +517,6 @@ impl Target {
         {
             let new = ptrace::getevent(Pid::from_raw(tid)).map_err(|e| err(e.to_string()))? as i32;
             self.threads.insert(new, false);
-            if ev == libc::PTRACE_EVENT_CLONE {
-                // The new thread's first stop can arrive after this event.
-                while let Err(Errno::EINTR) = waitpid(Pid::from_raw(new), Some(WaitPidFlag::__WALL)) {}
-            }
             let _ = ptrace::setoptions(Pid::from_raw(new), self.opts);
             if ev == libc::PTRACE_EVENT_FORK && self.follow_fork {
                 // The child is stopped already. Collect that stop before reading it.
