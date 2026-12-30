@@ -438,6 +438,7 @@ fn disasm_menu(app: &mut App, ui: &mut egui::Ui, addr: u64) {
         menu_run(app, ui, "Remove breakpoint", &format!("bc {here}"));
     }
     menu_run(app, ui, "Log and continue", &format!("bplog {here}"));
+    menu_run(app, ui, "Log arguments and return", &format!("bplog {here} args ret"));
     let cond = menu_field(app, ui, "menu-cond", "hits == 2");
     let log = menu_field(app, ui, "menu-log", "log text");
     if ui.button("Breakpoint if").clicked() && !cond.trim().is_empty() {

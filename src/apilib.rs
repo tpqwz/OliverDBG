@@ -140,6 +140,14 @@ pub fn decoded(name: &str, values: &[u64]) -> Option<String> {
     Some(format!("{base}({})", parts.join(", ")))
 }
 
+/// Argument names that are pointers to a C string in the known prototypes.
+pub fn string_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "s" | "s1" | "s2" | "path" | "name" | "fmt" | "file" | "dest" | "src" | "mode"
+    )
+}
+
 fn api_base(name: &str) -> &str {
     let name = name.rsplit('/').next().unwrap_or(name);
     let name = name.strip_suffix("@plt").unwrap_or(name);
@@ -178,6 +186,14 @@ mod tests {
         );
         assert!(decoded("usleep", &[]).is_none());
         assert!(decoded("not_a_libc_function", &[1]).is_none());
+    }
+
+    #[test]
+    fn string_arguments_are_the_pointer_names() {
+        assert!(string_argument("fmt"));
+        assert!(string_argument("path"));
+        assert!(!string_argument("usec"));
+        assert!(!string_argument("fd"));
     }
 
     #[test]
