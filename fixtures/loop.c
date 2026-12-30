@@ -37,9 +37,12 @@ __attribute__((noinline, optimize("O1"), optimize("omit-frame-pointer"))) int nf
     __asm__ volatile("nop\n\tmovl %0, %%eax\n\taddl $7, %%eax\n\tmovl %%eax, %0" : "+r"(x) : : "eax", "cc"); return x;
 }
 
+int nfp_stack(int x);
+
 __attribute__((noinline)) uint64_t parent(uint64_t x) {
     uint64_t y = leaf(x);
     (void)nfp((int)x);
+    (void)nfp_stack((int)x);
     return y;
 }
 
@@ -221,4 +224,12 @@ __attribute__((noinline, used)) void two_forks(void) {
         "pause\n\t"
         "jmp 3b\n\t"
         ::: "rax", "rcx", "r11", "cc", "memory");
+}
+
+/* Larger than the red zone, and no frame pointer, so [rsp] is not the return address. */
+__attribute__((noinline, used, optimize("O1"), optimize("omit-frame-pointer"))) int nfp_stack(int x) {
+    volatile int cells[48];
+    cells[0] = x;
+    cells[47] = cells[0] + 3;
+    return cells[47];
 }

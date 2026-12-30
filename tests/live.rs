@@ -234,6 +234,47 @@ fn step_into_and_out() {
 }
 
 #[test]
+fn rtr_returns_to_the_caller_without_a_frame_pointer() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let parent = dbg.symbol("parent").expect("parent");
+    let main = dbg.symbol("main").expect("main");
+    let nfp_stack = dbg.symbol("nfp_stack").expect("nfp_stack");
+    let rows = dbg.disasm(parent, 32).expect("parent");
+    let call = rows
+        .iter()
+        .find(|row| row.branch == Some(nfp_stack))
+        .expect("call nfp_stack");
+    let next = call.next;
+    dbg.command("bp nfp_stack").expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let code = dbg.disasm(dbg.symbol("nfp_stack").expect("nfp_stack"), 16).expect("nfp_stack");
+    let entry_rsp = dbg.eval("rsp").expect("rsp");
+    for row in &code {
+        if row.text.starts_with("ret") {
+            break;
+        }
+        if dbg.eval("rsp").expect("rsp") != entry_rsp {
+            break;
+        }
+        dbg.command("t").expect("step");
+    }
+    let rsp = dbg.eval("rsp").expect("rsp");
+    assert_ne!(rsp, entry_rsp, "nfp_stack should move rsp");
+    let at_rsp = u64::from_le_bytes(dbg.read_mem(rsp, 8).expect("rsp").try_into().unwrap());
+    assert_ne!(at_rsp, next, "[rsp] is {at_rsp:#x}, which is not the caller");
+    let rbp = dbg.eval("rbp").expect("rbp");
+    let at_frame = u64::from_le_bytes(dbg.read_mem(rbp + 8, 8).expect("rbp").try_into().unwrap());
+    assert_ne!(at_frame, next, "[rbp+8] is {at_frame:#x}, not the return from nfp_stack");
+    let out = dbg.command("rtr").expect("rtr");
+    let rip = dbg.eval("rip").expect("rip");
+    assert_eq!(rip, next, "rtr landed at {rip:#x}, not {next:#x}: {out}");
+    assert!(rip >= parent && rip < parent + 0x80, "left parent: {rip:#x}");
+    assert_ne!(rip, main, "rtr ran past the caller into main");
+}
+
+#[test]
 fn hardware_write_stops_in_hit() {
     let (dbg, _bomb) = launched();
     let box_addr = dbg.symbol("box").unwrap();
@@ -446,7 +487,7 @@ fn one_shot_breakpoint_is_removed_after_it_fires() {
 fn explain_the_usleep_setup() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
-    dbg.command("bp loop.c:63").expect("bp");
+    dbg.command("bp loop.c:66").expect("bp");
     let stop = dbg.command("g").expect("run");
     assert!(stop.contains("usleep(20000)"), "{stop}");
     let text = dbg.command("explain").expect("explain");
@@ -622,7 +663,7 @@ fn source_step_leaves_the_hit_line() {
 fn source_next_steps_over_usleep() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
-    dbg.command("bp loop.c:63").expect("bp");
+    dbg.command("bp loop.c:66").expect("bp");
     let stop = dbg.command("g").expect("run");
     assert!(stop.contains("usleep(20000)"), "{stop}");
     let next = dbg.command("sn").expect("source next");
@@ -637,7 +678,7 @@ fn source_next_steps_over_usleep() {
 fn source_pane_shows_the_loop_around_usleep() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
-    dbg.command("bp loop.c:63").expect("bp");
+    dbg.command("bp loop.c:66").expect("bp");
     let stop = dbg.command("g").expect("run");
     assert!(stop.contains("usleep(20000)"), "{stop}");
     let pane = dbg.source_pane().expect("source pane");
@@ -651,9 +692,9 @@ fn source_pane_shows_the_loop_around_usleep() {
     assert!(body.contains("hit();"), "{body}");
     assert!(body.contains("usleep(20000);"), "{body}");
     let current = pane.rows.iter().find(|row| row.current).expect("current line");
-    assert_eq!(current.line, 63, "{body}");
-    let landed = dbg.command("rt loop.c:62").expect("run to hit");
-    assert!(landed.contains("loop.c:62"), "{landed}");
+    assert_eq!(current.line, 66, "{body}");
+    let landed = dbg.command("rt loop.c:65").expect("run to hit");
+    assert!(landed.contains("loop.c:65"), "{landed}");
     assert!(landed.contains("hit();"), "{landed}");
 }
 
@@ -1667,7 +1708,7 @@ fn log_breakpoint_records_the_box_value() {
     dbg.set_blocking(true);
     let box_addr = dbg.symbol("box").expect("box");
     dbg.command("bplog hit box={box} mem={[box]} hits={hits}").expect("bplog");
-    dbg.command("bp loop.c:63").expect("stop at usleep");
+    dbg.command("bp loop.c:66").expect("stop at usleep");
     let stop = dbg.command("g").expect("run");
     assert!(stop.contains("breakpoint"), "{stop}");
     let log = dbg.log().join("\n");
