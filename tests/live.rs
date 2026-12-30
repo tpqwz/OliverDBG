@@ -70,6 +70,14 @@ fn libscan_obj() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("libscanfn.o")
 }
 
+fn ctor_so() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("ctor.so")
+}
+
+fn ctorhost() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("ctorhost")
+}
+
 fn libscan_archive() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("libscanfn.a")
 }
@@ -5439,4 +5447,50 @@ fn libscan_names_functions_from_an_object_and_an_archive() {
         .command(&format!("libscan {}", dir.display()))
         .expect("libscan dir");
     assert!(from_dir.contains("libscan_mark"), "{from_dir}");
+}
+
+#[test]
+fn padded_ctor_over_64_mib_still_stops_on_the_constructor() {
+    let dir = std::env::temp_dir().join(format!(
+        "oliverdbg-pad-ctor-live-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("pad dir");
+    let padded = dir.join("ctor.so");
+    std::fs::copy(ctor_so(), &padded).expect("copy ctor.so");
+    pad_past_64_mib(&padded);
+
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let stop = dbg
+        .launch(&ctorhost(), &[padded.display().to_string()])
+        .expect("launch ctorhost");
+    let _bomb = Bomb::arm_ticks(stop.pid, 200);
+    let before = dbg.symbol("before_load").expect("before_load");
+    dbg.command(&format!("bp {before:x}")).expect("bp");
+    let at_before = dbg.command("g").expect("before load");
+    assert!(at_before.contains("breakpoint"), "{at_before}");
+    dbg.command("bc *").expect("clear");
+    dbg.command("modbreak on").expect("modbreak");
+    let mapped = dbg.command("g").expect("load padded ctor");
+    assert!(dbg.breakpoints().is_empty(), "user breakpoint planted the module stop");
+    assert!(mapped.contains("new module"), "{mapped}");
+    assert!(mapped.contains("ctor.so"), "{mapped}");
+    assert!(!mapped.contains("breakpoint"), "{mapped}");
+    let ctor = dbg.symbol("oliver_ctor").expect("oliver_ctor");
+    assert_eq!(dbg.eval("oliver_ctor").expect("eval ctor"), ctor);
+    let names = dbg.command("names oliver_ctor").expect("names");
+    assert!(names.contains("oliver_ctor"), "{names}");
+    let init = dbg.command("g").expect("constructor");
+    assert!(dbg.breakpoints().is_empty(), "constructor stop is a user breakpoint");
+    assert!(init.contains(&format!("rip {ctor:#x}")), "{init}");
+    assert!(init.contains(&format!("init_array {ctor:#x}")), "{init}");
+    assert!(!init.contains("breakpoint"), "{init}");
+    assert_eq!(dbg.stop().expect("stop").rip, ctor);
+    let _ = std::fs::remove_dir_all(&dir);
 }

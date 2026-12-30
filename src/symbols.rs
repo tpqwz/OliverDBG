@@ -1285,8 +1285,8 @@ fn reloc_line(addr: u64, rel: &object::Relocation, obj: &object::File<'_>) -> St
 /// same load bias `Module` stores.
 pub fn init_array_addrs(path: &Path, bias: u64) -> Vec<u64> {
     let data = match std::fs::read(path) {
-        Ok(data) if data.len() <= 64 * 1024 * 1024 => data,
-        _ => return Vec::new(),
+        Ok(data) => data,
+        Err(_) => return Vec::new(),
     };
     let Ok(obj) = object::File::parse(&*data) else {
         return Vec::new();
@@ -1448,6 +1448,31 @@ mod tests {
         let bias = 0x7f00_0000u64;
         let moved = super::init_array_addrs(&path, bias);
         assert_eq!(moved, vec![bias + vaddr], "{moved:#x?}");
+    }
+
+    #[test]
+    fn padded_ctor_so_keeps_init_array_slots() {
+        use object::{Object, ObjectSymbol};
+        let src = std::path::PathBuf::from(env!("OUT_DIR")).join("ctor.so");
+        let dir = std::env::temp_dir().join(format!("oliverdbg-pad-ctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let padded = dir.join("ctor.so");
+        std::fs::copy(&src, &padded).expect("copy");
+        pad_past_64_mib(&padded);
+        let data = std::fs::read(&padded).expect("read padded");
+        let obj = object::File::parse(&*data).expect("parse padded");
+        let vaddr = obj
+            .symbols()
+            .find(|sym| sym.name().ok() == Some("oliver_ctor"))
+            .map(|sym| sym.address())
+            .expect("oliver_ctor");
+        let at_zero = super::init_array_addrs(&padded, 0);
+        assert_eq!(at_zero, vec![vaddr], "bias 0 {at_zero:#x?} vaddr {vaddr:#x}");
+        let bias = 0x7f00_0000u64;
+        let moved = super::init_array_addrs(&padded, bias);
+        assert_eq!(moved, vec![bias + vaddr], "{moved:#x?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
