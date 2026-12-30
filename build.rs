@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/exportlib.c");
     println!("cargo:rerun-if-changed=fixtures/crash.c");
     println!("cargo:rerun-if-changed=fixtures/cxx.cpp");
+    println!("cargo:rerun-if-changed=fixtures/buildid.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -205,6 +206,43 @@ fn main() {
         panic!("g++ failed to build fixtures/cxx.cpp");
     }
 
+    let buildid = out.join("buildid");
+    let buildid_debug = out.join("buildid.debug");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/buildid.c", "-o"])
+        .arg(&buildid)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/buildid.c");
+    }
+    let status = Command::new("objcopy")
+        .arg("--only-keep-debug")
+        .arg(&buildid)
+        .arg(&buildid_debug)
+        .status()
+        .expect("objcopy");
+    if !status.success() {
+        panic!("objcopy --only-keep-debug failed");
+    }
+    let status = Command::new("strip")
+        .args(["--strip-unneeded"])
+        .arg(&buildid)
+        .status()
+        .expect("strip");
+    if !status.success() {
+        panic!("strip failed");
+    }
+    let id = gnu_build_id_hex(&buildid);
+    if id.len() < 4 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("buildid fixture has a short GNU build-id: {id}");
+    }
+    let dest_dir = out.join(".build-id").join(&id[..2]);
+    std::fs::create_dir_all(&dest_dir).expect("build-id dir");
+    std::fs::copy(&buildid_debug, dest_dir.join(format!("{}.debug", &id[2..])))
+        .expect("place build-id debug file");
+    std::fs::remove_file(&buildid_debug).expect("remove beside-binary debug file");
+
     for (src, dest) in [
         ("plugins/logplugin.rs", "logplugin.so"),
         ("plugins/evilplugin.rs", "evilplugin.so"),
@@ -218,4 +256,23 @@ fn main() {
             panic!("rustc failed to build {src}");
         }
     }
+}
+
+fn gnu_build_id_hex(path: &std::path::Path) -> String {
+    let output = Command::new("readelf")
+        .args(["-n"])
+        .arg(path)
+        .output()
+        .expect("readelf");
+    if !output.status.success() {
+        panic!("readelf failed for {}", path.display());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Build ID:") {
+            return id.trim().to_ascii_lowercase();
+        }
+    }
+    panic!("no GNU build-id in {}", path.display());
 }
