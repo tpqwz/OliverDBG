@@ -914,8 +914,13 @@ pub fn check_elf(path: &Path) -> crate::error::Result<()> {
 
 pub fn elf_dump(path: &Path) -> Result<String> {
     let data = std::fs::read(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 {
+        return Err(err("only ELF64 files can be shown"));
+    }
     let obj = object::File::parse(&*data).map_err(|e| err(e.to_string()))?;
     let mut out = format!("ELF64 entry {:#x}\n", obj.entry());
+    out.push_str(&elf_header_line(&data)?);
+    out.push_str(&elf_segment_lines(&data)?);
     for section in obj.sections() {
         let Ok(name) = section.name() else { continue };
         if name.is_empty() {
@@ -926,17 +931,190 @@ pub fn elf_dump(path: &Path) -> Result<String> {
     let mut relocs = 0usize;
     if let Some(rels) = obj.dynamic_relocations() {
         for (addr, rel) in rels {
-            out.push_str(&format!("reloc {addr:#x} {:?}\n", rel.flags()));
+            out.push_str(&reloc_line(addr, &rel, &obj));
             relocs += 1;
-            if relocs >= 12 {
-                break;
-            }
         }
     }
     if relocs == 0 {
-        return Err(err("no relocations"));
+        out.push_str("no relocations\n");
     }
     Ok(out)
+}
+
+fn elf_u16(data: &[u8], off: usize) -> Result<u16> {
+    data.get(off..off + 2)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| err("truncated ELF header"))
+}
+
+fn elf_u32(data: &[u8], off: usize) -> Result<u32> {
+    data.get(off..off + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| err("truncated ELF header"))
+}
+
+fn elf_u64(data: &[u8], off: usize) -> Result<u64> {
+    data.get(off..off + 8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| err("truncated ELF header"))
+}
+
+fn elf_header_line(data: &[u8]) -> Result<String> {
+    let kind = match elf_u16(data, 16)? {
+        1 => "REL",
+        2 => "EXEC",
+        3 => "DYN",
+        4 => "CORE",
+        other => return Ok(format!(
+            "header type {other} machine {} entry {:#x} phoff {:#x} shoff {:#x} flags {:#x} ehsize {} phentsize {} phnum {} shentsize {} shnum {} shstrndx {}\n",
+            elf_u16(data, 18)?,
+            elf_u64(data, 24)?,
+            elf_u64(data, 32)?,
+            elf_u64(data, 40)?,
+            elf_u32(data, 48)?,
+            elf_u16(data, 52)?,
+            elf_u16(data, 54)?,
+            elf_u16(data, 56)?,
+            elf_u16(data, 58)?,
+            elf_u16(data, 60)?,
+            elf_u16(data, 62)?
+        )),
+    };
+    let machine = match elf_u16(data, 18)? {
+        62 => "X86_64".to_string(),
+        other => other.to_string(),
+    };
+    Ok(format!(
+        "header type {kind} machine {machine} entry {:#x} phoff {:#x} shoff {:#x} flags {:#x} ehsize {} phentsize {} phnum {} shentsize {} shnum {} shstrndx {}\n",
+        elf_u64(data, 24)?,
+        elf_u64(data, 32)?,
+        elf_u64(data, 40)?,
+        elf_u32(data, 48)?,
+        elf_u16(data, 52)?,
+        elf_u16(data, 54)?,
+        elf_u16(data, 56)?,
+        elf_u16(data, 58)?,
+        elf_u16(data, 60)?,
+        elf_u16(data, 62)?
+    ))
+}
+
+fn segment_type_name(kind: u32) -> String {
+    match kind {
+        0 => "NULL".into(),
+        1 => "LOAD".into(),
+        2 => "DYNAMIC".into(),
+        3 => "INTERP".into(),
+        4 => "NOTE".into(),
+        5 => "SHLIB".into(),
+        6 => "PHDR".into(),
+        7 => "TLS".into(),
+        0x6474_e550 => "GNU_EH_FRAME".into(),
+        0x6474_e551 => "GNU_STACK".into(),
+        0x6474_e552 => "GNU_RELRO".into(),
+        0x6474_e553 => "GNU_PROPERTY".into(),
+        other => format!("{other:#x}"),
+    }
+}
+
+fn segment_flags(flags: u32) -> String {
+    let mut text = String::new();
+    if flags & 4 != 0 {
+        text.push('R');
+    }
+    if flags & 2 != 0 {
+        text.push('W');
+    }
+    if flags & 1 != 0 {
+        text.push('E');
+    }
+    if text.is_empty() {
+        "-".into()
+    } else {
+        text
+    }
+}
+
+fn elf_segment_lines(data: &[u8]) -> Result<String> {
+    let phoff = elf_u64(data, 32)? as usize;
+    let phentsize = elf_u16(data, 54)? as usize;
+    let phnum = elf_u16(data, 56)? as usize;
+    if phnum == 0 {
+        return Ok(String::new());
+    }
+    if phentsize < 56 {
+        return Err(err("ELF program header is too small"));
+    }
+    let mut out = String::new();
+    for index in 0..phnum {
+        let off = phoff
+            .checked_add(index.saturating_mul(phentsize))
+            .ok_or_else(|| err("truncated ELF program headers"))?;
+        let kind = elf_u32(data, off)?;
+        let flags = elf_u32(data, off + 4)?;
+        let file_off = elf_u64(data, off + 8)?;
+        let vaddr = elf_u64(data, off + 16)?;
+        let filesz = elf_u64(data, off + 32)?;
+        let memsz = elf_u64(data, off + 40)?;
+        let align = elf_u64(data, off + 48)?;
+        out.push_str(&format!(
+            "segment {} offset {file_off:#x} vaddr {vaddr:#x} filesz {filesz:#x} memsz {memsz:#x} flags {} align {align:#x}\n",
+            segment_type_name(kind),
+            segment_flags(flags)
+        ));
+    }
+    Ok(out)
+}
+
+fn reloc_type_name(r_type: object::elf::RelocationType) -> String {
+    match r_type {
+        object::elf::R_X86_64_NONE => "R_X86_64_NONE".into(),
+        object::elf::R_X86_64_64 => "R_X86_64_64".into(),
+        object::elf::R_X86_64_PC32 => "R_X86_64_PC32".into(),
+        object::elf::R_X86_64_GOT32 => "R_X86_64_GOT32".into(),
+        object::elf::R_X86_64_PLT32 => "R_X86_64_PLT32".into(),
+        object::elf::R_X86_64_COPY => "R_X86_64_COPY".into(),
+        object::elf::R_X86_64_GLOB_DAT => "R_X86_64_GLOB_DAT".into(),
+        object::elf::R_X86_64_JUMP_SLOT => "R_X86_64_JUMP_SLOT".into(),
+        object::elf::R_X86_64_RELATIVE => "R_X86_64_RELATIVE".into(),
+        object::elf::R_X86_64_GOTPCREL => "R_X86_64_GOTPCREL".into(),
+        object::elf::R_X86_64_32 => "R_X86_64_32".into(),
+        object::elf::R_X86_64_32S => "R_X86_64_32S".into(),
+        object::elf::R_X86_64_DTPMOD64 => "R_X86_64_DTPMOD64".into(),
+        object::elf::R_X86_64_DTPOFF64 => "R_X86_64_DTPOFF64".into(),
+        object::elf::R_X86_64_TPOFF64 => "R_X86_64_TPOFF64".into(),
+        object::elf::R_X86_64_IRELATIVE => "R_X86_64_IRELATIVE".into(),
+        other => format!("R_X86_64_{}", other.0),
+    }
+}
+
+fn reloc_symbol_name(obj: &object::File<'_>, rel: &object::Relocation) -> Option<String> {
+    let RelocationTarget::Symbol(index) = rel.target() else {
+        return None;
+    };
+    let table = obj.dynamic_symbol_table()?;
+    let sym = table.symbol_by_index(index).ok()?;
+    let name = sym.name().ok()?;
+    let base = name.split('@').next().unwrap_or(name);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn reloc_line(addr: u64, rel: &object::Relocation, obj: &object::File<'_>) -> String {
+    let kind = match rel.flags() {
+        object::RelocationFlags::Elf { r_type } => reloc_type_name(r_type),
+        _ => "reloc".into(),
+    };
+    match reloc_symbol_name(obj, rel) {
+        Some(name) => format!("reloc {addr:#x} {kind} {name}\n"),
+        None => format!("reloc {addr:#x} {kind}\n"),
+    }
 }
 
 /// Runtime addresses of one ELF's `.init_array` slots.
@@ -1052,9 +1230,28 @@ mod tests {
         let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
         let text = super::elf_dump(&path).expect("elf");
         assert!(text.contains("ELF64"), "{text}");
+        assert!(text.contains("header type DYN machine X86_64"), "{text}");
+        assert!(text.contains("segment LOAD"), "{text}");
+        assert!(text.contains("segment INTERP"), "{text}");
         assert!(text.contains("section .text"), "{text}");
         assert!(text.contains("section .rela.dyn"), "{text}");
         assert!(text.contains("reloc "), "{text}");
+        assert!(text.contains("R_X86_64_JUMP_SLOT usleep"), "{text}");
+        assert!(text.contains("R_X86_64_GLOB_DAT __libc_start_main"), "{text}");
+        assert!(!text.contains("r_type"), "{text}");
+        let relocs = text.lines().filter(|line| line.starts_with("reloc ")).count();
+        assert!(relocs > 12, "{relocs} relocations:\n{text}");
+    }
+
+    #[test]
+    fn static_elf_dump_lists_sections_without_relocations() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("sigcopy");
+        let text = super::elf_dump(&path).expect("elf");
+        assert!(text.contains("section .text"), "{text}");
+        assert!(text.contains("header type"), "{text}");
+        assert!(text.contains("segment LOAD"), "{text}");
+        assert!(text.lines().any(|line| line == "no relocations"), "{text}");
+        assert!(!text.lines().any(|line| line.starts_with("reloc ")), "{text}");
     }
 
     #[test]

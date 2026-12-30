@@ -133,7 +133,13 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "db" => cmd_db(dbg, &args[1..]),
         "dump" => cmd_dump(dbg, &args[1..]),
-        "elf" => dbg.elf_dump(),
+        "elf" => {
+            if args.len() > 1 {
+                dbg.elf_named(&after_words(line, 1))
+            } else {
+                dbg.elf_dump()
+            }
+        }
         "heap" => dbg.heap_text(),
         "eb" => cmd_eb(dbg, &args[1..]),
         "stack" | "d" => {
@@ -1792,7 +1798,7 @@ bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
 explain [expr]             selected instruction: operands, jump, incoming
 db <expr> [len]            hex dump
 dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
-elf                        ELF sections and relocations of the program file
+elf [module]               ELF header, segments, sections, and named relocations of the program or a module
 heap                       glibc heap chunks: user pointer and usable size
 eb <expr> <hex bytes>
 stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
@@ -1882,6 +1888,7 @@ mod tests {
         assert!(help.contains("findnext"));
         assert!(help.contains("utf16"));
         assert!(help.contains("imports [module]"));
+        assert!(help.contains("elf [module]"));
         assert!(help.contains("sig [name]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
