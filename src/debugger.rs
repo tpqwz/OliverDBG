@@ -287,6 +287,9 @@ struct Inner {
     log: VecDeque<String>,
     plugins: Vec<LoadedPlugin>,
     xrefs: HashMap<u64, Vec<u64>>,
+    /// RIP-relative references to data. Kept apart from branch edges so the
+    /// graph and the decompiler facts stay on control flow.
+    data_xrefs: HashMap<u64, Vec<u64>>,
     dec_epoch: u64,
     dec_cache: HashMap<String, (u64, String)>,
     last_dec: String,
@@ -952,7 +955,7 @@ impl Debugger {
         self.inner.borrow().basic_block(addr)
     }
     pub fn xrefs(&self, addr: u64) -> Vec<u64> {
-        self.inner.borrow().xrefs.get(&addr).cloned().unwrap_or_default()
+        self.inner.borrow().xrefs_to(addr)
     }
     pub fn set_label(&self, addr: u64, name: &str) {
         self.inner.borrow_mut().set_label(addr, name);
@@ -1391,6 +1394,7 @@ impl Inner {
             log: VecDeque::new(),
             plugins: Vec::new(),
             xrefs: HashMap::new(),
+            data_xrefs: HashMap::new(),
             dec_epoch: 0,
             dec_cache: HashMap::new(),
             last_dec: String::new(),
@@ -1553,6 +1557,7 @@ impl Inner {
         self.source_from.clear();
         self.source_over = false;
         self.xrefs.clear();
+        self.data_xrefs.clear();
         self.dec_epoch = self.dec_epoch.saturating_add(1);
         self.dec_cache.clear();
         self.last_dec.clear();
@@ -3936,6 +3941,9 @@ impl Inner {
                 self.funcs.insert(target);
             }
         }
+        if let Some(mem) = decoded.mem {
+            self.add_data_xref(mem, rip);
+        }
         self.prev_exec = Some(rip);
     }
 
@@ -3971,11 +3979,18 @@ impl Inner {
             froms.retain(|from| *from < addr || *from >= end);
         }
         self.xrefs.retain(|_, froms| !froms.is_empty());
+        for froms in self.data_xrefs.values_mut() {
+            froms.retain(|from| *from < addr || *from >= end);
+        }
+        self.data_xrefs.retain(|_, froms| !froms.is_empty());
         let decoded = disasm::disassemble(&bytes, addr, 10_000, 64);
         let mut calls = 0usize;
         for insn in decoded {
             if insn.addr >= end {
                 break;
+            }
+            if let Some(mem) = insn.mem {
+                self.add_data_xref(mem, insn.addr);
             }
             let Some(target) = insn.target else { continue };
             if insn.flow == Flow::Call {
@@ -3993,6 +4008,26 @@ impl Inner {
             list.push(from);
             self.dec_epoch = self.dec_epoch.saturating_add(1);
         }
+    }
+
+    fn add_data_xref(&mut self, target: u64, from: u64) {
+        let list = self.data_xrefs.entry(target).or_default();
+        if !list.contains(&from) {
+            list.push(from);
+            self.dec_epoch = self.dec_epoch.saturating_add(1);
+        }
+    }
+
+    fn xrefs_to(&self, addr: u64) -> Vec<u64> {
+        let mut out = self.xrefs.get(&addr).cloned().unwrap_or_default();
+        if let Some(froms) = self.data_xrefs.get(&addr) {
+            for from in froms {
+                if !out.contains(from) {
+                    out.push(*from);
+                }
+            }
+        }
+        out
     }
 
     fn align_exec(&self, addr: u64) -> u64 {
@@ -5296,7 +5331,9 @@ impl Inner {
 
     fn analyze(&mut self) -> Result<String> {
         let saved_xrefs = self.xrefs.clone();
+        let saved_data = self.data_xrefs.clone();
         self.xrefs.clear();
+        self.data_xrefs.clear();
         self.funcs.clear();
         self.strings.clear();
         self.recursive.clear();
@@ -5320,6 +5357,9 @@ impl Inner {
                             self.recursive.insert(self.function_start(target));
                         }
                     }
+                }
+                if let Some(mem) = insn.mem {
+                    self.add_data_xref(mem, insn.addr);
                 }
                 if insns >= 200_000 {
                     break;
@@ -5345,6 +5385,11 @@ impl Inner {
                 self.add_xref(target, from);
             }
         }
+        for (target, froms) in saved_data {
+            for from in froms {
+                self.add_data_xref(target, from);
+            }
+        }
         for addr in self.funcs.clone() {
             if self.labels.contains_key(&addr) || symbols::symbolize(&self.modules, addr).is_some_and(|s| !s.contains('+')) {
                 continue;
@@ -5364,24 +5409,9 @@ impl Inner {
             if self.read_raw(region.start, &mut buf).is_err() {
                 continue;
             }
-            let mut run = 0usize;
-            let mut start = 0usize;
-            for (i, b) in buf.iter().enumerate() {
-                if b.is_ascii_graphic() || *b == b' ' {
-                    if run == 0 {
-                        start = i;
-                    }
-                    run += 1;
-                } else {
-                    if run >= 6 {
-                        let text = String::from_utf8_lossy(&buf[start..start + run]).into_owned();
-                        self.strings.push((region.start + start as u64, text));
-                        if self.strings.len() >= 4000 {
-                            break;
-                        }
-                    }
-                    run = 0;
-                }
+            collect_strings(&buf, region.start, &mut self.strings);
+            if self.strings.len() >= 4000 {
+                break;
             }
         }
         let recursive = self
@@ -5391,12 +5421,59 @@ impl Inner {
             .filter(|name| !name.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(format!(
+        let mut out = format!(
             "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, recursive {recursive}",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
-        ))
+        );
+        let listed = self.referenced_string_lines();
+        if !listed.is_empty() {
+            out.push_str("\nreferenced strings");
+            for line in listed {
+                out.push('\n');
+                out.push_str(&line);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Strings that a recorded reference lands on. Program strings come first
+    /// so a short listing still shows the launched binary.
+    fn referenced_string_lines(&self) -> Vec<String> {
+        let mut rows: Vec<(bool, u64, &str)> = Vec::new();
+        for (addr, text) in &self.strings {
+            if !self.string_is_referenced(*addr, text.len()) {
+                continue;
+            }
+            rows.push((self.in_program(*addr), *addr, text.as_str()));
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let extra = rows.len().saturating_sub(200);
+        rows.truncate(200);
+        let mut lines: Vec<String> = rows
+            .into_iter()
+            .map(|(_, addr, text)| format!("{addr:#x}  {text}"))
+            .collect();
+        if extra > 0 {
+            lines.push(format!("... {extra} more referenced strings"));
+        }
+        lines
+    }
+
+    fn string_is_referenced(&self, addr: u64, len: usize) -> bool {
+        let end = addr.saturating_add(len as u64);
+        self.data_xrefs
+            .keys()
+            .chain(self.xrefs.keys())
+            .any(|target| *target >= addr && *target < end)
+    }
+
+    fn in_program(&self, addr: u64) -> bool {
+        let wanted = self.program_wanted_paths();
+        self.maps.iter().any(|region| {
+            region.contains(addr) && wanted.iter().any(|path| symbols::path_matches_map(&region.path, path))
+        })
     }
 
     fn limits(&self, addr: u64) -> String {
@@ -5457,10 +5534,8 @@ impl Inner {
         }
         let mut out = String::new();
         for addr in &self.kept_refs {
-            if let Some(froms) = self.xrefs.get(addr) {
-                for from in froms {
-                    out.push_str(&format!("code {from:#x} -> {addr:#x}\n"));
-                }
+            for from in self.xrefs_to(*addr) {
+                out.push_str(&format!("code {from:#x} -> {addr:#x}\n"));
             }
             let mut needles = vec![addr.to_le_bytes()];
             if let Some(module) = self.modules.iter().find(|module| module.contains(*addr)) {
@@ -6489,6 +6564,58 @@ mod recover_tests {
     }
 }
 
+/// Printable runs of at least 6 bytes. ASCII graphic and space match the old
+/// collector. A valid UTF-8 character that is not a control is kept too.
+fn collect_strings(buf: &[u8], base: u64, out: &mut Vec<(u64, String)>) {
+    let mut i = 0usize;
+    while i < buf.len() && out.len() < 4000 {
+        let Some(width) = text_char_len(buf, i) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        i += width;
+        while i < buf.len() {
+            let Some(next) = text_char_len(buf, i) else {
+                break;
+            };
+            i += next;
+        }
+        let run = i - start;
+        if run >= 6 {
+            if let Ok(text) = std::str::from_utf8(&buf[start..start + run]) {
+                out.push((base + start as u64, text.to_string()));
+            }
+        }
+    }
+}
+
+fn text_char_len(buf: &[u8], i: usize) -> Option<usize> {
+    let b = *buf.get(i)?;
+    if b == b' ' || b.is_ascii_graphic() {
+        return Some(1);
+    }
+    if b < 0x80 {
+        return None;
+    }
+    let width = match b {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    if i + width > buf.len() {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[i..i + width]).ok()?;
+    let ch = text.chars().next()?;
+    if ch.is_control() {
+        None
+    } else {
+        Some(width)
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -6537,5 +6664,21 @@ mod layout_tests {
         assert!(diff.contains("only 0x1004"), "{diff}");
         assert!(diff.contains("only 0x2000"), "{diff}");
         assert!(!diff.contains("0x1000"), "{diff}");
+    }
+
+    #[test]
+    fn collector_keeps_ascii_and_utf8_runs() {
+        let mut out = Vec::new();
+        collect_strings(b"xx oliverdbg-ascii yy", 0x1000, &mut out);
+        assert!(out.iter().any(|(_, text)| text.contains("oliverdbg-ascii")), "{out:?}");
+        let mut utf = b"zz ".to_vec();
+        utf.extend_from_slice("oliverdbg-caf\u{e9}".as_bytes());
+        utf.extend_from_slice(b" ww");
+        let mut found = Vec::new();
+        collect_strings(&utf, 0x2000, &mut found);
+        assert!(
+            found.iter().any(|(_, text)| text.contains("oliverdbg-caf\u{e9}")),
+            "{found:?}"
+        );
     }
 }

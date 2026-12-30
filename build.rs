@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/threads.c");
     println!("cargo:rerun-if-changed=fixtures/cloneguard.c");
     println!("cargo:rerun-if-changed=fixtures/stripped.c");
+    println!("cargo:rerun-if-changed=fixtures/xrefstr.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -119,6 +120,15 @@ fn main() {
         .expect("strip");
     if !status.success() {
         panic!("strip failed");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/xrefstr.c", "-o"])
+        .arg(out.join("xrefstr"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/xrefstr.c");
     }
 
     for (src, dest) in [
