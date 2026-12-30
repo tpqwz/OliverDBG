@@ -151,21 +151,9 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
     let bias = bias(&obj, group);
     let mut syms = syms_of(&obj, bias);
     let mut lines = load_lines(path, bias);
-    if let Some(debug_path) = debuglink_file(path, &obj) {
-        if let Ok(extra) = std::fs::read(&debug_path) {
-            if extra.len() <= 64 * 1024 * 1024 {
-                if let Ok(debug) = object::File::parse(&*extra) {
-                    let from_debug = syms_of(&debug, bias);
-                    if !from_debug.is_empty() {
-                        syms = from_debug;
-                    }
-                    let debug_lines = load_lines(&debug_path.to_string_lossy(), bias);
-                    if !debug_lines.is_empty() {
-                        lines = debug_lines;
-                    }
-                }
-            }
-        }
+    let separate = debuglink_file(path, &obj).or_else(|| build_id_file(path, &obj));
+    if let Some(debug_path) = separate {
+        apply_separate_debug(&debug_path, bias, &mut syms, &mut lines);
     }
     syms.sort_by_key(|s| s.addr);
     syms.dedup_by(|a, b| a.addr == b.addr && a.raw == b.raw && a.name == b.name);
@@ -258,6 +246,85 @@ fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathB
         }
     }
     None
+}
+
+fn apply_separate_debug(
+    debug_path: &Path,
+    bias: u64,
+    syms: &mut Vec<Sym>,
+    lines: &mut Vec<SourceLine>,
+) {
+    let Ok(extra) = std::fs::read(debug_path) else {
+        return;
+    };
+    if extra.len() > 64 * 1024 * 1024 {
+        return;
+    }
+    let Ok(debug) = object::File::parse(&*extra) else {
+        return;
+    };
+    let from_debug = syms_of(&debug, bias);
+    if !from_debug.is_empty() {
+        *syms = from_debug;
+    }
+    let debug_lines = load_lines(&debug_path.to_string_lossy(), bias);
+    if !debug_lines.is_empty() {
+        *lines = debug_lines;
+    }
+}
+
+/// Separate debug file named by `NT_GNU_BUILD_ID`.
+///
+/// The file is `<rest>.debug` under `.build-id/<first two hex>/`. Search order:
+/// beside the module, a test-only debug root in `OLIVERDBG_DEBUG_DIR`, then
+/// `/usr/lib/debug`. The candidate is used only when its own build-id matches.
+fn build_id_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBuf> {
+    let id = obj.build_id().ok().flatten()?;
+    if id.len() < 2 {
+        return None;
+    }
+    let hex = hex_bytes(id);
+    let (dir, rest) = hex.split_at(2);
+    let name = format!("{rest}.debug");
+    let mut roots = Vec::new();
+    if let Some(parent) = Path::new(path).parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Ok(root) = std::env::var("OLIVERDBG_DEBUG_DIR") {
+        if !root.is_empty() {
+            roots.push(std::path::PathBuf::from(root));
+        }
+    }
+    roots.push(std::path::PathBuf::from("/usr/lib/debug"));
+    for root in roots {
+        let candidate = root.join(".build-id").join(dir).join(&name);
+        let Ok(data) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if data.len() > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(debug) = object::File::parse(&*data) else {
+            continue;
+        };
+        let Some(got) = debug.build_id().ok().flatten() else {
+            continue;
+        };
+        if got == id {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn gnu_crc32(data: &[u8]) -> u32 {
@@ -877,5 +944,32 @@ mod tests {
         assert!(super::name_matches(add, "oliver_add(int, int)"));
         syms.retain(|sym| super::name_matches(sym, "main"));
         assert!(syms.iter().any(|sym| sym.name == "main"), "{syms:?}");
+    }
+
+    #[test]
+    fn buildid_fixture_keeps_the_note_and_omits_the_static_symbol() {
+        use object::Object;
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("buildid");
+        let data = std::fs::read(&path).expect("buildid");
+        let obj = object::File::parse(&*data).expect("parse");
+        let id = obj.build_id().expect("build-id").expect("present");
+        assert!(id.len() >= 2, "{id:?}");
+        assert!(obj.gnu_debuglink().ok().flatten().is_none());
+        let names: Vec<String> = super::syms_of(&obj, 0).into_iter().map(|sym| sym.name).collect();
+        assert!(
+            !names.iter().any(|name| name == "buildid_note"),
+            "{names:?}"
+        );
+        let hex = super::hex_bytes(id);
+        let planted = std::path::PathBuf::from(env!("OUT_DIR"))
+            .join(".build-id")
+            .join(&hex[..2])
+            .join(format!("{}.debug", &hex[2..]));
+        assert!(planted.is_file(), "{}", planted.display());
+        let debug = std::fs::read(&planted).expect("debug");
+        let debug_obj = object::File::parse(&*debug).expect("debug parse");
+        assert_eq!(debug_obj.build_id().expect("debug id"), Some(id));
+        let found = super::build_id_file(&path.to_string_lossy(), &obj).expect("build-id path");
+        assert_eq!(found, planted);
     }
 }

@@ -36,6 +36,10 @@ fn cxx_bin() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("cxx")
 }
 
+fn buildid_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("buildid")
+}
+
 fn u32_at(dbg: &Debugger, addr: u64) -> u32 {
     let b = dbg.read_mem(addr, 4).expect("read");
     u32::from_le_bytes(b.try_into().unwrap())
@@ -2980,6 +2984,116 @@ fn debuglink_resolves_a_symbol_the_stripped_file_omits() {
     let addr = dbg.symbol("debug_note").expect("symbol");
     let line = dbg.source_line(addr).unwrap_or_default();
     assert!(line.contains("note.c"), "{line} at {addr:#x}");
+}
+
+fn gnu_build_id_hex(path: &std::path::Path) -> String {
+    let output = std::process::Command::new("readelf")
+        .args(["-n"])
+        .arg(path)
+        .output()
+        .expect("readelf");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("Build ID:") {
+            return id.trim().to_ascii_lowercase();
+        }
+    }
+    panic!("no GNU build-id in {}", path.display());
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect(&text[i..i + 2]))
+        .collect()
+}
+
+#[test]
+fn buildid_resolves_a_symbol_the_stripped_file_omits() {
+    let path = buildid_bin();
+    let nm = std::process::Command::new("nm").arg(&path).output().expect("nm");
+    let listed = String::from_utf8_lossy(&nm.stdout);
+    assert!(
+        !listed.split_whitespace().any(|word| word == "buildid_note"),
+        "{listed}"
+    );
+    let sections = std::process::Command::new("readelf")
+        .args(["-S"])
+        .arg(&path)
+        .output()
+        .expect("readelf");
+    let section_text = String::from_utf8_lossy(&sections.stdout);
+    assert!(
+        !section_text.contains(".gnu_debuglink"),
+        "stripped fixture should not carry a debuglink:\n{section_text}"
+    );
+    let id = gnu_build_id_hex(&path);
+    let planted = PathBuf::from(env!("OUT_DIR"))
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    assert!(planted.is_file(), "debug file missing at {}", planted.display());
+    assert!(
+        !PathBuf::from(env!("OUT_DIR")).join("buildid.debug").exists(),
+        "debug file must not sit beside the stripped binary"
+    );
+
+    let dbg = fresh();
+    let stop = dbg.launch(&path, &[]).expect("launch");
+    let _bomb = Bomb::arm(stop.pid);
+    let addr = dbg.eval("buildid_note").expect("eval buildid_note");
+    assert_eq!(dbg.symbol("buildid_note").expect("symbol"), addr);
+    let names = dbg.command("names buildid_note").expect("names");
+    assert!(
+        names.split_whitespace().any(|word| word == "buildid_note"),
+        "names should list the static symbol from the build-id file:\n{names}"
+    );
+    let line = dbg.source_line(addr).unwrap_or_default();
+    assert!(line.contains("buildid.c"), "{line} at {addr:#x}");
+
+    let absent_dir = std::env::temp_dir().join(format!("oliverdbg-buildid-absent-{}", stop.pid));
+    let _ = std::fs::remove_dir_all(&absent_dir);
+    std::fs::create_dir_all(&absent_dir).expect("absent dir");
+    let absent = absent_dir.join("buildid");
+    std::fs::copy(&path, &absent).expect("copy absent");
+    let missing = fresh();
+    let missing_stop = missing.launch(&absent, &[]).expect("launch absent");
+    let _missing_bomb = Bomb::arm(missing_stop.pid);
+    assert!(
+        missing.eval("buildid_note").is_err(),
+        "a stripped copy with no .build-id file should not resolve buildid_note"
+    );
+
+    let mismatch_dir = std::env::temp_dir().join(format!("oliverdbg-buildid-mismatch-{}", stop.pid));
+    let _ = std::fs::remove_dir_all(&mismatch_dir);
+    std::fs::create_dir_all(&mismatch_dir).expect("mismatch dir");
+    let mismatch = mismatch_dir.join("buildid");
+    std::fs::copy(&path, &mismatch).expect("copy mismatch");
+    let mismatch_id = gnu_build_id_hex(&mismatch);
+    let mismatch_debug = mismatch_dir
+        .join(".build-id")
+        .join(&mismatch_id[..2])
+        .join(format!("{}.debug", &mismatch_id[2..]));
+    std::fs::create_dir_all(mismatch_debug.parent().unwrap()).expect("mismatch build-id dir");
+    std::fs::copy(&planted, &mismatch_debug).expect("copy debug");
+    let mut debug_bytes = std::fs::read(&mismatch_debug).expect("read planted");
+    let needle = hex_bytes(&mismatch_id);
+    let at = debug_bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .expect("build-id bytes in the debug file");
+    debug_bytes[at] ^= 0xff;
+    std::fs::write(&mismatch_debug, debug_bytes).expect("write mismatched debug");
+    let wrong = fresh();
+    let wrong_stop = wrong.launch(&mismatch, &[]).expect("launch mismatch");
+    let _wrong_bomb = Bomb::arm(wrong_stop.pid);
+    assert!(
+        wrong.eval("buildid_note").is_err(),
+        "a .build-id file whose build-id does not match should be ignored"
+    );
+    let _ = std::fs::remove_dir_all(&absent_dir);
+    let _ = std::fs::remove_dir_all(&mismatch_dir);
 }
 
 fn reach_hit(dbg: &Debugger) {
