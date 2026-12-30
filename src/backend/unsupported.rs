@@ -14,6 +14,13 @@ impl Target {
     pub fn attach(_pid: i32) -> Result<Self> {
         Err(err("this build's debug backend is Linux x86_64"))
     }
+    pub fn open_core(_path: &Path) -> Result<Self> {
+        Err(err("this build's debug backend is Linux x86_64"))
+    }
+    pub fn is_core(&self) -> bool { false }
+    pub fn core_signal(&self) -> Option<i32> { None }
+    pub fn core_program(&self) -> Option<std::path::PathBuf> { None }
+    pub fn core_name(&self, _tid: i32) -> Option<String> { None }
     pub fn pid(&self) -> i32 { 0 }
     pub fn current(&self) -> i32 { 0 }
     pub fn set_current(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }

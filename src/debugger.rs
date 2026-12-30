@@ -468,6 +468,13 @@ impl Debugger {
         Ok(stop)
     }
 
+    /// Open a Linux core dump. The session is stopped and read-only.
+    pub fn open_core(&self, path: &Path) -> Result<StopInfo> {
+        let stop = self.inner.borrow_mut().open_core(path)?;
+        self.emit(plugin::EVENT_STOP, stop.rip);
+        Ok(stop)
+    }
+
     pub fn detach(&self) -> Result<()> {
         self.inner.borrow_mut().detach()
     }
@@ -1884,6 +1891,37 @@ impl Inner {
         Ok(stop)
     }
 
+    fn open_core(&mut self, path: &Path) -> Result<StopInfo> {
+        if self.target.is_some() && !self.dead {
+            return Err(err("kill or detach before opening a core"));
+        }
+        if self.dead {
+            self.target = None;
+            self.reset_run();
+        }
+        let target = Target::open_core(path)?;
+        let signal = target.core_signal().unwrap_or(0);
+        if let Some(program) = target.core_program() {
+            self.launched = Some((program, Vec::new(), None));
+        } else {
+            self.launched = None;
+        }
+        self.target = Some(target);
+        self.dead = false;
+        self.running = false;
+        let reason = if signal > 0 {
+            StopReason::Signal {
+                signo: signal,
+                name: sig_name(signal).to_string(),
+            }
+        } else {
+            StopReason::Entry
+        };
+        let stop = self.after_attach(reason)?;
+        self.remember_session_key();
+        Ok(stop)
+    }
+
     fn after_attach(&mut self, reason: StopReason) -> Result<StopInfo> {
         self.capture()?;
         self.refresh()?;
@@ -2073,6 +2111,9 @@ impl Inner {
     fn begin(&mut self, how: Resume) -> Result<()> {
         if self.target.is_none() {
             return Err(err("no process"));
+        }
+        if self.target.as_ref().is_some_and(|target| target.is_core()) {
+            return Err(err("core dump is read-only"));
         }
         if self.running {
             return Err(err("already running"));
@@ -6337,7 +6378,14 @@ impl Inner {
                     nice: task_nice(pid, tid),
                     suspended: !running,
                     held: target.is_held(tid),
-                    name: task_name(pid, tid),
+                    name: {
+                        let live = task_name(pid, tid);
+                        if live.is_empty() {
+                            target.core_name(tid).unwrap_or_default()
+                        } else {
+                            live
+                        }
+                    },
                     fs_base: target.fs_base(tid).unwrap_or(0),
                 }
             })
