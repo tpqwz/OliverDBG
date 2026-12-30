@@ -69,8 +69,14 @@ impl Drop for Bomb {
     }
 }
 
-fn launched() -> (Debugger, Bomb) {
+fn fresh() -> Debugger {
     let dbg = Debugger::new();
+    dbg.set_auto_session(false);
+    dbg
+}
+
+fn launched() -> (Debugger, Bomb) {
+    let dbg = fresh();
     let stop = dbg.launch(&fixture(), &[]).expect("launch");
     let bomb = Bomb::arm(stop.pid);
     (dbg, bomb)
@@ -291,7 +297,7 @@ fn pointer_and_string_and_xref() {
 
 #[test]
 fn analyze_lists_referenced_strings_and_rip_relative_data() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&xrefstr(), &[]).expect("launch");
     let _bomb = Bomb::arm(stop.pid);
     let report = dbg.command("analyze").expect("analyze");
@@ -323,7 +329,7 @@ fn analyze_lists_referenced_strings_and_rip_relative_data() {
 
 #[test]
 fn plugin_logs_stop_and_handles_hello() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let name = dbg.load_plugin(&plugin("logplugin.so")).unwrap();
     assert_eq!(name, "logplugin");
     let stop = dbg.launch(&fixture(), &[]).unwrap();
@@ -336,7 +342,7 @@ fn plugin_logs_stop_and_handles_hello() {
 
 #[test]
 fn detach_leaves_the_process() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&fixture(), &[]).unwrap();
     let pid = stop.pid;
     dbg.detach().unwrap();
@@ -1000,7 +1006,7 @@ fn findasm_call_usleep_hits_the_plt_call() {
 
 #[test]
 fn analyze_and_search_cover_a_module_past_the_old_caps() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&wide(), &[]).expect("launch");
     // Analyze of this mapping walks more than two million nops.
     let _bomb = Bomb::arm_ticks(stop.pid, 300);
@@ -1471,7 +1477,7 @@ fn spin_back_lists_its_loop_span() {
 
 #[test]
 fn command_prefix_runs_a_unique_name_and_lists_an_ambiguous_one() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let text = dbg.command("profi").expect("profile");
     assert!(text.contains("no profile"), "{text}");
     let err = dbg.command("b").expect_err("ambiguous");
@@ -1996,7 +2002,7 @@ fn flag_zf_toggles_in_the_live_process() {
 
 #[test]
 fn restart_keeps_the_breakpoint_on_a_new_process() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let err = dbg.command("restart").expect_err("no program");
     assert!(err.to_string().contains("no program"), "{err}");
     let stop = dbg.launch(&fixture(), &["argone".into()]).expect("launch");
@@ -2085,7 +2091,7 @@ fn breakpoint_condition_stops_on_the_second_hit() {
 
 #[test]
 fn bookmark_survives_restart() {
-    let dbg = Debugger::new();
+    let dbg = fresh();
     for i in 0..64u64 {
         dbg.toggle_bookmark(i).expect("mark");
     }
@@ -2153,6 +2159,52 @@ fn session_note_survives_save_and_load() {
     dbg.command(&format!("session load {}", path.display())).expect("load");
     let _ = std::fs::remove_file(&path);
     assert_eq!(dbg.command("note").expect("note"), "kept across save");
+}
+
+#[test]
+fn a_second_session_restores_the_saved_breakpoint_and_comment() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oliverdbg-auto-session-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("session dir");
+    {
+        let dbg = Debugger::new();
+        dbg.set_session_dir(&dir);
+        let stop = dbg
+            .command(&format!("launch {}", fixture().display()))
+            .expect("launch");
+        let _bomb = Bomb::arm(dbg.pid().expect("pid"));
+        assert!(stop.contains("rip"), "{stop}");
+        let hit = dbg.symbol("hit").expect("hit");
+        dbg.command(&format!("bp {hit:x}")).expect("bp");
+        dbg.command(&format!("comment {hit:x} kept across sessions")).expect("comment");
+        dbg.command(&format!("label {hit:x} sessionmark")).expect("label");
+        dbg.command("note second open").expect("note");
+        dbg.command("kill").expect("kill");
+    }
+    let dbg = Debugger::new();
+    dbg.set_session_dir(&dir);
+    let stop = dbg
+        .command(&format!("launch {}", fixture().display()))
+        .expect("relaunch");
+    let _bomb = Bomb::arm(dbg.pid().expect("pid"));
+    assert!(stop.contains("rip"), "{stop}");
+    let restored = dbg.symbol("hit").expect("hit");
+    assert!(
+        dbg.breakpoints().iter().any(|bp| bp.addr == restored),
+        "breakpoint was not restored: {:?}",
+        dbg.breakpoints()
+    );
+    let row = dbg.disasm(restored, 1).expect("disasm").remove(0);
+    assert!(row.comment.contains("kept across sessions"), "{:?}", row.comment);
+    assert_eq!(row.label, "sessionmark", "{row:?}");
+    assert_eq!(dbg.command("note").expect("note"), "second open");
+    let list = dbg.command("bl").expect("bl");
+    assert!(list.contains(&format!("{restored:#x}")), "{list}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2232,7 +2284,7 @@ fn debuglink_resolves_a_symbol_the_stripped_file_omits() {
         !listed.split_whitespace().any(|word| word == "debug_note"),
         "{listed}"
     );
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&path, &[]).expect("launch");
     let _bomb = Bomb::arm(stop.pid);
     let addr = dbg.symbol("debug_note").expect("symbol");
@@ -2505,7 +2557,7 @@ fn trace_insn(line: &str) -> &str {
 
 #[test]
 fn process_picture_entry_children_and_lua() {
-    let entry_dbg = Debugger::new();
+    let entry_dbg = fresh();
     entry_dbg.command("entrypause on").expect("entrypause");
     let entry_stop = entry_dbg
         .command(&format!("launch {}", fixture().display()))
@@ -2626,7 +2678,7 @@ fn new_threads_are_stopped_before_ptrace_touches_them() {
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
         return;
     }
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&plugin("threads"), &[]).expect("launch");
     let _bomb = Bomb::arm(stop.pid);
     let done = dbg.symbol("done").expect("done");
@@ -2659,7 +2711,7 @@ fn program_module<'a>(dbg: &'a Debugger, path: &std::path::Path) -> oliverdbg::s
 #[test]
 fn stripped_program_is_found_without_a_main_symbol() {
     assert!(dbg_symbol_missing_main(), "stripped fixture still has main");
-    let dbg = Debugger::new();
+    let dbg = fresh();
     let stop = dbg.launch(&stripped(), &[]).expect("launch");
     let _bomb = Bomb::arm(stop.pid);
     dbg.set_blocking(true);
@@ -2686,7 +2738,7 @@ fn stripped_program_is_found_without_a_main_symbol() {
     );
 
     // The window starts with no process. Launching afterwards is the same path.
-    let later = Debugger::new();
+    let later = fresh();
     let later_stop = later
         .command(&format!("launch {}", stripped().display()))
         .expect("launch after open");
@@ -2709,7 +2761,7 @@ fn dbg_symbol_missing_main() -> bool {
 
 #[test]
 fn stripped_entrypause_filediff_and_patchfile() {
-    let entry_dbg = Debugger::new();
+    let entry_dbg = fresh();
     entry_dbg.command("entrypause on").expect("entrypause");
     let launched = entry_dbg
         .command(&format!("launch {}", stripped().display()))
@@ -2747,7 +2799,7 @@ fn attach_finds_the_stripped_executable_from_maps() {
     let pid = child.id() as i32;
     let _bomb = Bomb::arm(pid);
     std::thread::sleep(std::time::Duration::from_millis(50));
-    let dbg = Debugger::new();
+    let dbg = fresh();
     dbg.attach(pid).expect("attach");
     dbg.set_blocking(true);
     let imports = dbg.command("imports").expect("imports");
