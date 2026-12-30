@@ -967,6 +967,7 @@ enum Tab {
     Modules,
     Names,
     Comments,
+    Switches,
     References,
     Maps,
     Threads,
@@ -994,6 +995,7 @@ impl Tab {
             Tab::Modules => "modules",
             Tab::Names => "names",
             Tab::Comments => "comments",
+            Tab::Switches => "switches",
             Tab::References => "references",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
@@ -1042,6 +1044,7 @@ fn tab_from_name(name: &str) -> Option<Tab> {
         "modules" => Tab::Modules,
         "names" => Tab::Names,
         "comments" => Tab::Comments,
+        "switches" => Tab::Switches,
         "references" => Tab::References,
         "maps" => Tab::Maps,
         "threads" => Tab::Threads,
@@ -1091,6 +1094,7 @@ fn default_dock() -> DockState<Tab> {
             Tab::Modules,
             Tab::Names,
             Tab::Comments,
+            Tab::Switches,
             Tab::References,
             Tab::Maps,
             Tab::Threads,
@@ -1475,6 +1479,16 @@ impl App {
                     "addr": row.addr,
                     "name": row.name,
                     "text": row.text,
+                }))
+                .collect::<Vec<_>>()),
+            "switches" => serde_json::json!(self
+                .dbg
+                .switch_rows()
+                .iter()
+                .map(|row| serde_json::json!({
+                    "addr": row.addr,
+                    "name": row.name,
+                    "cases": row.cases.len(),
                 }))
                 .collect::<Vec<_>>()),
             "modules" => serde_json::json!(self

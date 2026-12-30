@@ -5638,3 +5638,36 @@ fn comments_lists_every_user_comment() {
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.iter().any(|row| row.addr == hit && row.text == "increments box"), "{rows:?}");
 }
+
+#[test]
+fn switches_lists_the_loop_jump_table() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let sw = dbg.symbol("sw").expect("sw");
+    run_until(&dbg, main);
+    let listed = dbg.command("switches").expect("switches");
+    assert_ne!(listed, "no switches", "{listed}");
+    let row = listed
+        .lines()
+        .find(|line| line.contains("sw"))
+        .unwrap_or_else(|| panic!("no sw row in {listed}"));
+    let jump = u64::from_str_radix(row.split_whitespace().next().unwrap().trim_start_matches("0x"), 16).expect("jump");
+    assert!(jump > sw, "jump {jump:#x} sw {sw:#x} {row}");
+    let insn = dbg.disasm(jump, 1).expect("disasm jump").remove(0);
+    assert!(insn.text.contains("jmp"), "{:?}", insn.text);
+    assert!(
+        dbg.listed_rows().iter().any(|item| item.addr == jump),
+        "switch rows missed a follow address: {:?}",
+        dbg.listed_rows()
+    );
+    let filtered = dbg.command("switches sw").expect("filter");
+    assert!(filtered.contains(&format!("{jump:#x}")), "{filtered}");
+    assert_eq!(dbg.command("switches missing-switch").expect("missing"), "no switches");
+    dbg.command("analyze").expect("analyze");
+    let rows = dbg.switch_rows();
+    assert!(rows.iter().any(|item| item.addr == jump && item.cases.len() >= 6), "{rows:?}");
+    let case = rows.iter().find(|item| item.addr == jump).expect("sw table").cases[0];
+    let cases = dbg.command(&format!("xref {case:x}")).expect("xref case");
+    assert!(cases.contains(&format!("{jump:#x}")), "{cases}");
+}
