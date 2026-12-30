@@ -968,6 +968,7 @@ enum Tab {
     Names,
     Comments,
     Switches,
+    Cascades,
     References,
     Maps,
     Threads,
@@ -996,6 +997,7 @@ impl Tab {
             Tab::Names => "names",
             Tab::Comments => "comments",
             Tab::Switches => "switches",
+            Tab::Cascades => "cascades",
             Tab::References => "references",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
@@ -1045,6 +1047,7 @@ fn tab_from_name(name: &str) -> Option<Tab> {
         "names" => Tab::Names,
         "comments" => Tab::Comments,
         "switches" => Tab::Switches,
+        "cascades" => Tab::Cascades,
         "references" => Tab::References,
         "maps" => Tab::Maps,
         "threads" => Tab::Threads,
@@ -1095,6 +1098,7 @@ fn default_dock() -> DockState<Tab> {
             Tab::Names,
             Tab::Comments,
             Tab::Switches,
+            Tab::Cascades,
             Tab::References,
             Tab::Maps,
             Tab::Threads,
@@ -1484,6 +1488,16 @@ impl App {
             "switches" => serde_json::json!(self
                 .dbg
                 .switch_rows()
+                .iter()
+                .map(|row| serde_json::json!({
+                    "addr": row.addr,
+                    "name": row.name,
+                    "cases": row.cases.len(),
+                }))
+                .collect::<Vec<_>>()),
+            "cascades" => serde_json::json!(self
+                .dbg
+                .cascade_rows()
                 .iter()
                 .map(|row| serde_json::json!({
                     "addr": row.addr,

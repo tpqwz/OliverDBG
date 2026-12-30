@@ -350,6 +350,8 @@ struct Inner {
     comments: HashMap<u64, String>,
     /// Jump tables found by `analyze` or `switches`. Cleared when the process changes.
     switches: Vec<disasm::Switch>,
+    /// Cascaded comparisons found by `analyze` or `cascades`. Cleared when the process changes.
+    cascades: Vec<disasm::Cascade>,
     watches: Vec<String>,
     hits: Vec<Hit>,
     scan_ty: Option<ValueType>,
@@ -467,6 +469,15 @@ pub struct SwitchRow {
     pub addr: u64,
     pub name: String,
     pub cases: Vec<u64>,
+    pub default_target: Option<u64>,
+}
+
+/// One cascaded comparison. The cascades list and the cascades tab both use this.
+#[derive(Clone, Debug)]
+pub struct CascadeRow {
+    pub addr: u64,
+    pub name: String,
+    pub cases: Vec<(u64, u64)>,
     pub default_target: Option<u64>,
 }
 
@@ -1305,6 +1316,16 @@ impl Debugger {
     pub fn switch_rows(&self) -> Vec<SwitchRow> {
         self.inner.borrow().switch_rows("")
     }
+    /// Rescan executable mappings and list cascaded comparisons. `filter` keeps a row whose name, value, or address contains that text.
+    pub fn cascades_text(&self, filter: &str) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.cascades = inner.scan_cascades();
+        Ok(inner.cascades_text(filter))
+    }
+    pub fn cascade_rows(&self) -> Vec<CascadeRow> {
+        self.inner.borrow().cascade_rows("")
+    }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
         self.inner
             .borrow_mut()
@@ -1805,6 +1826,7 @@ impl Inner {
             label_names: HashMap::new(),
             comments: HashMap::new(),
             switches: Vec::new(),
+            cascades: Vec::new(),
             watches: Vec::new(),
             hits: Vec::new(),
             scan_ty: None,
@@ -2050,6 +2072,7 @@ impl Inner {
         self.label_names.clear();
         self.comments.clear();
         self.switches.clear();
+        self.cascades.clear();
         self.hits.clear();
         self.scan_ty = None;
         self.freezes.clear();
@@ -2189,6 +2212,7 @@ impl Inner {
         self.label_names.clear();
         self.comments.clear();
         self.switches.clear();
+        self.cascades.clear();
         self.bookmarks.clear();
         self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
@@ -7601,6 +7625,94 @@ impl Inner {
         lines.join("\n")
     }
 
+    fn scan_cascades(&self) -> Vec<disasm::Cascade> {
+        let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
+        let mut found = Vec::new();
+        for region in &regions {
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if buf.is_empty() {
+                continue;
+            }
+            for chain in disasm::cascades(&buf, region.start) {
+                if self.cascade_lands(&chain) {
+                    found.push(chain);
+                }
+            }
+        }
+        found.sort_by_key(|chain| chain.at);
+        found.dedup_by_key(|chain| chain.at);
+        found
+    }
+
+    fn cascade_lands(&self, chain: &disasm::Cascade) -> bool {
+        chain.cases.iter().all(|case| self.executable(case.target))
+            && chain.default_target.is_none_or(|addr| self.executable(addr))
+    }
+
+    fn cascade_rows(&self, filter: &str) -> Vec<CascadeRow> {
+        let needle = filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<CascadeRow> = self
+            .cascades
+            .iter()
+            .map(|chain| CascadeRow {
+                addr: chain.at,
+                name: self.name_of(chain.at),
+                cases: chain.cases.iter().map(|case| (case.value, case.target)).collect(),
+                default_target: chain.default_target,
+            })
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let addr = format!("{:#x}", row.addr);
+                if row.name.to_ascii_lowercase().contains(&needle) || addr.contains(&needle) {
+                    return true;
+                }
+                row.cases.iter().any(|(value, target)| {
+                    format!("{value:#x}").contains(&needle)
+                        || format!("{target:#x}").contains(&needle)
+                        || self.name_of(*target).to_ascii_lowercase().contains(&needle)
+                }) || row.default_target.is_some_and(|addr| {
+                    format!("{addr:#x}").contains(&needle) || self.name_of(addr).to_ascii_lowercase().contains(&needle)
+                })
+            })
+            .collect();
+        rows.sort_by_key(|row| row.addr);
+        rows
+    }
+
+    fn cascades_text(&self, filter: &str) -> String {
+        const CAP: usize = 256;
+        let rows = self.cascade_rows(filter);
+        if rows.is_empty() {
+            return "no cascades".into();
+        }
+        let shown = rows.len().min(CAP);
+        let mut lines: Vec<String> = rows
+            .iter()
+            .take(CAP)
+            .map(|row| {
+                let mut line = if row.name.is_empty() {
+                    format!("{:#x}  {} cases", row.addr, row.cases.len())
+                } else {
+                    format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases.len())
+                };
+                for (value, target) in &row.cases {
+                    line.push_str(&format!("  {value:#x}={target:#x}"));
+                }
+                if let Some(default_target) = row.default_target {
+                    line.push_str(&format!("  default {default_target:#x}"));
+                }
+                line
+            })
+            .collect();
+        if shown < rows.len() {
+            lines.push(format!("{shown} shown"));
+        }
+        lines.join("\n")
+    }
+
     fn comments_text(&self, filter: &str) -> String {
         let rows = self.comment_rows(filter);
         if rows.is_empty() {
@@ -7820,7 +7932,9 @@ impl Inner {
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut insns = 0usize;
         let mut switch_cases = 0usize;
+        let mut cascade_cases = 0usize;
         self.switches.clear();
+        self.cascades.clear();
         for region in &regions {
             if insns >= MAX_ANALYZE_INSNS {
                 break;
@@ -7871,9 +7985,25 @@ impl Inner {
                 }
                 self.switches.push(table);
             }
+            for chain in disasm::cascades(&buf, region.start) {
+                if !self.cascade_lands(&chain) {
+                    continue;
+                }
+                cascade_cases += chain.cases.len();
+                for case in &chain.cases {
+                    self.add_xref(case.target, chain.at);
+                    self.case_label(case.target);
+                }
+                if let Some(default_target) = chain.default_target {
+                    self.add_xref(default_target, chain.at);
+                }
+                self.cascades.push(chain);
+            }
         }
         self.switches.sort_by_key(|table| table.at);
         self.switches.dedup_by_key(|table| table.at);
+        self.cascades.sort_by_key(|chain| chain.at);
+        self.cascades.dedup_by_key(|chain| chain.at);
         for (target, froms) in saved_xrefs {
             for from in froms {
                 self.add_xref(target, from);
@@ -7917,7 +8047,7 @@ impl Inner {
             .collect::<Vec<_>>()
             .join(" ");
         let mut out = format!(
-            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, recursive {recursive}",
+            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, {cascade_cases} cascade cases, recursive {recursive}",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
@@ -8303,6 +8433,7 @@ impl Inner {
         self.label_names.clear();
         self.comments.clear();
         self.switches.clear();
+        self.cascades.clear();
         self.watches.clear();
         self.bookmarks.clear();
         self.pending_bps.clear();
@@ -9297,6 +9428,7 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("xrefs", "core"),
     ("analysis.functions", "core"),
     ("analysis.switches", "core"),
+    ("analysis.cascades", "core"),
     ("analysis.graph", "core"),
     ("analysis.api", "core"),
     ("trace", "core"),

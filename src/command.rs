@@ -335,6 +335,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "comments" => Ok(dbg.comments_text(&after_words(line, 1))),
         "switches" => dbg.switches_text(&after_words(line, 1)),
+        "cascades" => dbg.cascades_text(&after_words(line, 1)),
         "watch" => {
             let expr = after_words(line, 1);
             dbg.add_watch(expr.trim())?;
@@ -611,6 +612,7 @@ fn listed_command(cmd: &str, args: &[String]) -> bool {
             | "nref" | "nextref" | "pref" | "prevref"
             | "comments"
             | "switches"
+            | "cascades"
     )
 }
 
@@ -742,7 +744,7 @@ const COMMANDS: &[&str] = &[
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
-    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches",
+    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades",
 ];
 
 /// Unique command-field completion. Ambiguous and unknown prefixes stay unreplaced.
@@ -1893,6 +1895,7 @@ findaccess <expr> [cap]    log the access and continue, then stop at the cap
 sym <name> | label <expr> <name> | comment <expr> <text>
 comments [text]            list every user comment. text keeps a name or comment that contains it. a click follows that address
 switches [text]            list jump tables. text keeps a name, jump, or case that contains it. a click follows the jump
+cascades [text]            list cascaded comparisons. text keeps a name, value, or case that contains it. a click follows the first compare
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
@@ -1961,6 +1964,7 @@ mod tests {
         assert!(help.contains("nref [expr] | pref [expr]"));
         assert!(help.contains("comments [text]"));
         assert!(help.contains("switches [text]"));
+        assert!(help.contains("cascades [text]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -2033,6 +2037,9 @@ mod tests {
         let switches = result_rows("0x401300  sw+0x19  6 cases  0x401310");
         assert_eq!(switches[0].addr, 0x401300);
         assert!(result_rows("no switches").is_empty());
+        let cascades = result_rows("0x401400  cascade+0x4  3 cases  0x1=0x401410");
+        assert_eq!(cascades[0].addr, 0x401400);
+        assert!(result_rows("no cascades").is_empty());
     }
 
     #[test]
@@ -2057,6 +2064,13 @@ mod tests {
     fn switches_needs_a_process() {
         let dbg = Debugger::new();
         let err = execute(&dbg, "switches").unwrap_err();
+        assert!(err.to_string().contains("no process"), "{err}");
+    }
+
+    #[test]
+    fn cascades_needs_a_process() {
+        let dbg = Debugger::new();
+        let err = execute(&dbg, "cascades").unwrap_err();
         assert!(err.to_string().contains("no process"), "{err}");
     }
 }

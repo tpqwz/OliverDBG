@@ -629,6 +629,13 @@ struct Switch {
 }
 
 #[derive(Deserialize)]
+struct Cascade {
+    addr: u64,
+    name: String,
+    cases: usize,
+}
+
+#[derive(Deserialize)]
 struct Map {
     start: u64,
     end: u64,
@@ -815,6 +822,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "comments" => scroll(api, "comments", false, 0.0, comments_body),
         "switches" => scroll(api, "switches", false, 0.0, switches_body),
+        "cascades" => scroll(api, "cascades", false, 0.0, cascades_body),
         "references" => scroll(api, "references", false, 0.0, refs_body),
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
@@ -1344,6 +1352,27 @@ extern "C" fn switches_body(api: *const ViewApi) {
             format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases)
         };
         let shown = format!("{line}##sw-{:x}", row.addr);
+        if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
+            follow_addr(api, row.addr);
+        }
+    }
+}
+
+extern "C" fn cascades_body(api: *const ViewApi) {
+    let Ok(rows) = list::<Cascade>(api, "cascades") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no cascades", DIM);
+        return;
+    }
+    for row in rows {
+        let line = if row.name.is_empty() {
+            format!("{:#x}  {} cases", row.addr, row.cases)
+        } else {
+            format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases)
+        };
+        let shown = format!("{line}##cas-{:x}", row.addr);
         if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
             follow_addr(api, row.addr);
         }
@@ -1899,6 +1928,7 @@ mod tests {
         source: String,
         comments: String,
         switches: String,
+        cascades: String,
     }
 
     thread_local! {
@@ -1927,6 +1957,7 @@ mod tests {
             source: String::new(),
             comments: String::new(),
             switches: String::new(),
+            cascades: String::new(),
         });
     }
 
@@ -1972,7 +2003,8 @@ mod tests {
                         || text.contains("##hit-")
                         || text.contains("##srcfile-")
                         || text.contains("##cmt-")
-                        || text.contains("##sw-")),
+                        || text.contains("##sw-")
+                        || text.contains("##cas-")),
             )
         })
     }
@@ -2038,6 +2070,13 @@ mod tests {
             }
         } else if what == "switches" {
             let custom = FIELD.with(|field| field.borrow().switches.clone());
+            if custom.is_empty() {
+                "[]".into()
+            } else {
+                custom
+            }
+        } else if what == "cascades" {
+            let custom = FIELD.with(|field| field.borrow().cascades.clone());
             if custom.is_empty() {
                 "[]".into()
             } else {
@@ -2185,6 +2224,7 @@ mod tests {
             "names",
             "comments",
             "switches",
+            "cascades",
             "references",
             "maps",
             "threads",
@@ -2632,6 +2672,31 @@ mod tests {
             assert!(sim.queries.iter().any(|what| what == "switches"), "{:?}", sim.queries);
             sim.click = false;
             sim.switches.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn cascade_row_click_follows_the_compare() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.cascades = r#"[{"addr":24576,"name":"cascade+0x4","cases":3}]"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("cascades").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(24576));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("6000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("6000"));
+            assert!(sim.queries.iter().any(|what| what == "cascades"), "{:?}", sim.queries);
+            sim.click = false;
+            sim.cascades.clear();
             sim.texts.clear();
             sim.nums.clear();
         });
