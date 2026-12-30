@@ -1,3 +1,21 @@
+/// One open OS handle of the target. On Linux this is a file descriptor.
+/// The backend fills in the text, so the shared code names no OS constants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handle {
+    pub id: u64,
+    /// What the handle refers to, such as `file`, `pipe`, or `socket`.
+    pub kind: String,
+    /// `r`, `w`, `rw`, or `-` when neither applies. `?` when unknown.
+    pub access: String,
+    /// Raw flags as the OS prints them. `?` when unknown.
+    pub flags: String,
+    /// Comma-separated names of the notable flags. Empty when there are none.
+    pub flag_names: String,
+    /// File offset in bytes, when the OS reports one.
+    pub offset: Option<u64>,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub start: u64,

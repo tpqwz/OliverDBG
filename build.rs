@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=fixtures/fds.c");
     println!("cargo:rerun-if-changed=fixtures/loop.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
@@ -44,6 +45,15 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/loop.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "fixtures/fds.c", "-o"])
+        .arg(out.join("fds"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/fds.c");
     }
 
     let note = out.join("note");
