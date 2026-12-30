@@ -67,9 +67,6 @@ pub struct ModuleFacts {
 
 pub fn module_facts(path: &str) -> Option<ModuleFacts> {
     let data = std::fs::read(path).ok()?;
-    if data.len() > 64 * 1024 * 1024 {
-        return None;
-    }
     let obj = object::File::parse(&*data).ok()?;
     let format = if obj.section_by_name(".debug_info").is_some() || obj.section_by_name(".debug_line").is_some() {
         "dwarf"
@@ -138,8 +135,8 @@ pub fn modules_from_maps(regions: &[Region]) -> Vec<Module> {
 
 fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, Vec<SourceLine>, u64) {
     let data = match std::fs::read(path) {
-        Ok(d) if d.len() <= 64 * 1024 * 1024 => d,
-        _ => return (Vec::new(), HashMap::new(), Vec::new(), 0),
+        Ok(d) => d,
+        Err(_) => return (Vec::new(), HashMap::new(), Vec::new(), 0),
     };
     let obj = match object::File::parse(&*data) {
         Ok(o) => o,
@@ -243,7 +240,7 @@ fn debuglink_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathB
         let Ok(data) = std::fs::read(&candidate) else {
             continue;
         };
-        if data.len() <= 64 * 1024 * 1024 && gnu_crc32(&data) == crc {
+        if gnu_crc32(&data) == crc {
             return Some(candidate);
         }
     }
@@ -259,9 +256,6 @@ fn apply_separate_debug(
     let Ok(extra) = std::fs::read(debug_path) else {
         return;
     };
-    if extra.len() > 64 * 1024 * 1024 {
-        return;
-    }
     let Ok(debug) = object::File::parse(&*extra) else {
         return;
     };
@@ -303,9 +297,6 @@ fn build_id_file(path: &str, obj: &object::File<'_>) -> Option<std::path::PathBu
         let Ok(data) = std::fs::read(&candidate) else {
             continue;
         };
-        if data.len() > 64 * 1024 * 1024 {
-            continue;
-        }
         let Ok(debug) = object::File::parse(&*data) else {
             continue;
         };
@@ -398,9 +389,6 @@ fn debuginfod_cache_root() -> Option<std::path::PathBuf> {
 fn cached_debuginfod_file(hex: &str, id: &[u8]) -> Option<std::path::PathBuf> {
     let path = debuginfod_cache_root()?.join(hex).join("debuginfo");
     let data = std::fs::read(&path).ok()?;
-    if data.len() > 64 * 1024 * 1024 {
-        return None;
-    }
     debug_bytes_match_id(&data, id).then_some(path)
 }
 
@@ -446,15 +434,13 @@ fn fetch_debuginfod(url: &str) -> Option<Vec<u8>> {
     if response.status().as_u16() != 200 {
         return None;
     }
+    // ureq's default body cap is 10 MiB. Raise it so a large debug file can land.
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(64 * 1024 * 1024)
+        .limit(u64::MAX)
         .read_to_vec()
         .ok()?;
-    if bytes.len() > 64 * 1024 * 1024 {
-        return None;
-    }
     Some(bytes)
 }
 
@@ -471,13 +457,31 @@ fn hex_bytes(bytes: &[u8]) -> String {
 fn gnu_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
 }
 
 fn load_lines(path: &str, bias: u64) -> Vec<SourceLine> {
@@ -1112,5 +1116,105 @@ mod tests {
         assert_eq!(debug_obj.build_id().expect("debug id"), Some(id));
         let found = super::build_id_file(&path.to_string_lossy(), &obj).expect("build-id path");
         assert_eq!(found, planted);
+    }
+
+    fn pad_past_64_mib(path: &std::path::Path) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+        let want = 64 * 1024 * 1024 + 1;
+        if file.metadata().expect("metadata").len() < want {
+            file.set_len(want).expect("pad");
+        }
+        assert!(std::fs::metadata(path).expect("padded").len() > 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn padded_elf_keeps_module_facts_and_names() {
+        let src = std::path::PathBuf::from(env!("OUT_DIR")).join("largesym");
+        let dir = std::env::temp_dir().join(format!("oliverdbg-pad-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let padded = dir.join("largesym");
+        std::fs::copy(&src, &padded).expect("copy");
+        pad_past_64_mib(&padded);
+        let facts = super::module_facts(&padded.to_string_lossy()).expect("facts");
+        assert_ne!(facts.entry, 0);
+        assert_eq!(facts.format, "dwarf");
+        let data = std::fs::read(&padded).expect("read padded");
+        let obj = object::File::parse(&*data).expect("parse padded");
+        let names: Vec<String> = super::syms_of(&obj, 0).into_iter().map(|sym| sym.name).collect();
+        assert!(names.iter().any(|name| name == "large_export"), "{names:?}");
+        assert!(names.iter().any(|name| name == "large_note"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padded_debuglink_file_still_matches_crc() {
+        let note = std::path::PathBuf::from(env!("OUT_DIR")).join("note");
+        let debug = std::path::PathBuf::from(env!("OUT_DIR")).join("note.debug");
+        let dir = std::env::temp_dir().join(format!("oliverdbg-pad-debuglink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let bin = dir.join("note");
+        let padded = dir.join("note.debug");
+        std::fs::copy(&note, &bin).expect("copy note");
+        std::fs::copy(&debug, &padded).expect("copy debug");
+        pad_past_64_mib(&padded);
+        let drop_link = std::process::Command::new("objcopy")
+            .args(["--remove-section=.gnu_debuglink"])
+            .arg(&bin)
+            .status()
+            .expect("objcopy remove");
+        assert!(drop_link.success());
+        let relink = std::process::Command::new("objcopy")
+            .arg(format!("--add-gnu-debuglink={}", padded.display()))
+            .arg(&bin)
+            .status()
+            .expect("objcopy debuglink");
+        assert!(relink.success());
+        let data = std::fs::read(&bin).expect("read note");
+        let obj = object::File::parse(&*data).expect("parse note");
+        let found = super::debuglink_file(&bin.to_string_lossy(), &obj).expect("debuglink");
+        assert_eq!(found, padded);
+        let debug_data = std::fs::read(&found).expect("read debug");
+        let debug_obj = object::File::parse(&*debug_data).expect("parse debug");
+        let names: Vec<String> = super::syms_of(&debug_obj, 0).into_iter().map(|sym| sym.name).collect();
+        assert!(names.iter().any(|name| name == "debug_note"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padded_build_id_file_still_matches() {
+        use object::Object;
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("buildid");
+        let data = std::fs::read(&path).expect("buildid");
+        let obj = object::File::parse(&*data).expect("parse");
+        let id = obj.build_id().expect("build-id").expect("present");
+        let hex = super::hex_bytes(id);
+        let planted = std::path::PathBuf::from(env!("OUT_DIR"))
+            .join(".build-id")
+            .join(&hex[..2])
+            .join(format!("{}.debug", &hex[2..]));
+        let dir = std::env::temp_dir().join(format!("oliverdbg-pad-buildid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let copy = dir.join("buildid");
+        std::fs::copy(&path, &copy).expect("copy buildid");
+        let padded = dir
+            .join(".build-id")
+            .join(&hex[..2])
+            .join(format!("{}.debug", &hex[2..]));
+        std::fs::create_dir_all(padded.parent().unwrap()).expect("build-id dir");
+        std::fs::copy(&planted, &padded).expect("copy debug");
+        pad_past_64_mib(&padded);
+        let found = super::build_id_file(&copy.to_string_lossy(), &obj).expect("padded build-id");
+        assert_eq!(found, padded);
+        let debug = std::fs::read(&found).expect("read debug");
+        let debug_obj = object::File::parse(&*debug).expect("parse debug");
+        let names: Vec<String> = super::syms_of(&debug_obj, 0).into_iter().map(|sym| sym.name).collect();
+        assert!(names.iter().any(|name| name == "buildid_note"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

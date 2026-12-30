@@ -18,6 +18,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/crash.c");
     println!("cargo:rerun-if-changed=fixtures/cxx.cpp");
     println!("cargo:rerun-if-changed=fixtures/buildid.c");
+    println!("cargo:rerun-if-changed=fixtures/largesym.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -204,6 +205,15 @@ fn main() {
         .expect("g++");
     if !status.success() {
         panic!("g++ failed to build fixtures/cxx.cpp");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/largesym.c", "-o"])
+        .arg(out.join("largesym"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/largesym.c");
     }
 
     let buildid = out.join("buildid");

@@ -42,6 +42,29 @@ fn buildid_bin() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("buildid")
 }
 
+fn largesym_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("largesym")
+}
+
+/// Extend `path` so its size is past 64 MiB. Trailing bytes stay unread by the ELF parser.
+fn pad_past_64_mib(path: &std::path::Path) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|err| panic!("open {}: {err}", path.display()));
+    let len = file.metadata().expect("metadata").len();
+    let want = 64 * 1024 * 1024 + 1;
+    if len < want {
+        file.set_len(want).expect("pad");
+    }
+    let padded = std::fs::metadata(path).expect("padded metadata").len();
+    assert!(
+        padded > 64 * 1024 * 1024,
+        "{} is {padded} bytes",
+        path.display()
+    );
+}
+
 fn u32_at(dbg: &Debugger, addr: u64) -> u32 {
     let b = dbg.read_mem(addr, 4).expect("read");
     u32::from_le_bytes(b.try_into().unwrap())
@@ -4796,4 +4819,78 @@ fn cxx_names_and_listing_show_the_demangled_signature() {
         callstack.contains("oliver_add(int, int)"),
         "call stack should show the demangled name:\n{callstack}"
     );
+}
+
+fn names_list(dbg: &Debugger, filter: &str, name: &str) -> String {
+    let names = dbg.command(&format!("names {filter}")).expect("names");
+    assert!(
+        names.split_whitespace().any(|word| word == name),
+        "names should list {name}:\n{names}"
+    );
+    names
+}
+
+fn lm_line_for(dbg: &Debugger, short: &str) -> String {
+    let mods = dbg.command("lm").expect("lm");
+    mods.lines()
+        .find(|line| line.ends_with(&format!(" {short}")) || line.ends_with(short))
+        .unwrap_or_else(|| panic!("lm missing {short}:\n{mods}"))
+        .to_string()
+}
+
+#[test]
+fn padded_elf_over_64_mib_still_resolves_names_and_entry() {
+    let unpadded = largesym_bin();
+    let plain = fresh();
+    let plain_stop = plain.launch(&unpadded, &[]).expect("launch unpadded");
+    let _plain_bomb = Bomb::arm_ticks(plain_stop.pid, 200);
+    let export = plain.eval("large_export").expect("eval large_export");
+    let note = plain.eval("large_note").expect("eval large_note");
+    assert_eq!(plain.symbol("large_export").expect("large_export"), export);
+    assert_eq!(plain.symbol("large_note").expect("large_note"), note);
+    names_list(&plain, "large_export", "large_export");
+    names_list(&plain, "large_note", "large_note");
+
+    let dir = std::env::temp_dir().join(format!(
+        "oliverdbg-largesym-{}-{}",
+        std::process::id(),
+        plain_stop.pid
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("pad dir");
+    let padded = dir.join("largesym");
+    std::fs::copy(&unpadded, &padded).expect("copy largesym");
+    pad_past_64_mib(&padded);
+
+    let dbg = fresh();
+    dbg.command("entrypause entry").expect("entrypause");
+    let launched = dbg
+        .command(&format!("launch {}", padded.display()))
+        .expect("launch padded");
+    let _bomb = Bomb::arm_ticks(dbg.pid().expect("pid"), 200);
+    let (file_entry, _) = elf_entry_and_pie(&padded);
+    let module = program_module(&dbg, &padded);
+    let entry = file_entry.wrapping_add(module.bias);
+    assert_eq!(dbg.stop().expect("stop").rip, entry, "{launched}");
+    assert_ne!(entry, 0, "padded ELF entry");
+    assert_eq!(
+        dbg.eval("large_export").expect("padded large_export"),
+        dbg.symbol("large_export").expect("symbol export")
+    );
+    assert_eq!(
+        dbg.eval("large_note").expect("padded large_note"),
+        dbg.symbol("large_note").expect("symbol note")
+    );
+    names_list(&dbg, "large_export", "large_export");
+    names_list(&dbg, "large_note", "large_note");
+    let line = lm_line_for(&dbg, "largesym");
+    assert!(
+        !line.contains("entry 0x0"),
+        "lm should print a non-zero entry for the padded module:\n{line}"
+    );
+    assert!(line.contains(" dwarf "), "{line}");
+    let facts = oliverdbg::symbols::module_facts(padded.to_str().expect("path")).expect("padded facts");
+    assert_ne!(facts.entry, 0, "padded module_facts entry");
+    assert_eq!(facts.format, "dwarf");
+    let _ = std::fs::remove_dir_all(&dir);
 }
