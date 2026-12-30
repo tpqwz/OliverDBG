@@ -1677,7 +1677,7 @@ whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
 bplog <expr> [args] [ret] [text] [if <expr>]  log and continue. args logs decoded arguments. ret logs the return value. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
-regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it
+regs | set <reg> <expr>    a general register that points at a C string or a module is annotated. set zf 0 clears that flag. any other value sets it
 flag <name>                toggle CF PF AF ZF SF TF IF DF OF
 fpu                        ST0–ST7 and the MMX view of those registers
 u [expr] [count]           disassemble. file:line when DWARF has it
@@ -1689,7 +1689,7 @@ dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
 elf                        ELF sections and relocations of the program file
 heap                       glibc heap chunks: user pointer and usable size
 eb <expr> <hex bytes>
-stack [count] | k          stack and call stack
+stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 imports | exports [module]  imported PLT names, and defined symbols of the executable or a module
@@ -1725,7 +1725,7 @@ watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
 trace save|diff <path>     write the trace, or name an address only one side has
 tracefind <text>           trace rows whose address or text contains that
-traceview <row>            show that row's saved registers. live registers stay
+traceview <row>            show that row's saved registers, with the same comments. live registers stay
 traceview off              show the live registers again
 traceload <row>            copy that row's general registers back. memory stays
 unhit                      step until an instruction the hit trace has not recorded

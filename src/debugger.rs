@@ -6143,6 +6143,15 @@ impl Inner {
         symbols::symbolize(&self.modules, addr).unwrap_or_default()
     }
 
+    /// Comment for a register or stack word. A C string at that address wins.
+    /// Otherwise the symbol or module name. Neither leaves the value bare.
+    fn note_of(&self, addr: u64) -> String {
+        if let Some(text) = self.preview_cstr(addr) {
+            return format!("\"{text}\"");
+        }
+        self.name_of(addr)
+    }
+
     fn resolve_name(&self, name: &str) -> Option<u64> {
         if let Some(v) = self.regs.as_ref().and_then(|r| r.get(name)) {
             return Some(v);
@@ -6210,11 +6219,7 @@ impl Inner {
         for name in ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip"] {
             let value = regs.get(name).unwrap_or(0);
             let changed = prev.and_then(|p| p.get(name)).is_some_and(|old| old != value);
-            let text = if name == "rip" {
-                self.name_of(value)
-            } else {
-                String::new()
-            };
+            let text = self.note_of(value);
             rows.push(RegRow { name, value, changed, text });
         }
         rows.push(RegRow {
@@ -6272,7 +6277,7 @@ impl Inner {
             out.push(StackWord {
                 addr,
                 value,
-                symbol: if self.is_exec(value) { self.name_of(value) } else { String::new() },
+                symbol: self.note_of(value),
             });
         }
         Ok(out)
