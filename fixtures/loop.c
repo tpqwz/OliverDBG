@@ -302,6 +302,11 @@ __attribute__((noinline, used)) void do_exec_self(void) {
         : "rax", "rcx", "r11", "memory");
 }
 
+/* Writes `marker` and leaves `box` alone. A range watch on one must ignore the other. */
+__attribute__((noinline, used)) void touch_marker(void) {
+    marker += 1;
+}
+
 __attribute__((noinline, used)) void rep_copy(void) {
     rep_dst[0] = 0;
     __asm__ volatile(

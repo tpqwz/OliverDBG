@@ -635,6 +635,80 @@ fn op_text(instr: &Instruction, operand: u32, reg: &impl Fn(&str) -> Option<u64>
     text
 }
 
+/// Memory spans this instruction reads or writes. Each pair is an address and a length.
+/// `reg` supplies a live register. A missing register drops that span.
+pub fn memory_accesses(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>) -> Vec<(u64, u64)> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return Vec::new();
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let size = instr.memory_size().size() as u64;
+    let width = if size == 0 { 1 } else { size };
+    if (0..instr.op_count()).any(|i| instr.op_kind(i) == OpKind::Memory) {
+        let addr = if instr.is_ip_rel_memory_operand() {
+            Some(instr.ip_rel_memory_address())
+        } else {
+            mem_addr(&instr, &reg)
+        };
+        if let Some(addr) = addr {
+            spans.push((addr, width));
+        }
+    }
+    if instr.is_string_instruction() {
+        let n = width;
+        match instr.mnemonic() {
+            Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq
+            | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq => {
+                if let Some(rsi) = reg("rsi") {
+                    spans.push((rsi, n));
+                }
+                if let Some(rdi) = reg("rdi") {
+                    spans.push((rdi, n));
+                }
+            }
+            Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => {
+                if let Some(rsi) = reg("rsi") {
+                    spans.push((rsi, n));
+                }
+            }
+            Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+            | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq => {
+                if let Some(rdi) = reg("rdi") {
+                    spans.push((rdi, n));
+                }
+            }
+            _ => {}
+        }
+    }
+    let stack = match instr.mnemonic() {
+        Mnemonic::Push | Mnemonic::Pushfq | Mnemonic::Call => Some((true, 8u64)),
+        Mnemonic::Pop | Mnemonic::Popfq | Mnemonic::Ret => Some((false, 8u64)),
+        _ => None,
+    };
+    if let Some((push, n)) = stack {
+        if let Some(rsp) = reg("rsp") {
+            let addr = if push { rsp.wrapping_sub(n) } else { rsp };
+            if !spans.iter().any(|&(at, len)| at == addr && len == n) {
+                spans.push((addr, n));
+            }
+        }
+    }
+    spans
+}
+
+/// True when `[a, a+alen)` and `[b, b+blen)` share a byte.
+pub fn ranges_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    let a_end = a.saturating_add(alen.max(1));
+    let b_end = b.saturating_add(blen.max(1));
+    a < b_end && b < a_end
+}
+
 /// Effective address of the first memory operand. `reg` supplies a live register.
 pub fn memory_address(bytes: &[u8], ip: u64, reg: impl Fn(&str) -> Option<u64>) -> Option<u64> {
     let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
@@ -991,6 +1065,18 @@ mod tests {
         assert!(add.contains("edx=0x7"), "{add}");
         let call = explain(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, |_| None, |_| "usleep".into(), none).unwrap();
         assert_eq!(call, "calls usleep");
+    }
+
+    #[test]
+    fn memory_access_covers_the_operand_and_a_push() {
+        // mov dword [rax+4], ecx
+        let store = memory_accesses(&[0x89, 0x48, 0x04], 0x1000, |name| (name == "rax").then_some(0x2000));
+        assert_eq!(store, vec![(0x2004, 4)]);
+        // push rax
+        let push = memory_accesses(&[0x50], 0x1000, |name| (name == "rsp").then_some(0x8008));
+        assert_eq!(push, vec![(0x8000, 8)]);
+        assert!(ranges_overlap(0x2004, 4, 0x2006, 3));
+        assert!(!ranges_overlap(0x2000, 4, 0x2004, 4));
     }
 
     #[test]
