@@ -1710,6 +1710,7 @@ fn format_stop(stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),

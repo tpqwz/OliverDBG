@@ -39,6 +39,7 @@ pub struct Target {
     notes: Vec<String>,
     kill_on_drop: bool,
     break_on_thread: bool,
+    break_on_thread_exit: bool,
     follow_fork: bool,
     keep_children: bool,
     children: Vec<i32>,
@@ -150,6 +151,7 @@ impl Target {
             notes: Vec::new(),
             kill_on_drop: true,
             break_on_thread: false,
+            break_on_thread_exit: false,
             follow_fork: false,
             keep_children: false,
             children: Vec::new(),
@@ -207,6 +209,10 @@ impl Target {
     }
     pub fn set_break_on_thread(&mut self, enabled: bool) {
         self.break_on_thread = enabled;
+    }
+
+    pub fn set_break_on_thread_exit(&mut self, enabled: bool) {
+        self.break_on_thread_exit = enabled;
     }
 
     pub fn set_follow_fork(&mut self, enabled: bool) {
@@ -276,6 +282,10 @@ impl Target {
 
     pub fn break_on_thread(&self) -> bool {
         self.break_on_thread
+    }
+
+    pub fn break_on_thread_exit(&self) -> bool {
+        self.break_on_thread_exit
     }
 
     pub fn take_notes(&mut self) -> Vec<String> {
@@ -643,6 +653,15 @@ impl Target {
             return Ok(Some(RawStop { tid, kind: RawKind::Exec }));
         }
         if ev == libc::PTRACE_EVENT_EXIT {
+            let code = exit_event_code(tid);
+            // The last thread's exit is the process exit. Continue so the
+            // later wait reports that, even when thread-exit breaks are on.
+            let others = self.threads.keys().any(|&other| other != tid);
+            if self.break_on_thread_exit && others {
+                self.current = tid;
+                self.notes.push(format!("thread {tid} is exiting ({code})"));
+                return Ok(Some(RawStop { tid, kind: RawKind::ThreadExit { code } }));
+            }
             self.notes.push(format!("thread {tid} is exiting"));
             let _ = self.cont_tid(tid, None);
             return Ok(None);
@@ -863,6 +882,21 @@ impl Drop for Target {
             }
             self.kill_on_drop = false;
         }
+    }
+}
+
+/// Exit status reported with `PTRACE_EVENT_EXIT`. The thread is still stopped.
+fn exit_event_code(tid: i32) -> i32 {
+    let Ok(status) = ptrace::getevent(Pid::from_raw(tid)) else {
+        return -1;
+    };
+    let status = status as i32;
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        libc::WTERMSIG(status)
+    } else {
+        status
     }
 }
 

@@ -43,12 +43,14 @@ impl Target {
     pub fn remote_syscall(&mut self, _nr: u64, _args: [u64; 6]) -> Result<u64> { Err(err("no process")) }
     pub fn take_notes(&mut self) -> Vec<String> { Vec::new() }
     pub fn set_break_on_thread(&mut self, _enabled: bool) {}
+    pub fn set_break_on_thread_exit(&mut self, _enabled: bool) {}
     pub fn set_follow_fork(&mut self, _enabled: bool) {}
     pub fn set_keep_children(&mut self, _enabled: bool) {}
     pub fn children(&self) -> Vec<i32> { Vec::new() }
     pub fn select_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
     pub fn focus_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
     pub fn break_on_thread(&self) -> bool { false }
+    pub fn break_on_thread_exit(&self) -> bool { false }
     pub fn detach(self) -> Result<()> { Ok(()) }
 }
 

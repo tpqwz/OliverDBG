@@ -179,6 +179,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             crate::lua::run(&source, |line| execute(dbg, line))
         }
         "threadbreak" => cmd_threadbreak(dbg, &args[1..]),
+        "threadexit" => cmd_threadexit(dbg, &args[1..]),
         "thread" => {
             let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
             dbg.select_thread(tid)?;
@@ -610,7 +611,7 @@ const COMMANDS: &[&str] = &[
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -1154,6 +1155,7 @@ fn fmt_stop(dbg: &Debugger, stop: &StopInfo) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),
@@ -1295,6 +1297,21 @@ fn cmd_threadbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
             Ok("threadbreak off".into())
         }
         Some(_) => Err(err("threadbreak on|off")),
+    }
+}
+
+fn cmd_threadexit(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args.first().map(String::as_str) {
+        None => Ok(if dbg.break_on_thread_exit() { "threadexit on" } else { "threadexit off" }.into()),
+        Some("on") => {
+            dbg.set_break_on_thread_exit(true)?;
+            Ok("threadexit on".into())
+        }
+        Some("off") => {
+            dbg.set_break_on_thread_exit(false)?;
+            Ok("threadexit off".into())
+        }
+        Some(_) => Err(err("threadexit on|off")),
     }
 }
 
@@ -1491,6 +1508,7 @@ children [on|off]          keep fork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
+threadexit [on|off]        stop when a thread is exiting and another thread remains
 only <tid>                 continue one thread. the others stay stopped
 modbreak [on|off]          stop when a new ELF is mapped, a constructor runs, or one is unmapped
 forkfollow [on|off]        follow the child after fork. registers and memory then use it

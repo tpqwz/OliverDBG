@@ -86,6 +86,8 @@ pub enum StopReason {
     Exit { code: i32 },
     Exec,
     NewThread { tid: i32 },
+    /// Stopped at `PTRACE_EVENT_EXIT`. The thread has not left the process yet.
+    ThreadExit { tid: i32, code: i32 },
     NewModule { name: String },
     Unload { name: String },
     /// A module constructor from `.init_array`. `addr` is that function.
@@ -995,6 +997,13 @@ impl Debugger {
     }
     pub fn break_on_thread(&self) -> bool {
         self.inner.borrow().target.as_ref().is_some_and(|t| t.break_on_thread())
+    }
+    pub fn set_break_on_thread_exit(&self, enabled: bool) -> Result<()> {
+        self.inner.borrow_mut().tgt()?.set_break_on_thread_exit(enabled);
+        Ok(())
+    }
+    pub fn break_on_thread_exit(&self) -> bool {
+        self.inner.borrow().target.as_ref().is_some_and(|t| t.break_on_thread_exit())
     }
     pub fn registers(&self) -> Result<Vec<RegRow>> {
         self.inner.borrow().reg_rows()
@@ -2796,6 +2805,16 @@ impl Inner {
                 let info = self.make_stop(StopReason::NewThread { tid: raw.tid }, rip);
                 self.last = Some(info.clone());
                 self.log_line(format!("new thread {} at {rip:#x}", raw.tid));
+                return Ok(Some(info));
+            }
+            RawKind::ThreadExit { code } => {
+                self.source_left = 0;
+                self.capture()?;
+                self.refresh_stop();
+                let rip = self.rip().unwrap_or(0);
+                let info = self.make_stop(StopReason::ThreadExit { tid: raw.tid, code }, rip);
+                self.last = Some(info.clone());
+                self.log_line(format!("thread exit {} ({code}) at {rip:#x}", raw.tid));
                 return Ok(Some(info));
             }
             RawKind::Fork => {
@@ -7327,6 +7346,7 @@ fn reason_text(reason: &StopReason) -> String {
         StopReason::Exit { code } => format!("exit {code}"),
         StopReason::Exec => "exec".into(),
         StopReason::NewThread { tid } => format!("new thread {tid}"),
+        StopReason::ThreadExit { tid, code } => format!("thread exit {tid} ({code})"),
         StopReason::NewModule { name } => format!("new module {name}"),
         StopReason::Unload { name } => format!("unmapped {name}"),
         StopReason::Init { addr } => format!("init_array {addr:#x}"),

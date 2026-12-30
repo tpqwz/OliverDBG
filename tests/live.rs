@@ -1391,6 +1391,71 @@ fn threadbreak_stops_on_the_worker() {
 }
 
 #[test]
+fn threadexit_stops_when_a_worker_exits() {
+    let dbg = fresh();
+    let launched = dbg.launch(&plugin("threads"), &[]).expect("launch");
+    let _bomb = Bomb::arm(launched.pid);
+    let main_tid = launched.tid;
+    dbg.set_blocking(true);
+    assert_eq!(dbg.command("threadexit").expect("query"), "threadexit off");
+    dbg.command("threadexit on").expect("on");
+    let text = dbg.command("g").expect("run");
+    let stop = dbg.stop().expect("stop");
+    let StopReason::ThreadExit { tid, code } = stop.reason else {
+        panic!("expected a thread-exit stop, got {:?} ({text})", stop.reason);
+    };
+    assert_ne!(tid, main_tid, "{text}");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("thread exit"), "{text}");
+    assert!(text.contains(&format!("{tid}")), "{text}");
+    assert!(
+        dbg.threads().iter().any(|thread| thread.tid == tid),
+        "exiting thread {tid} left the list before it finished"
+    );
+    let done = dbg.symbol("done").expect("done");
+    dbg.command(&format!("bp {done:x}")).expect("bp");
+    let mut exits = 1;
+    let mut reached = false;
+    for _ in 0..40 {
+        let text = dbg.command("g").expect("continue");
+        let stop = dbg.stop().expect("stop");
+        if matches!(stop.reason, StopReason::ThreadExit { .. }) {
+            exits += 1;
+            continue;
+        }
+        assert_eq!(stop.rip, done, "{text} {:?}", stop.reason);
+        reached = true;
+        break;
+    }
+    assert!(reached, "did not reach done after {exits} thread-exit stops");
+    assert!(exits >= 2, "only {exits} thread-exit stops");
+    assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
+    dbg.command("bc *").expect("clear");
+    let text = dbg.command("g").expect("process exit");
+    let stop = dbg.stop().expect("exit stop");
+    assert!(
+        matches!(stop.reason, StopReason::Exit { code: 0 }),
+        "last thread became a thread-exit stop: {text} {:?}",
+        stop.reason
+    );
+}
+
+#[test]
+fn threadexit_off_runs_past_a_worker_exit() {
+    let dbg = fresh();
+    let launched = dbg.launch(&plugin("threads"), &[]).expect("launch");
+    let _bomb = Bomb::arm(launched.pid);
+    dbg.set_blocking(true);
+    let done = dbg.symbol("done").expect("done");
+    dbg.command(&format!("bp {done:x}")).expect("bp");
+    let text = dbg.command("g").expect("run");
+    let stop = dbg.stop().expect("stop");
+    assert_eq!(stop.rip, done, "{text} {:?}", stop.reason);
+    assert!(!matches!(stop.reason, StopReason::ThreadExit { .. }), "{text}");
+    assert_eq!(u32_at(&dbg, dbg.symbol("counter").expect("counter")), 20);
+}
+
+#[test]
 fn animate_into_records_each_step() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
