@@ -54,6 +54,10 @@ fn gotcall() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("gotcall")
 }
 
+fn heapblocks() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("heapblocks")
+}
+
 /// Extend `path` so its size is past 64 MiB. Trailing bytes stay unread by the ELF parser.
 fn pad_past_64_mib(path: &std::path::Path) {
     let file = std::fs::OpenOptions::new()
@@ -845,9 +849,61 @@ fn heap_lists_the_allocation_and_covers_the_request() {
         .lines()
         .find(|line| line.contains(&format!("{user:#x}")))
         .unwrap_or_else(|| panic!("no chunk for {user:#x}\n{text}"));
-    let size_hex = line.split("size ").nth(1).unwrap_or_else(|| panic!("{line}")).trim();
+    let size_hex = line
+        .split("size ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{line}"))
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("{line}"));
     let size = u64::from_str_radix(size_hex.trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("{line}"));
     assert!(size >= 1000, "{line}");
+    assert!(line.contains(" used"), "{line}");
+}
+
+fn heap_user(dbg: &Debugger, name: &str) -> u64 {
+    let slot = dbg.symbol(name).unwrap_or_else(|_| panic!("{name}"));
+    u64::from_le_bytes(dbg.read_mem(slot, 8).expect(name).try_into().unwrap())
+}
+
+fn heap_line<'a>(text: &'a str, user: u64) -> &'a str {
+    text.lines()
+        .find(|line| line.starts_with(&format!("chunk {user:#x} ")))
+        .unwrap_or_else(|| panic!("no chunk for {user:#x}\n{text}"))
+}
+
+#[test]
+fn heap_lists_free_mmap_arena_and_more_than_400_chunks() {
+    let dbg = fresh();
+    let stop = dbg.launch(&heapblocks(), &[]).expect("launch heapblocks");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    let after = dbg.symbol("after_blocks").expect("after_blocks");
+    dbg.command(&format!("bp {after:x}")).expect("bp");
+    let stop = dbg.command("g").expect("run");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    let kept = heap_user(&dbg, "kept");
+    let freed = heap_user(&dbg, "freed");
+    let large = heap_user(&dbg, "large");
+    let thread_block = heap_user(&dbg, "thread_block");
+    assert_ne!(kept, 0);
+    assert_ne!(freed, 0);
+    assert_ne!(large, 0);
+    assert_ne!(thread_block, 0);
+    let text = dbg.command("heap").expect("heap");
+    let kept_line = heap_line(&text, kept);
+    assert!(kept_line.contains(" used"), "{kept_line}");
+    assert!(!kept_line.contains(" mmap"), "{kept_line}");
+    let freed_line = heap_line(&text, freed);
+    assert!(freed_line.contains(" free"), "{freed_line}\n{text}");
+    let large_line = heap_line(&text, large);
+    assert!(large_line.contains(" mmap"), "{large_line}");
+    assert!(large_line.contains(" used"), "{large_line}");
+    let thread_line = heap_line(&text, thread_block);
+    assert!(thread_line.contains(" arena"), "{thread_line}\n{text}");
+    let chunks = text.lines().filter(|line| line.starts_with("chunk ")).count();
+    assert!(chunks > 400, "{chunks} chunks\n{text}");
+    assert!(text.lines().any(|line| line.ends_with(" top") || line.contains(" top")), "{text}");
 }
 
 #[test]

@@ -7,6 +7,7 @@ pub mod debugger;
 pub mod decomp;
 pub mod disasm;
 pub mod error;
+pub mod heap;
 pub mod history;
 pub mod libsig;
 pub mod lua;
