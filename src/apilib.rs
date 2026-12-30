@@ -1,5 +1,5 @@
-//! Argument names for calls into well-known C library functions.
-//! The comment is the prototype, not a decoded argument value.
+//! Prototypes for calls into well-known C library functions.
+//! The table is names only. A stopped call fills in live argument values elsewhere.
 
 const APIS: &[(&str, &str)] = &[
     ("_exit", "_exit(status)"),
@@ -97,6 +97,49 @@ pub fn prototype(name: &str) -> Option<&'static str> {
     APIS.binary_search_by_key(&base, |row| row.0).ok().map(|i| APIS[i].1)
 }
 
+/// Named arguments of a known prototype, and whether the list ends in `...`.
+pub fn arguments(name: &str) -> Option<(Vec<&'static str>, bool)> {
+    let proto = prototype(name)?;
+    let open = proto.find('(')?;
+    let close = proto.rfind(')')?;
+    let inside = proto[open + 1..close].trim();
+    if inside.is_empty() {
+        return Some((Vec::new(), false));
+    }
+    let mut names = Vec::new();
+    let mut variadic = false;
+    for part in inside.split(',') {
+        let part = part.trim();
+        if part == "..." {
+            variadic = true;
+        } else if !part.is_empty() {
+            names.push(part);
+        }
+    }
+    Some((names, variadic))
+}
+
+/// `usleep(usec=0x4e20)`. `values` is one integer per named argument, in order.
+pub fn decoded(name: &str, values: &[u64]) -> Option<String> {
+    let proto = prototype(name)?;
+    let (args, variadic) = arguments(name)?;
+    if args.is_empty() && !variadic {
+        return Some(proto.to_string());
+    }
+    if values.len() < args.len() {
+        return None;
+    }
+    let base = proto.split('(').next()?;
+    let mut parts = Vec::new();
+    for (arg, value) in args.iter().zip(values.iter()) {
+        parts.push(format!("{arg}={value:#x}"));
+    }
+    if variadic {
+        parts.push("...".into());
+    }
+    Some(format!("{base}({})", parts.join(", ")))
+}
+
 fn api_base(name: &str) -> &str {
     let name = name.rsplit('/').next().unwrap_or(name);
     let name = name.strip_suffix("@plt").unwrap_or(name);
@@ -116,6 +159,25 @@ mod tests {
         );
         assert_eq!(prototype("usleep+0x4"), None);
         assert!(prototype("not_a_libc_function").is_none());
+    }
+
+    #[test]
+    fn decoded_call_names_each_live_value() {
+        assert_eq!(
+            decoded("usleep@plt", &[0x4e20]).as_deref(),
+            Some("usleep(usec=0x4e20)")
+        );
+        assert_eq!(
+            decoded("write", &[1, 0x1000, 4]).as_deref(),
+            Some("write(fd=0x1, buf=0x1000, count=0x4)")
+        );
+        assert_eq!(decoded("fork", &[]).as_deref(), Some("fork()"));
+        assert_eq!(
+            decoded("printf", &[0x2000]).as_deref(),
+            Some("printf(fmt=0x2000, ...)")
+        );
+        assert!(decoded("usleep", &[]).is_none());
+        assert!(decoded("not_a_libc_function", &[1]).is_none());
     }
 
     #[test]

@@ -1569,6 +1569,45 @@ fn call_to_usleep_shows_its_argument() {
 }
 
 #[test]
+fn stopped_call_shows_decoded_argument_values() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let call = dbg
+        .disasm(main, 160)
+        .expect("disasm")
+        .into_iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("usleep call");
+    assert!(call.comment.contains("usleep(usec)"), "{:?}", call.comment);
+    assert!(!call.comment.contains("usec="), "{:?}", call.comment);
+    let stop = run_until(&dbg, call.addr);
+    assert_eq!(stop.rip, call.addr);
+    let row = dbg.disasm(call.addr, 1).expect("at call").remove(0);
+    assert!(row.comment.contains("usleep(usec=0x4e20)"), "{:?}", row.comment);
+    let text = dbg.command("explain").expect("explain");
+    assert!(text.contains("usleep(usec=0x4e20)"), "{text}");
+
+    // An indirect call at this stop uses the resolved target. Away from the
+    // instruction the register is not that call's target, so the comment stays
+    // the name-only fallback.
+    let target = call.branch.expect("usleep target");
+    let page = dbg.map_alloc(0x1000).expect("page");
+    dbg.command(&format!("asm {page:x} call rax")).expect("asm");
+    let away = dbg.disasm(page, 1).expect("away");
+    assert!(away[0].comment.contains("Arg1"), "{:?}", away[0].comment);
+    dbg.set_reg("rax", target).expect("rax");
+    dbg.set_reg("rdi", 0x4e20).expect("rdi");
+    dbg.set_reg("rip", page).expect("rip");
+    let indirect = dbg.disasm(page, 1).expect("indirect");
+    assert!(
+        indirect[0].comment.contains("usleep(usec=0x4e20)"),
+        "{:?}",
+        indirect[0].comment
+    );
+}
+
+#[test]
 fn graph_of_parent_names_the_call_to_leaf() {
     let (dbg, _bomb) = launched();
     let parent = dbg.symbol("parent").expect("parent");
