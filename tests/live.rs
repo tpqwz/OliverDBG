@@ -1443,6 +1443,113 @@ fn fork_follow_applies_registers_and_memory_to_the_child() {
     assert_eq!(proc_u32(parent, box_addr), before, "write_mem changed the parent");
 }
 
+#[test]
+fn vfork_follow_stops_in_the_child_and_does_not_list_it_as_a_thread() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let parent = dbg.pid().expect("parent");
+    dbg.command("forkfollow on").expect("forkfollow");
+    let start = dbg.symbol("do_vfork").expect("do_vfork");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork");
+    let child = dbg.pid().expect("child");
+    assert_ne!(child, parent, "{stop}");
+    assert!(stop.contains("fork child"), "{stop}");
+    assert!(!stop.contains("new thread"), "{stop}");
+    let rax = dbg.registers().expect("regs").into_iter().find(|row| row.name == "rax").expect("rax").value;
+    assert_eq!(rax, 0, "child rax at the vfork stop");
+    let threads = dbg.command("threads").expect("threads");
+    assert!(threads.contains(&child.to_string()), "{threads}");
+    assert!(!threads.contains(&parent.to_string()), "parent listed as a thread of the child: {threads}");
+    dbg.command("set rax 42").expect("set rax");
+    let mut parent_regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGS, parent, 0, &mut parent_regs) };
+    assert_eq!(rc, 0, "parent getregs: {}", std::io::Error::last_os_error());
+    assert_ne!(parent_regs.rax, 0x42, "set rax wrote the parent");
+}
+
+#[test]
+fn vfork_child_is_collected_and_is_not_a_new_thread() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let parent = dbg.pid().expect("parent");
+    dbg.command("children on").expect("children");
+    let start = dbg.symbol("do_vfork").expect("do_vfork");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork");
+    assert_eq!(dbg.pid(), Some(parent), "children on switched away from the parent: {stop}");
+    let list = dbg.command("children").expect("list");
+    assert!(list.contains("child 1"), "{list}");
+    let threads = dbg.command("threads").expect("threads");
+    let child: i32 = list
+        .lines()
+        .find_map(|line| line.split_whitespace().nth(2)?.parse().ok())
+        .expect("child pid");
+    assert!(!threads.lines().any(|line| line.contains(&child.to_string())), "vfork child listed as a thread: {threads}");
+
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("threadbreak on").expect("threadbreak");
+    let start = dbg.symbol("vfork_exit").expect("vfork_exit");
+    let pause = dbg
+        .disasm(start, 16)
+        .expect("disasm")
+        .into_iter()
+        .find(|row| row.text.starts_with("pause"))
+        .expect("parent pause")
+        .addr;
+    dbg.command(&format!("bp {pause:x}")).expect("bp pause");
+    dbg.command(&format!("set rip {start:x}")).expect("rip");
+    let stop = dbg.command("g").expect("vfork exit");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert!(!stop.contains("new thread"), "{stop}");
+    let log = dbg.log().join("\n");
+    assert!(log.contains("vfork child"), "{log}");
+    assert!(
+        !log.lines().any(|line| line.contains("vfork") && line.contains("created")),
+        "{log}"
+    );
+}
+
+#[test]
+fn exec_rebases_breakpoints_onto_the_new_image() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    let exec = dbg.symbol("do_exec_self").expect("do_exec_self");
+    dbg.command(&format!("set rip {exec:x}")).expect("rip");
+    let stop = dbg.command("g").expect("exec");
+    assert!(stop.contains("exec"), "{stop}");
+    let again = dbg.symbol("hit").expect("hit after exec");
+    let listed = dbg.command("bl").expect("bl");
+    assert!(listed.contains(&format!("{again:#x}")), "breakpoint was not moved to the new load: {listed}");
+    if again != hit {
+        assert!(!listed.contains(&format!("{hit:#x}")), "old breakpoint address stayed: {listed}");
+    }
+    let stop = dbg.command("g").expect("run to hit");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert_eq!(dbg.stop().expect("stop").rip, again);
+
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    let hit = dbg.symbol("hit").expect("hit");
+    dbg.command(&format!("bp {hit:x}")).expect("bp hit");
+    let exec = dbg.symbol("do_exec_after").expect("do_exec_after");
+    dbg.command(&format!("set rip {exec:x}")).expect("rip");
+    let stop = dbg.command("g").expect("exec after");
+    assert!(stop.contains("exec"), "{stop}");
+    let listed = dbg.command("bl").expect("bl");
+    assert!(!listed.contains(&format!("{hit:#x}")), "old image breakpoint stayed: {listed}");
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains("/after"), "{maps}");
+    let after = dbg.symbol("after_hit").expect("after_hit");
+    dbg.command(&format!("bp {after:x}")).expect("bp after");
+    let stop = dbg.command("g").expect("after");
+    assert!(stop.contains("breakpoint"), "{stop}");
+    assert_eq!(dbg.stop().expect("stop").rip, after);
+}
+
 fn proc_u32(pid: i32, addr: u64) -> u32 {
     use std::os::unix::fs::FileExt;
     let file = std::fs::File::open(format!("/proc/{pid}/mem")).expect("parent mem");

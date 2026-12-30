@@ -92,7 +92,7 @@ pub enum StopReason {
     Unload { name: String },
     /// A module constructor from `.init_array`. `addr` is that function.
     Init { addr: u64 },
-    /// Stopped in the child after `fork`. Later register and memory commands use the child.
+    /// Stopped in the child after `fork` or `vfork`. Later register and memory commands use the child.
     Fork,
 }
 
@@ -1867,6 +1867,53 @@ impl Inner {
         Ok(info)
     }
 
+    /// The image was replaced. Old breakpoint addresses are not in the new
+    /// maps, so save them as module offsets from the maps of the last stop,
+    /// drop the armed bytes without writing them back, then apply what the
+    /// new image still contains.
+    fn rebase_after_exec(&mut self) -> Result<()> {
+        let session = self.user_session();
+        self.bps.clear();
+        self.until = None;
+        self.rearm_after_step = None;
+        self.loader_brk = None;
+        self.init_brks.clear();
+        self.init_wait.clear();
+        self.guards.clear();
+        self.patches.clear();
+        self.freezes.clear();
+        self.pending_module = None;
+        self.pending_unload = None;
+        self.known_mods.clear();
+        self.labels.clear();
+        self.label_names.clear();
+        self.comments.clear();
+        self.bookmarks.clear();
+        self.pending_bps = session.breakpoints;
+        self.maps.clear();
+        self.modules.clear();
+        self.capture()?;
+        self.refresh()?;
+        for (loc, name) in session.labels {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, &loc) {
+                self.set_label(addr, &name);
+            }
+        }
+        for (loc, text) in session.comments {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, &loc) {
+                self.comments.insert(addr, text);
+            }
+        }
+        self.apply_bookmarks(&session.bookmarks);
+        self.sync_hw()?;
+        self.sync_pages()?;
+        if self.mod_break {
+            self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+            let _ = self.arm_loader_hook();
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self) -> Result<()> {
         let maps = self.tgt()?.maps()?;
         if maps == self.maps {
@@ -2601,7 +2648,7 @@ impl Inner {
             if target.all_stopped() {
                 break;
             }
-            for tid in target.thread_ids() {
+            for tid in target.traced_ids() {
                 // A single step ends by itself. Interrupt one only when it
                 // looks blocked, as in a syscall that waits.
                 if !target.is_stepping(tid) || round >= 100 {
@@ -2620,7 +2667,7 @@ impl Inner {
             }
         }
         let target = self.target.as_mut().unwrap();
-        let tids = target.thread_ids();
+        let tids = target.traced_ids();
         if tids.is_empty() || !target.all_stopped() {
             return;
         }
@@ -2739,7 +2786,7 @@ impl Inner {
     }
 
     fn settle(&mut self, primary: i32) -> Result<()> {
-        let tids = self.tgt()?.thread_ids();
+        let tids = self.tgt()?.traced_ids();
         for tid in tids {
             if tid != primary && self.target.as_ref().unwrap().is_running(tid) {
                 let _ = self.tgt()?.interrupt_one(tid);
@@ -2798,11 +2845,15 @@ impl Inner {
             }
             RawKind::Exec => {
                 self.source_left = 0;
-                self.capture()?;
-                self.refresh()?;
+                if self.tgt()?.is_foreign(raw.tid) || raw.tid != self.tgt()?.pid() {
+                    self.tgt()?.focus_child(raw.tid)?;
+                }
+                self.tgt()?.note_exec(raw.tid)?;
+                self.rebase_after_exec()?;
                 let rip = self.rip().unwrap_or(0);
                 let info = self.make_stop(StopReason::Exec, rip);
                 self.last = Some(info.clone());
+                self.log_line(format!("exec at {rip:#x}"));
                 return Ok(Some(info));
             }
             RawKind::Interrupt => {
@@ -3323,7 +3374,7 @@ impl Inner {
             return Err(err("process is not running"));
         }
         self.pause_requested = true;
-        let tids = self.tgt()?.thread_ids();
+        let tids = self.tgt()?.traced_ids();
         for tid in tids {
             let _ = self.tgt()?.interrupt_one(tid);
         }
@@ -3370,7 +3421,7 @@ impl Inner {
     fn stop_for_edit(&mut self) -> Result<(Vec<i32>, Option<RawStop>)> {
         let resume: Vec<i32> = self
             .tgt()?
-            .thread_ids()
+            .traced_ids()
             .into_iter()
             .filter(|tid| self.target.as_ref().is_some_and(|t| t.is_running(*tid)))
             .collect();
@@ -3379,7 +3430,7 @@ impl Inner {
             if self.target.as_ref().is_some_and(|t| t.all_stopped()) {
                 break;
             }
-            let tids = self.tgt()?.thread_ids();
+            let tids = self.tgt()?.traced_ids();
             for tid in tids {
                 if self.target.as_ref().is_some_and(|t| t.is_running(tid)) {
                     let _ = self.tgt()?.interrupt_one(tid);
@@ -3427,7 +3478,7 @@ impl Inner {
             let known = self
                 .target
                 .as_ref()
-                .is_some_and(|t| t.thread_ids().contains(tid) && !t.is_running(*tid));
+                .is_some_and(|t| t.traced_ids().contains(tid) && !t.is_running(*tid));
             if known {
                 self.tgt()?.cont_only(*tid)?;
             }

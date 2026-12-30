@@ -18,6 +18,8 @@ impl Target {
     pub fn current(&self) -> i32 { 0 }
     pub fn set_current(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn thread_ids(&self) -> Vec<i32> { Vec::new() }
+    pub fn traced_ids(&self) -> Vec<i32> { Vec::new() }
+    pub fn is_foreign(&self, _tid: i32) -> bool { false }
     pub fn is_running(&self, _tid: i32) -> bool { false }
     pub fn all_stopped(&self) -> bool { true }
     pub fn read_mem(&self, _addr: u64, _buf: &mut [u8]) -> Result<()> { Err(err("no process")) }
@@ -49,6 +51,8 @@ impl Target {
     pub fn children(&self) -> Vec<i32> { Vec::new() }
     pub fn select_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
     pub fn focus_child(&mut self, _child: i32) -> Result<()> { Err(err("no process")) }
+    pub fn reopen_mem(&mut self) -> Result<()> { Err(err("no process")) }
+    pub fn note_exec(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn break_on_thread(&self) -> bool { false }
     pub fn break_on_thread_exit(&self) -> bool { false }
     pub fn detach(self) -> Result<()> { Ok(()) }
