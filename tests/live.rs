@@ -5717,3 +5717,66 @@ fn cascades_lists_the_loop_compare_chain() {
     let report = dbg.command("analyze").expect("analyze again");
     assert!(report.contains("cascade cases"), "{report}");
 }
+
+#[test]
+fn loops_lists_nested_counted_loops() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let nest = dbg.symbol("nest_loops").expect("nest_loops");
+    let spin = dbg.symbol("spin_back").expect("spin");
+    let forks = dbg.symbol("two_forks").expect("two_forks");
+    run_until(&dbg, main);
+    let listed = dbg.command("loops").expect("loops");
+    assert_ne!(listed, "no loops", "{listed}");
+    let nest_rows: Vec<&str> = listed.lines().filter(|line| line.contains("nest_loops")).collect();
+    assert!(nest_rows.len() >= 2, "{listed}");
+    let inner = nest_rows
+        .iter()
+        .find(|line| line.contains("depth 2"))
+        .unwrap_or_else(|| panic!("no depth 2 nest_loops row in {listed}"));
+    let outer = nest_rows
+        .iter()
+        .find(|line| line.contains("depth 1"))
+        .unwrap_or_else(|| panic!("no depth 1 nest_loops row in {listed}"));
+    assert!(inner.contains("+1") || inner.contains("+0x1"), "{inner}");
+    assert!(outer.contains("+2") || outer.contains("+0x2"), "{outer}");
+    let start = u64::from_str_radix(inner.split_whitespace().next().unwrap().trim_start_matches("0x"), 16).expect("start");
+    assert!(start >= nest, "start {start:#x} nest {nest:#x} {inner}");
+    assert!(
+        dbg.listed_rows().iter().any(|item| item.addr == start),
+        "loop rows missed a follow address: {:?}",
+        dbg.listed_rows()
+    );
+    let filtered = dbg.command("loops nest_loops").expect("filter");
+    assert!(filtered.contains("nest_loops"), "{filtered}");
+    assert_eq!(dbg.command("loops missing-loop").expect("missing"), "no loops");
+    let spin_listed = dbg.command("loops spin_back").expect("spin loops");
+    assert!(spin_listed.contains("spin_back"), "{spin_listed}");
+    assert!(spin_listed.contains("depth 1"), "{spin_listed}");
+    let spin_row = dbg
+        .loop_rows()
+        .into_iter()
+        .find(|item| item.addr >= spin && item.name.contains("spin_back"))
+        .expect("spin_back loop");
+    assert_eq!(spin_row.depth, 1, "{spin_row:?}");
+    let forks_listed = dbg.command("loops two_forks").expect("two_forks");
+    assert!(forks_listed.contains("two_forks"), "{forks_listed}");
+    let fork_row = dbg
+        .loop_rows()
+        .into_iter()
+        .find(|item| item.addr >= forks && item.name.contains("two_forks"))
+        .expect("two_forks loop");
+    let back = dbg.disasm(fork_row.end, 1).expect("fork latch").remove(0);
+    assert!(back.text.to_ascii_lowercase().contains("jmp"), "{:?}", back.text);
+    dbg.command("loops").expect("loops again");
+    let marked = dbg.disasm(nest, 16).expect("nest listing");
+    assert!(
+        marked.iter().any(|row| row.gutter.chars().all(|c| c.is_ascii_digit()) && !row.gutter.is_empty()),
+        "{marked:?}"
+    );
+    let report = dbg.command("analyze").expect("analyze");
+    assert!(report.contains(" loops"), "{report}");
+    let stored = dbg.loop_rows();
+    assert!(stored.iter().any(|item| item.depth == 2 && item.name.contains("nest_loops")), "{stored:?}");
+}

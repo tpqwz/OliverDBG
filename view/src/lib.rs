@@ -636,6 +636,16 @@ struct Cascade {
 }
 
 #[derive(Deserialize)]
+struct LoopItem {
+    addr: u64,
+    name: String,
+    end: u64,
+    depth: u32,
+    #[serde(default)]
+    var: String,
+}
+
+#[derive(Deserialize)]
 struct Map {
     start: u64,
     end: u64,
@@ -823,6 +833,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         "comments" => scroll(api, "comments", false, 0.0, comments_body),
         "switches" => scroll(api, "switches", false, 0.0, switches_body),
         "cascades" => scroll(api, "cascades", false, 0.0, cascades_body),
+        "loops" => scroll(api, "loops", false, 0.0, loops_body),
         "references" => scroll(api, "references", false, 0.0, refs_body),
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
@@ -914,6 +925,7 @@ extern "C" fn disasm_lines(api: *const ViewApi) {
             "back" => "<",
             "forward" => ">",
             "loop" => "L",
+            depth if depth.len() == 1 && depth.as_bytes()[0].is_ascii_digit() => depth,
             _ => " ",
         };
         let selected = sel == Some(row.addr);
@@ -1373,6 +1385,31 @@ extern "C" fn cascades_body(api: *const ViewApi) {
             format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases)
         };
         let shown = format!("{line}##cas-{:x}", row.addr);
+        if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
+            follow_addr(api, row.addr);
+        }
+    }
+}
+
+extern "C" fn loops_body(api: *const ViewApi) {
+    let Ok(rows) = list::<LoopItem>(api, "loops") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no loops", DIM);
+        return;
+    }
+    for row in rows {
+        let mut line = if row.name.is_empty() {
+            format!("{:#x}  {:#x}  depth {}", row.addr, row.end, row.depth)
+        } else {
+            format!("{:#x}  {}  {:#x}  depth {}", row.addr, row.name, row.end, row.depth)
+        };
+        if !row.var.is_empty() {
+            line.push_str("  ");
+            line.push_str(&row.var);
+        }
+        let shown = format!("{line}##loop-{:x}", row.addr);
         if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
             follow_addr(api, row.addr);
         }
@@ -1929,6 +1966,7 @@ mod tests {
         comments: String,
         switches: String,
         cascades: String,
+        loops: String,
     }
 
     thread_local! {
@@ -1958,6 +1996,7 @@ mod tests {
             comments: String::new(),
             switches: String::new(),
             cascades: String::new(),
+            loops: String::new(),
         });
     }
 
@@ -2004,7 +2043,8 @@ mod tests {
                         || text.contains("##srcfile-")
                         || text.contains("##cmt-")
                         || text.contains("##sw-")
-                        || text.contains("##cas-")),
+                        || text.contains("##cas-")
+                        || text.contains("##loop-")),
             )
         })
     }
@@ -2077,6 +2117,13 @@ mod tests {
             }
         } else if what == "cascades" {
             let custom = FIELD.with(|field| field.borrow().cascades.clone());
+            if custom.is_empty() {
+                "[]".into()
+            } else {
+                custom
+            }
+        } else if what == "loops" {
+            let custom = FIELD.with(|field| field.borrow().loops.clone());
             if custom.is_empty() {
                 "[]".into()
             } else {
@@ -2225,6 +2272,7 @@ mod tests {
             "comments",
             "switches",
             "cascades",
+            "loops",
             "references",
             "maps",
             "threads",
@@ -2697,6 +2745,31 @@ mod tests {
             assert!(sim.queries.iter().any(|what| what == "cascades"), "{:?}", sim.queries);
             sim.click = false;
             sim.cascades.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn loop_row_click_follows_the_start() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.loops = r#"[{"addr":28672,"name":"nest_loops+0x2","end":28690,"depth":1,"var":"rcx +2"}]"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("loops").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(28672));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("7000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("7000"));
+            assert!(sim.queries.iter().any(|what| what == "loops"), "{:?}", sim.queries);
+            sim.click = false;
+            sim.loops.clear();
             sim.texts.clear();
             sim.nums.clear();
         });

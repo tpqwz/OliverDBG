@@ -154,7 +154,7 @@ pub struct InsnView {
     pub bookmark: bool,
     /// call, jump, const, breakpoint, patched, or plain.
     pub class: String,
-    /// back, forward, loop, or empty. The gutter draws this.
+    /// back, forward, loop, a nesting depth, or empty. The gutter draws this.
     pub gutter: String,
 }
 
@@ -352,6 +352,8 @@ struct Inner {
     switches: Vec<disasm::Switch>,
     /// Cascaded comparisons found by `analyze` or `cascades`. Cleared when the process changes.
     cascades: Vec<disasm::Cascade>,
+    /// Loops found by `analyze` or `loops`. Cleared when the process changes.
+    loops: Vec<disasm::FoundLoop>,
     watches: Vec<String>,
     hits: Vec<Hit>,
     scan_ty: Option<ValueType>,
@@ -479,6 +481,17 @@ pub struct CascadeRow {
     pub name: String,
     pub cases: Vec<(u64, u64)>,
     pub default_target: Option<u64>,
+}
+
+/// One loop. The loops list and the loops tab both use this.
+#[derive(Clone, Debug)]
+pub struct LoopRow {
+    pub addr: u64,
+    pub name: String,
+    pub end: u64,
+    pub depth: u32,
+    pub parent: Option<u64>,
+    pub var: String,
 }
 
 struct LastFind {
@@ -1326,6 +1339,16 @@ impl Debugger {
     pub fn cascade_rows(&self) -> Vec<CascadeRow> {
         self.inner.borrow().cascade_rows("")
     }
+    /// Rescan executable mappings and list loops. `filter` keeps a row whose name, end, depth, or variable contains that text.
+    pub fn loops_text(&self, filter: &str) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.loops = inner.scan_loops();
+        Ok(inner.loops_text(filter))
+    }
+    pub fn loop_rows(&self) -> Vec<LoopRow> {
+        self.inner.borrow().loop_rows("")
+    }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
         self.inner
             .borrow_mut()
@@ -1827,6 +1850,7 @@ impl Inner {
             comments: HashMap::new(),
             switches: Vec::new(),
             cascades: Vec::new(),
+            loops: Vec::new(),
             watches: Vec::new(),
             hits: Vec::new(),
             scan_ty: None,
@@ -2073,6 +2097,7 @@ impl Inner {
         self.comments.clear();
         self.switches.clear();
         self.cascades.clear();
+        self.loops.clear();
         self.hits.clear();
         self.scan_ty = None;
         self.freezes.clear();
@@ -2213,6 +2238,7 @@ impl Inner {
         self.comments.clear();
         self.switches.clear();
         self.cascades.clear();
+        self.loops.clear();
         self.bookmarks.clear();
         self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
@@ -6242,11 +6268,13 @@ impl Inner {
                 });
                 let class = insn_class(d.flow, &d.text, self.bps.iter().any(|b| b.enabled && b.addr == d.addr), patched);
                 let gutter = if d.flow == Flow::Cond && d.target.is_some_and(|t| t < d.addr) {
-                    "loop"
+                    "loop".to_string()
                 } else if matches!(d.flow, Flow::Cond | Flow::Branch) {
-                    if d.target.is_some_and(|t| t < d.addr) { "back" } else { "forward" }
+                    if d.target.is_some_and(|t| t < d.addr) { "back".to_string() } else { "forward".to_string() }
+                } else if let Some(depth) = self.loop_depth_at(d.addr) {
+                    depth.min(9).to_string()
                 } else {
-                    ""
+                    String::new()
                 };
                 let source = symbols::source_line(&self.modules, d.addr).unwrap_or_default();
                 InsnView {
@@ -6265,7 +6293,7 @@ impl Inner {
                     proven: self.proven.contains_key(&d.addr),
                     bookmark: self.bookmarks.contains(&d.addr),
                     class: class.into(),
-                    gutter: gutter.into(),
+                    gutter,
                 }
             })
             .collect())
@@ -7682,6 +7710,116 @@ impl Inner {
         rows
     }
 
+    fn loop_depth_at(&self, addr: u64) -> Option<u32> {
+        self.loops
+            .iter()
+            .filter(|item| addr >= item.start && addr <= item.end)
+            .map(|item| item.depth)
+            .max()
+    }
+
+    fn procedure_starts_in(&self, region: &Region) -> Vec<u64> {
+        let mut starts = Vec::new();
+        for module in &self.modules {
+            for sym in &module.symbols {
+                if sym.func && region.contains(sym.addr) {
+                    starts.push(sym.addr);
+                }
+            }
+        }
+        for addr in &self.funcs {
+            if region.contains(*addr) {
+                starts.push(*addr);
+            }
+        }
+        starts
+    }
+
+    fn scan_loops(&self) -> Vec<disasm::FoundLoop> {
+        let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
+        let mut found = Vec::new();
+        for region in &regions {
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if buf.is_empty() {
+                continue;
+            }
+            let starts = self.procedure_starts_in(region);
+            for item in disasm::loops(&buf, region.start, &starts) {
+                if self.executable(item.start) && self.executable(item.end) {
+                    found.push(item);
+                }
+            }
+        }
+        found.sort_by_key(|item| item.start);
+        found.dedup_by_key(|item| item.start);
+        found
+    }
+
+    fn loop_rows(&self, filter: &str) -> Vec<LoopRow> {
+        let needle = filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<LoopRow> = self
+            .loops
+            .iter()
+            .map(|item| LoopRow {
+                addr: item.start,
+                name: self.name_of(item.start),
+                end: item.end,
+                depth: item.depth,
+                parent: item.parent,
+                var: item
+                    .var
+                    .as_ref()
+                    .map(|var| format!("{} {:+}", var.loc, var.step))
+                    .unwrap_or_default(),
+            })
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let addr = format!("{:#x}", row.addr);
+                let end = format!("{:#x}", row.end);
+                let depth = format!("depth {}", row.depth);
+                row.name.to_ascii_lowercase().contains(&needle)
+                    || addr.contains(&needle)
+                    || end.contains(&needle)
+                    || depth.contains(&needle)
+                    || row.var.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+        rows.sort_by_key(|row| row.addr);
+        rows
+    }
+
+    fn loops_text(&self, filter: &str) -> String {
+        const CAP: usize = 256;
+        let rows = self.loop_rows(filter);
+        if rows.is_empty() {
+            return "no loops".into();
+        }
+        let shown = rows.len().min(CAP);
+        let mut lines: Vec<String> = rows
+            .iter()
+            .take(CAP)
+            .map(|row| {
+                let mut line = if row.name.is_empty() {
+                    format!("{:#x}  {:#x}  depth {}", row.addr, row.end, row.depth)
+                } else {
+                    format!("{:#x}  {}  {:#x}  depth {}", row.addr, row.name, row.end, row.depth)
+                };
+                if !row.var.is_empty() {
+                    line.push_str("  ");
+                    line.push_str(&row.var);
+                }
+                line
+            })
+            .collect();
+        if shown < rows.len() {
+            lines.push(format!("{shown} shown"));
+        }
+        lines.join("\n")
+    }
+
     fn cascades_text(&self, filter: &str) -> String {
         const CAP: usize = 256;
         let rows = self.cascade_rows(filter);
@@ -7935,6 +8073,7 @@ impl Inner {
         let mut cascade_cases = 0usize;
         self.switches.clear();
         self.cascades.clear();
+        self.loops.clear();
         for region in &regions {
             if insns >= MAX_ANALYZE_INSNS {
                 break;
@@ -7999,11 +8138,20 @@ impl Inner {
                 }
                 self.cascades.push(chain);
             }
+            let starts = self.procedure_starts_in(region);
+            for item in disasm::loops(&buf, region.start, &starts) {
+                if self.executable(item.start) && self.executable(item.end) {
+                    self.loops.push(item);
+                }
+            }
         }
         self.switches.sort_by_key(|table| table.at);
         self.switches.dedup_by_key(|table| table.at);
         self.cascades.sort_by_key(|chain| chain.at);
         self.cascades.dedup_by_key(|chain| chain.at);
+        self.loops.sort_by_key(|item| item.start);
+        self.loops.dedup_by_key(|item| item.start);
+        let loop_count = self.loops.len();
         for (target, froms) in saved_xrefs {
             for from in froms {
                 self.add_xref(target, from);
@@ -8047,7 +8195,7 @@ impl Inner {
             .collect::<Vec<_>>()
             .join(" ");
         let mut out = format!(
-            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, {cascade_cases} cascade cases, recursive {recursive}",
+            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, {cascade_cases} cascade cases, {loop_count} loops, recursive {recursive}",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
@@ -8434,6 +8582,7 @@ impl Inner {
         self.comments.clear();
         self.switches.clear();
         self.cascades.clear();
+        self.loops.clear();
         self.watches.clear();
         self.bookmarks.clear();
         self.pending_bps.clear();
@@ -9429,6 +9578,7 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("analysis.functions", "core"),
     ("analysis.switches", "core"),
     ("analysis.cascades", "core"),
+    ("analysis.loops", "core"),
     ("analysis.graph", "core"),
     ("analysis.api", "core"),
     ("trace", "core"),
