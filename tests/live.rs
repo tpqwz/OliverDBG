@@ -2877,3 +2877,68 @@ fn a_stop_applies_a_pending_breakpoint_in_a_new_library() {
         "pending libm breakpoint was not applied at {want:#x}: {armed:?}"
     );
 }
+
+#[test]
+fn first_pause_can_stop_at_main_or_run() {
+    let shown = fresh();
+    assert_eq!(shown.command("entrypause").expect("show"), "entrypause loader");
+
+    let main_dbg = fresh();
+    main_dbg.command("entrypause main").expect("main pause");
+    let launched = main_dbg
+        .command(&format!("launch {}", fixture().display()))
+        .expect("launch to main");
+    let _main_bomb = Bomb::arm(main_dbg.pid().expect("pid"));
+    let main = main_dbg.symbol("main").expect("main");
+    assert_eq!(main_dbg.stop().expect("stop").rip, main, "{launched}");
+    assert!(
+        main_dbg.breakpoints().iter().all(|bp| bp.addr != main),
+        "the one-shot main breakpoint stayed armed"
+    );
+    let restarted = main_dbg.command("restart").expect("restart");
+    let main_again = main_dbg.symbol("main").expect("main after restart");
+    assert_eq!(main_dbg.stop().expect("restart stop").rip, main_again, "{restarted}");
+
+    let stripped_dbg = fresh();
+    stripped_dbg.command("entrypause main").expect("main pause");
+    let err = stripped_dbg
+        .command(&format!("launch {}", stripped().display()))
+        .expect_err("stripped main");
+    assert!(err.to_string().contains("no main symbol"), "{err}");
+    if let Some(pid) = stripped_dbg.pid() {
+        let _bomb = Bomb::arm(pid);
+        stripped_dbg.command("kill").expect("kill stripped");
+    }
+
+    let run_dbg = fresh();
+    run_dbg.command("entrypause run").expect("run");
+    let running = run_dbg
+        .command(&format!("launch {}", fixture().display()))
+        .expect("launch and run");
+    let _run_bomb = Bomb::arm(run_dbg.pid().expect("run pid"));
+    assert_eq!(running, "running");
+    assert!(run_dbg.is_running(), "launch with no first pause stayed stopped");
+    let keep = run_dbg.symbol("keep_tag").expect("keep_tag");
+    let mut reached = false;
+    for _ in 0..100 {
+        let bytes = run_dbg.read_mem(keep, 8).unwrap_or_default();
+        if bytes.len() == 8 && u64::from_le_bytes(bytes.try_into().unwrap()) != 0 {
+            reached = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reached, "main did not run after a launch with no first pause");
+    run_dbg.command("pause").expect("pause");
+    let mut stopped = None;
+    for _ in 0..100 {
+        if let Some(stop) = run_dbg.poll().expect("poll") {
+            stopped = Some(stop);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stop = stopped.expect("pause stop");
+    assert!(!run_dbg.is_running(), "pause left the process running");
+    assert_ne!(stop.rip, 0, "pause reported no instruction pointer");
+}

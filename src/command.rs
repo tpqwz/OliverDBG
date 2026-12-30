@@ -40,7 +40,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "restart" => {
             let stop = dbg.restart()?;
-            Ok(fmt_stop(dbg, &stop))
+            Ok(fmt_launch(dbg, &stop))
         }
         "run" | "g" | "go" | "cont" => resume(dbg, Resume::Continue),
         "pause" | "break" => {
@@ -144,14 +144,9 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.dump_map(addr, Path::new(path))
         }
         "threads" => Ok(fmt_threads(dbg)),
-        "entrypause" => {
-            let on = match args.get(1).map(String::as_str) {
-                Some("on") => true,
-                Some("off") => false,
-                _ => return Err(err("entrypause on|off")),
-            };
-            dbg.set_entry_pause(on);
-            Ok(if on { "entrypause on".into() } else { "entrypause off".into() })
+        "entrypause" => match args.get(1).map(String::as_str) {
+            None => Ok(dbg.first_pause_name()),
+            Some(mode) => dbg.set_first_pause(mode),
         }
         "children" => match args.get(1).map(String::as_str) {
             Some("on") => {
@@ -740,7 +735,15 @@ fn cmd_launch(dbg: &Debugger, args: &[String]) -> Result<String> {
     let path = args.first().ok_or_else(|| err("launch <path> [args...]"))?;
     let rest = args.get(1..).unwrap_or(&[]).to_vec();
     let stop = dbg.launch(Path::new(path), &rest)?;
-    Ok(fmt_stop(dbg, &stop))
+    Ok(fmt_launch(dbg, &stop))
+}
+
+fn fmt_launch(dbg: &Debugger, stop: &StopInfo) -> String {
+    if dbg.is_running() {
+        "running".into()
+    } else {
+        fmt_stop(dbg, stop)
+    }
 }
 
 fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
@@ -1450,7 +1453,7 @@ locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 imports | exports        imported PLT names, and defined symbols of the executable
 mapdump <expr> <path>      write that mapping. the file matches a read of it
-entrypause on|off          launch stops at the executable entry
+entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 children [on|off]          keep fork children stopped and list them
 child <n>                  registers and memory then use that child
 lua <path>                 run a script. command() runs one debugger command
