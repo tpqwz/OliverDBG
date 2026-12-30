@@ -197,7 +197,10 @@ pub struct ThreadInfo {
     pub running: bool,
     pub current: bool,
     pub priority: i64,
+    pub nice: i64,
     pub suspended: bool,
+    pub held: bool,
+    pub name: String,
     pub fs_base: u64,
 }
 
@@ -781,6 +784,21 @@ impl Debugger {
     }
     pub fn only_thread(&self, tid: i32) -> Result<()> {
         self.inner.borrow_mut().only_thread(tid)
+    }
+    pub fn suspend_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().suspend_thread(tid)
+    }
+    pub fn resume_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().resume_thread(tid)
+    }
+    pub fn kill_thread(&self, tid: i32) -> Result<String> {
+        self.inner.borrow_mut().kill_thread(tid)
+    }
+    pub fn set_thread_priority(&self, tid: i32, nice: i32) -> Result<String> {
+        self.inner.borrow_mut().set_thread_priority(tid, nice)
+    }
+    pub fn thread_name(&self, tid: i32, name: Option<&str>) -> Result<String> {
+        self.inner.borrow_mut().thread_name(tid, name)
     }
     pub fn set_sig_act(&self, sig: i32, act: &str) -> Result<()> {
         self.inner.borrow_mut().set_sig_act(sig, act)
@@ -2043,6 +2061,7 @@ impl Inner {
         if self.running {
             return Err(err("already running"));
         }
+        self.check_thread_hold(how)?;
         self.apply_rf()?;
         self.sync_hw()?;
         self.source_left = 0;
@@ -2127,6 +2146,22 @@ impl Inner {
             regs.eflags |= 1 << 16;
             let copy = regs.clone();
             self.tgt()?.set_regs(&copy)?;
+        }
+        Ok(())
+    }
+
+    fn check_thread_hold(&self, how: Resume) -> Result<()> {
+        let target = self.target.as_ref().ok_or_else(|| err("no process"))?;
+        let current = target.current();
+        if target.is_held(current)
+            && !matches!(how, Resume::Continue | Resume::RunTo(_))
+        {
+            return Err(err(format!("thread {current} is suspended")));
+        }
+        if matches!(how, Resume::Continue | Resume::RunTo(_) | Resume::StepOver | Resume::StepOut)
+            && target.thread_ids().iter().all(|tid| target.is_held(*tid))
+        {
+            return Err(err("every thread is suspended"));
         }
         Ok(())
     }
@@ -3771,6 +3806,76 @@ impl Inner {
         self.tgt()?.cont_only(tid)?;
         self.log_line(format!("only thread {tid} is running"));
         Ok(())
+    }
+
+    fn need_stopped(&self) -> Result<()> {
+        if self.target.is_none() {
+            return Err(err("no process"));
+        }
+        if self.running {
+            return Err(err("pause before changing a thread"));
+        }
+        Ok(())
+    }
+
+    fn suspend_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        self.tgt()?.set_held(tid, true)?;
+        Ok(format!("suspended {tid}"))
+    }
+
+    fn resume_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        if !self.tgt()?.is_held(tid) {
+            return Err(err(format!("thread {tid} is not suspended")));
+        }
+        self.tgt()?.set_held(tid, false)?;
+        Ok(format!("resumed {tid}"))
+    }
+
+    fn kill_thread(&mut self, tid: i32) -> Result<String> {
+        self.need_stopped()?;
+        self.tgt()?.exit_thread(tid)?;
+        let current = self.tgt()?.current();
+        let _ = self.tgt()?.set_current(current);
+        self.capture()?;
+        Ok(format!("ended thread {tid}"))
+    }
+
+    fn set_thread_priority(&mut self, tid: i32, nice: i32) -> Result<String> {
+        if !(-20..=19).contains(&nice) {
+            return Err(err("priority is a nice value from -20 to 19"));
+        }
+        let pid = self.tgt()?.pid();
+        if !self.tgt()?.thread_ids().contains(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        // On Linux the tid is the id setpriority uses for one thread.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as u32, nice) };
+        if rc != 0 {
+            return Err(err(format!(
+                "setpriority {tid}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let now = task_nice(pid, tid);
+        Ok(format!("thread {tid} nice {now}"))
+    }
+
+    fn thread_name(&mut self, tid: i32, name: Option<&str>) -> Result<String> {
+        let pid = self.tgt()?.pid();
+        if !self.tgt()?.thread_ids().contains(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        if let Some(name) = name {
+            self.need_stopped()?;
+            let name = name.trim();
+            if name.is_empty() || name.len() > 15 || name.contains('\0') {
+                return Err(err("thread name is 1 to 15 bytes"));
+            }
+            self.tgt()?.set_comm(tid, name)?;
+        }
+        Ok(task_name(pid, tid))
     }
 
     fn set_sig_act(&mut self, sig: i32, act: &str) -> Result<()> {
@@ -6062,7 +6167,10 @@ impl Inner {
                     running,
                     current: tid == current,
                     priority: task_priority(pid, tid),
+                    nice: task_nice(pid, tid),
                     suspended: !running,
+                    held: target.is_held(tid),
+                    name: task_name(pid, tid),
                     fs_base: target.fs_base(tid).unwrap_or(0),
                 }
             })
@@ -7558,6 +7666,22 @@ fn task_priority(pid: i32, tid: i32) -> i64 {
         return 0;
     };
     rest.split_whitespace().nth(15).and_then(|word| word.parse().ok()).unwrap_or(0)
+}
+
+fn task_nice(pid: i32, tid: i32) -> i64 {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return 0;
+    };
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return 0;
+    };
+    rest.split_whitespace().nth(16).and_then(|word| word.parse().ok()).unwrap_or(0)
+}
+
+fn task_name(pid: i32, tid: i32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Addresses present in only one of the two trace texts. Each line is `only <addr>`.

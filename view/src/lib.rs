@@ -48,7 +48,10 @@ enum Line {
         tid: i32,
         running: bool,
         current: bool,
+        held: bool,
         priority: i64,
+        nice: i64,
+        name: String,
         fs_base: u64,
     },
     Watch {
@@ -567,7 +570,13 @@ struct Thr {
     running: bool,
     current: bool,
     #[serde(default)]
+    held: bool,
+    #[serde(default)]
     priority: i64,
+    #[serde(default)]
+    nice: i64,
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     fs_base: u64,
 }
@@ -1229,7 +1238,10 @@ extern "C" fn threads_body(api: *const ViewApi) {
                 tid: t.tid,
                 running: t.running,
                 current: t.current,
+                held: t.held,
                 priority: t.priority,
+                nice: t.nice,
+                name: t.name,
                 fs_base: t.fs_base,
             }
         });
@@ -1242,17 +1254,37 @@ extern "C" fn thread_line(api: *const ViewApi) {
         tid,
         running,
         current,
+        held,
         priority,
+        nice,
+        name,
         fs_base,
     } = LINE.with(|c| take_line(&c))
     else {
         return;
     };
     let mark = if current { "*" } else { " " };
-    let state = if running { "running" } else { "suspended" };
-    label(api, &format!("{mark}{tid} {state} priority {priority} fs {fs_base:#x}"), 0);
+    let state = if held {
+        "held"
+    } else if running {
+        "running"
+    } else {
+        "suspended"
+    };
+    label(
+        api,
+        &format!("{mark}{tid} {state} priority {priority} nice {nice} {name} fs {fs_base:#x}"),
+        0,
+    );
     if btn(api, "select", &format!("tid-{tid}")) {
         command(api, &format!("thread {tid}"));
+    }
+    if held {
+        if btn(api, "resume", &format!("resume-{tid}")) {
+            command(api, &format!("resume {tid}"));
+        }
+    } else if btn(api, "suspend", &format!("suspend-{tid}")) {
+        command(api, &format!("suspend {tid}"));
     }
 }
 

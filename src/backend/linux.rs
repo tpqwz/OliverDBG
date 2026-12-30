@@ -47,6 +47,8 @@ pub struct Target {
     extra: Vec<i32>,
     /// Fork and vfork children kept traced without treating them as threads of `pid`.
     foreign: HashMap<i32, bool>,
+    /// Threads the user suspended. `cont_all` leaves them stopped.
+    held: HashSet<i32>,
 }
 
 impl Target {
@@ -159,6 +161,7 @@ impl Target {
             children: Vec::new(),
             extra: Vec::new(),
             foreign: HashMap::new(),
+            held: HashSet::new(),
         })
     }
 
@@ -218,6 +221,139 @@ impl Target {
             .or_else(|| self.foreign.get(&tid))
             .copied()
             .unwrap_or(false)
+    }
+    pub fn is_held(&self, tid: i32) -> bool {
+        self.held.contains(&tid)
+    }
+    pub fn set_held(&mut self, tid: i32, held: bool) -> Result<()> {
+        if !self.threads.contains_key(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        if held {
+            self.held.insert(tid);
+        } else {
+            self.held.remove(&tid);
+        }
+        Ok(())
+    }
+    /// Set one stopped thread's name. `/proc/.../comm` rejects a write from
+    /// another process, so the thread runs `prctl(PR_SET_NAME)` itself.
+    pub fn set_comm(&mut self, tid: i32, name: &str) -> Result<()> {
+        if !self.threads.contains_key(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        if self.is_running(tid) {
+            return Err(err(format!("thread {tid} is running")));
+        }
+        let previous = self.current;
+        self.current = tid;
+        let finished = self.leave_syscall(tid).and_then(|()| self.write_comm(tid, name));
+        if self.threads.contains_key(&previous) {
+            self.current = previous;
+        }
+        finished
+    }
+    fn write_comm(&mut self, tid: i32, name: &str) -> Result<()> {
+        let raw = ptrace::getregs(Pid::from_raw(tid)).map_err(|e| err(format!("getregs {tid}: {e}")))?;
+        // Stay below the 128-byte red zone.
+        let addr = raw.rsp.wrapping_sub(160);
+        let mut saved = [0u8; 16];
+        self.read_mem(addr, &mut saved)?;
+        let mut bytes = [0u8; 16];
+        let copy = name.as_bytes();
+        bytes[..copy.len()].copy_from_slice(copy);
+        self.write_mem(addr, &bytes)?;
+        let result = self.remote_syscall(libc::SYS_prctl as u64, [libc::PR_SET_NAME as u64, addr, 0, 0, 0, 0]);
+        let restored = self.write_mem(addr, &saved);
+        result?;
+        restored
+    }
+    /// End one stopped thread with `exit`. The thread-group leader stays
+    /// while other threads are alive, because its exit is reported as the process.
+    pub fn exit_thread(&mut self, tid: i32) -> Result<()> {
+        if !self.threads.contains_key(&tid) {
+            return Err(err(format!("no thread {tid}")));
+        }
+        if self.threads.len() < 2 {
+            return Err(err("last thread. use kill"));
+        }
+        if tid == self.pid {
+            return Err(err("cannot end the thread-group leader while other threads are alive"));
+        }
+        if self.is_running(tid) {
+            return Err(err(format!("thread {tid} is running")));
+        }
+        let previous = self.current;
+        self.current = tid;
+        let finished = self.leave_syscall(tid).and_then(|()| self.run_exit(tid));
+        if self.threads.contains_key(&previous) {
+            self.current = previous;
+        } else if let Some(&next) = self.threads.keys().next() {
+            self.current = next;
+        }
+        finished
+    }
+    fn leave_syscall(&mut self, tid: i32) -> Result<()> {
+        for _ in 0..8 {
+            if !in_syscall(self.pid, tid) {
+                return Ok(());
+            }
+            // A single step of a thread inside a syscall finishes that syscall.
+            self.step_one(tid)?;
+            self.wait_tid_stop(tid)?;
+        }
+        if in_syscall(self.pid, tid) {
+            return Err(err(format!("thread {tid} is still in a syscall")));
+        }
+        Ok(())
+    }
+    fn run_exit(&mut self, tid: i32) -> Result<()> {
+        let gadget = self.syscall_gadget()?;
+        let mut raw = ptrace::getregs(Pid::from_raw(tid)).map_err(|e| err(format!("getregs {tid}: {e}")))?;
+        raw.rip = gadget;
+        raw.rax = libc::SYS_exit as u64;
+        raw.rdi = 0;
+        ptrace::setregs(Pid::from_raw(tid), raw).map_err(|e| err(format!("setregs {tid}: {e}")))?;
+        let _ = self.clear_dr6(tid);
+        self.step_one(tid)?;
+        for _ in 0..200 {
+            match self.wait(true)? {
+                Some(RawStop {
+                    tid: stopped,
+                    kind: RawKind::ThreadExit { .. },
+                }) if stopped == tid => {
+                    self.cont_tid(tid, None)?;
+                }
+                Some(other) => {
+                    return Err(err(format!(
+                        "ending thread {tid} stopped thread {} instead",
+                        other.tid
+                    )));
+                }
+                None => {}
+            }
+            if !self.threads.contains_key(&tid) {
+                self.held.remove(&tid);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Err(err(format!("thread {tid} did not exit")))
+    }
+    fn wait_tid_stop(&mut self, tid: i32) -> Result<()> {
+        for _ in 0..500 {
+            match self.wait(true)? {
+                Some(stop) if stop.tid == tid => return Ok(()),
+                Some(other) => {
+                    return Err(err(format!(
+                        "thread {tid} step stopped thread {} instead",
+                        other.tid
+                    )));
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        }
+        Err(err(format!("thread {tid} did not stop")))
     }
     pub fn all_stopped(&self) -> bool {
         self.threads.values().all(|running| !running) && self.foreign.values().all(|running| !running)
@@ -295,6 +431,7 @@ impl Target {
         self.foreign.remove(&tid);
         self.threads.clear();
         self.threads.insert(tid, false);
+        self.held.clear();
         self.pid = tid;
         self.current = tid;
         self.reopen_mem()
@@ -324,6 +461,7 @@ impl Target {
             self.extra.push(self.pid);
         }
         self.threads.retain(|&tid, _| tid == child);
+        self.held.retain(|tid| self.threads.contains_key(tid));
         self.pid = child;
         self.current = child;
         self.threads.insert(child, false);
@@ -470,18 +608,32 @@ impl Target {
         if !self.threads.contains_key(&tid) && !self.foreign.contains_key(&tid) {
             return Err(err(format!("no thread {tid}")));
         }
+        if self.held.contains(&tid) {
+            return Err(err(format!("thread {tid} is suspended")));
+        }
         self.cont_tid(tid, None)
     }
 
     pub fn cont_all(&mut self, sig: Option<i32>) -> Result<()> {
         let current = self.current;
+        if sig.is_some() && self.held.contains(&current) {
+            return Err(err(format!("thread {current} is suspended")));
+        }
         let tids = self.traced_ids();
+        let mut started = false;
         for tid in tids {
-            if self.is_running(tid) {
+            if self.held.contains(&tid) || self.is_running(tid) {
+                if self.is_running(tid) {
+                    started = true;
+                }
                 continue;
             }
             let deliver = if tid == current { sig } else { None };
             self.cont_tid(tid, deliver)?;
+            started = true;
+        }
+        if !started {
+            return Err(err("every thread is suspended"));
         }
         Ok(())
     }
@@ -676,6 +828,7 @@ impl Target {
         self.resumed.remove(&tid);
         self.stopping.remove(&tid);
         self.stale_stops.remove(&tid);
+        self.held.remove(&tid);
     }
 
     fn on_event(&mut self, tid: i32, ev: i32) -> Result<Option<RawStop>> {
@@ -1201,4 +1354,11 @@ fn exec_file(path: &Path) -> Result<PathBuf> {
     } else {
         Ok(path.to_path_buf())
     }
+}
+
+fn in_syscall(pid: i32, tid: i32) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/syscall")) else {
+        return false;
+    };
+    text.split_whitespace().next().is_some_and(|word| word != "-1")
 }

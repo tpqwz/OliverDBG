@@ -190,6 +190,32 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.only_thread(tid)?;
             Ok(format!("only {tid}"))
         }
+        "suspend" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.suspend_thread(tid)
+        }
+        "resume" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.resume_thread(tid)
+        }
+        "killthread" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            dbg.kill_thread(tid)
+        }
+        "priority" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            let nice = need(&args, 2)?.parse::<i32>().map_err(|_| err("nice is not an integer"))?;
+            dbg.set_thread_priority(tid, nice)
+        }
+        "threadname" => {
+            let tid = need(&args, 1)?.parse::<i32>().map_err(|_| err("tid is not an integer"))?;
+            if args.len() == 2 {
+                dbg.thread_name(tid, None)
+            } else {
+                let name = after_words(line, 2);
+                dbg.thread_name(tid, Some(name.trim()))
+            }
+        }
         "modbreak" => cmd_modbreak(dbg, &args[1..]),
         "forkfollow" => {
             let off = args.get(1).is_some_and(|s| s == "off");
@@ -607,7 +633,7 @@ const COMMANDS: &[&str] = &[
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -1331,10 +1357,16 @@ fn fmt_threads(dbg: &Debugger) -> String {
     let mut out = String::new();
     for t in dbg.threads() {
         let mark = if t.current { "*" } else { " " };
-        let state = if t.suspended { "suspended" } else { "running" };
+        let state = if t.held {
+            "held"
+        } else if t.suspended {
+            "suspended"
+        } else {
+            "running"
+        };
         out.push_str(&format!(
-            "{mark}{} {state} priority {} fs {:#x}\n",
-            t.tid, t.priority, t.fs_base
+            "{mark}{} {state} priority {} nice {} {} fs {:#x}\n",
+            t.tid, t.priority, t.nice, t.name, t.fs_base
         ));
     }
     out
@@ -1522,6 +1554,11 @@ lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
 threadexit [on|off]        stop when a thread is exiting and another thread remains
 only <tid>                 continue one thread. the others stay stopped
+suspend <tid>              hold that thread. run and only leave it stopped
+resume <tid>               let a held thread run again
+killthread <tid>           end that thread. not the thread-group leader, and not the last thread
+priority <tid> <nice>      set that thread's nice value, -20 to 19. decimal
+threadname <tid> [name]    show or set the thread name, at most 15 bytes
 modbreak [on|off|only <name>...]  stop on a new ELF, its constructor, or an unmap. only limits that to the named modules
 forkfollow [on|off]        follow the child after fork or vfork. registers and memory then use it
 font <size>                window font size, 8 to 32. loaded on the next start
