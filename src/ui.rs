@@ -966,6 +966,7 @@ enum Tab {
     Breakpoints,
     Modules,
     Names,
+    Comments,
     References,
     Maps,
     Threads,
@@ -992,6 +993,7 @@ impl Tab {
             Tab::Breakpoints => "breakpoints",
             Tab::Modules => "modules",
             Tab::Names => "names",
+            Tab::Comments => "comments",
             Tab::References => "references",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
@@ -1039,6 +1041,7 @@ fn tab_from_name(name: &str) -> Option<Tab> {
         "breakpoints" => Tab::Breakpoints,
         "modules" => Tab::Modules,
         "names" => Tab::Names,
+        "comments" => Tab::Comments,
         "references" => Tab::References,
         "maps" => Tab::Maps,
         "threads" => Tab::Threads,
@@ -1087,6 +1090,7 @@ fn default_dock() -> DockState<Tab> {
             Tab::Scanner,
             Tab::Modules,
             Tab::Names,
+            Tab::Comments,
             Tab::References,
             Tab::Maps,
             Tab::Threads,
@@ -1463,6 +1467,16 @@ impl App {
                     }))
                     .collect::<Vec<_>>())
             }
+            "comments" => serde_json::json!(self
+                .dbg
+                .comment_rows()
+                .iter()
+                .map(|row| serde_json::json!({
+                    "addr": row.addr,
+                    "name": row.name,
+                    "text": row.text,
+                }))
+                .collect::<Vec<_>>()),
             "modules" => serde_json::json!(self
                 .dbg
                 .modules()

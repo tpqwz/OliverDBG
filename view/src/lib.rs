@@ -615,6 +615,13 @@ struct Name {
 }
 
 #[derive(Deserialize)]
+struct Comment {
+    addr: u64,
+    name: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
 struct Map {
     start: u64,
     end: u64,
@@ -799,6 +806,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
             horizontal(api, names_bar);
             scroll(api, "names", false, 0.0, names_body);
         }
+        "comments" => scroll(api, "comments", false, 0.0, comments_body),
         "references" => scroll(api, "references", false, 0.0, refs_body),
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
@@ -1288,6 +1296,27 @@ extern "C" fn refs_body(api: *const ViewApi) {
         let shown = format!("{text}##ref-{i}-{addr:x}");
         if selectable(api, &shown, selected(api) == Some(addr), 0) & 1 != 0 {
             follow_addr(api, addr);
+        }
+    }
+}
+
+extern "C" fn comments_body(api: *const ViewApi) {
+    let Ok(rows) = list::<Comment>(api, "comments") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no comments", DIM);
+        return;
+    }
+    for row in rows {
+        let line = if row.name.is_empty() {
+            format!("{:#x}  {}", row.addr, row.text)
+        } else {
+            format!("{:#x}  {}  {}", row.addr, row.name, row.text)
+        };
+        let shown = format!("{line}##cmt-{:x}", row.addr);
+        if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
+            follow_addr(api, row.addr);
         }
     }
 }
@@ -1839,6 +1868,7 @@ mod tests {
         results: String,
         hits: String,
         source: String,
+        comments: String,
     }
 
     thread_local! {
@@ -1865,6 +1895,7 @@ mod tests {
             results: String::new(),
             hits: String::new(),
             source: String::new(),
+            comments: String::new(),
         });
     }
 
@@ -1908,7 +1939,8 @@ mod tests {
                         || text.contains("##ref-")
                         || text.contains("##out-")
                         || text.contains("##hit-")
-                        || text.contains("##srcfile-")),
+                        || text.contains("##srcfile-")
+                        || text.contains("##cmt-")),
             )
         })
     }
@@ -1962,6 +1994,13 @@ mod tests {
             let custom = FIELD.with(|field| field.borrow().results.clone());
             if custom.is_empty() {
                 r#"{"kind":"","text":"","rows":[]}"#.into()
+            } else {
+                custom
+            }
+        } else if what == "comments" {
+            let custom = FIELD.with(|field| field.borrow().comments.clone());
+            if custom.is_empty() {
+                "[]".into()
             } else {
                 custom
             }
@@ -2105,6 +2144,7 @@ mod tests {
             "breakpoints",
             "modules",
             "names",
+            "comments",
             "references",
             "maps",
             "threads",
@@ -2502,6 +2542,31 @@ mod tests {
             assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("3000"));
             sim.click = false;
             sim.results.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn comment_row_click_follows_the_address() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.comments = r#"[{"addr":16384,"name":"hit","text":"increments box"}]"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("comments").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(16384));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("4000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("4000"));
+            assert!(sim.queries.iter().any(|what| what == "comments"), "{:?}", sim.queries);
+            sim.click = false;
+            sim.comments.clear();
             sim.texts.clear();
             sim.nums.clear();
         });
