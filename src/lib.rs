@@ -9,6 +9,7 @@ pub mod disasm;
 pub mod error;
 pub mod heap;
 pub mod history;
+pub mod libscan;
 pub mod libsig;
 pub mod lua;
 pub mod expr;

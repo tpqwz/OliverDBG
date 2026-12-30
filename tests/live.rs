@@ -62,6 +62,18 @@ fn srcbrowse() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("srcbrowse")
 }
 
+fn libscan_bin() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("libscan")
+}
+
+fn libscan_obj() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("libscanfn.o")
+}
+
+fn libscan_archive() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("libscanfn.a")
+}
+
 /// Extend `path` so its size is past 64 MiB. Trailing bytes stay unread by the ELF parser.
 fn pad_past_64_mib(path: &std::path::Path) {
     let file = std::fs::OpenOptions::new()
@@ -5367,4 +5379,64 @@ fn source_lists_files_and_opens_another_file() {
     other.command("t").expect("step");
     let after = other.source_pane().expect("after step");
     assert_ne!(after.file, "srcpeer.c", "browse stayed after the instruction pointer moved");
+}
+
+fn scan_addr(text: &str, name: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("{name} missing:\n{text}"));
+    u64::from_str_radix(line.split_whitespace().nth(1).unwrap().trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("bad libscan line {line}"))
+}
+
+#[test]
+fn libscan_names_functions_from_an_object_and_an_archive() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let stop = dbg.launch(&libscan_bin(), &[]).expect("launch libscan");
+    let _bomb = Bomb::arm(stop.pid);
+    assert!(dbg.symbol("libscan_mark").is_err(), "stripped copy still has libscan_mark");
+    let before = dbg.command("names libscan_mark").unwrap_or_default();
+    assert!(!before.contains("libscan_mark"), "{before}");
+
+    let missing = dbg.command("libscan").unwrap_err();
+    assert!(missing.to_string().contains("libscan <path>"), "{missing}");
+    let absent = dbg.command("libscan /tmp/oliverdbg-no-such-object.o").unwrap_err();
+    assert!(absent.to_string().contains("cannot read"), "{absent}");
+    let linked = dbg
+        .command(&format!("libscan {}", libscan_bin().display()))
+        .unwrap_err();
+    assert!(linked.to_string().contains("not an object file"), "{linked}");
+
+    let scanned = dbg
+        .command(&format!("libscan {}", libscan_obj().display()))
+        .expect("libscan object");
+    let mark = scan_addr(&scanned, "libscan_mark");
+    let peer = scan_addr(&scanned, "libscan_peer");
+    assert_ne!(mark, peer, "{scanned}");
+    assert_eq!(dbg.eval("libscan_mark").expect("eval mark"), mark);
+    assert_eq!(dbg.eval("libscan_peer").expect("eval peer"), peer);
+    let names = dbg.command("names libscan_mark").expect("names");
+    assert!(names.contains("libscan_mark"), "{names}");
+    let bytes = dbg.read_mem(mark, 32).expect("mark bytes");
+    assert!(
+        bytes.windows(4).any(|window| window == [0xdf, 0x9b, 0x57, 0x13]),
+        "libscan_mark lost its constant: {bytes:?}"
+    );
+
+    let again = fresh();
+    again.set_blocking(true);
+    let stop = again.launch(&libscan_bin(), &[]).expect("launch archive");
+    let _bomb = Bomb::arm(stop.pid);
+    let archived = again
+        .command(&format!("libscan {}", libscan_archive().display()))
+        .expect("libscan archive");
+    let archived_mark = scan_addr(&archived, "libscan_mark");
+    assert_eq!(again.eval("libscan_mark").expect("eval archive mark"), archived_mark);
+    let dir = libscan_obj().parent().expect("out dir").to_path_buf();
+    let from_dir = again
+        .command(&format!("libscan {}", dir.display()))
+        .expect("libscan dir");
+    assert!(from_dir.contains("libscan_mark"), "{from_dir}");
 }

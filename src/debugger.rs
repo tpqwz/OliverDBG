@@ -965,6 +965,11 @@ impl Debugger {
         inner.refresh()?;
         Ok(inner.signatures(filter))
     }
+    pub fn library_scan(&self, paths: &[String]) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.library_scan(paths)
+    }
     pub fn graph(&self, addr: u64) -> Result<String> {
         let text = self.inner.borrow().graph_text(addr)?;
         self.inner.borrow_mut().last_graph = text.clone();
@@ -7871,6 +7876,68 @@ impl Inner {
         hits.sort_by_key(|hit| hit.0);
         hits.dedup_by_key(|hit| hit.0);
         hits
+    }
+
+    /// Match functions from object files and archives, and name an unnamed hit.
+    fn library_scan(&mut self, paths: &[String]) -> Result<String> {
+        if self.target.is_none() {
+            return Err(err("no process"));
+        }
+        let images = crate::libscan::load_images(paths)?;
+        let regions: Vec<Region> = self
+            .maps
+            .iter()
+            .filter(|region| region.readable && region.executable)
+            .filter(|region| {
+                !region.path.contains("[vvar]")
+                    && !region.path.contains("[vdso]")
+                    && !region.path.contains("[vsyscall]")
+            })
+            .cloned()
+            .collect();
+        let mut maps = Vec::new();
+        for region in &regions {
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if !buf.is_empty() {
+                maps.push((region.start, buf));
+            }
+        }
+        let mut hits: Vec<(u64, String)> = Vec::new();
+        for image in &images {
+            if hits.len() >= crate::libscan::MAX_HITS {
+                break;
+            }
+            let mut found = Vec::new();
+            for (base, buf) in &maps {
+                for off in crate::libscan::find_hits(buf, &image.pattern) {
+                    found.push(*base + off as u64);
+                    if found.len() >= 2 {
+                        break;
+                    }
+                }
+                if found.len() >= 2 {
+                    break;
+                }
+            }
+            // Two places with the same body do not pick one address.
+            if found.len() != 1 {
+                continue;
+            }
+            let addr = found[0];
+            hits.push((addr, image.name.clone()));
+            self.name_library_hit(addr, &image.name);
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        hits.dedup();
+        if hits.is_empty() {
+            return Ok("no library match".into());
+        }
+        let mut out = String::new();
+        for (addr, name) in hits {
+            out.push_str(&format!("{name} {addr:#x}\n"));
+        }
+        Ok(out)
     }
 
     fn name_library_hit(&mut self, addr: u64, name: &str) {

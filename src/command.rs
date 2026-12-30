@@ -399,6 +399,13 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             }
         }
         "sig" => dbg.signatures(args.get(1).map(String::as_str).unwrap_or("")),
+        "libscan" => {
+            if args.len() < 2 {
+                Err(err("libscan <path>"))
+            } else {
+                dbg.library_scan(&args[1..])
+            }
+        }
         "profile" => {
             if args.get(1).is_some_and(|word| word == "time") {
                 Ok(dbg.profile_time())
@@ -724,7 +731,7 @@ const COMMANDS: &[&str] = &[
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
-    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig",
+    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan",
 ];
 
 /// Unique command-field completion. Ambiguous and unknown prefixes stay unreplaced.
@@ -1869,6 +1876,7 @@ findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
 analyze                    functions, xrefs, and referenced strings
 sig [name]                 library functions recognized from signatures
+libscan <path>             name functions by matching object files or archives
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
 nextscan <mode> [value] [hi] | scanlist
 freeze <expr> [len] | unfreeze <expr> | freezes
@@ -1900,6 +1908,7 @@ mod tests {
         assert!(help.contains("imports [module]"));
         assert!(help.contains("elf [module]"));
         assert!(help.contains("sig [name]"));
+        assert!(help.contains("libscan <path>"));
         assert!(help.contains("mmap and thread arenas"));
         assert!(help.contains("source [files|file|file:line]"));
         let err = execute(&dbg, "nope").unwrap_err();
