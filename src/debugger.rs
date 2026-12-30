@@ -1,4 +1,4 @@
-use crate::asmtext::assemble_line;
+use crate::asmtext::assemble_with;
 use crate::backend::{HwSlot, RawKind, RawStop, Target};
 use crate::disasm::{self, Flow};
 use crate::error::{err, Result, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_TRACE};
@@ -1094,7 +1094,12 @@ impl Debugger {
             if part.is_empty() {
                 continue;
             }
-            let bytes = assemble_line(part, ip)?;
+            let bytes = assemble_with(part, ip, &|name| {
+                let inner = self.inner.borrow();
+                inner.label_names.get(name).copied()
+                    .or_else(|| symbols::find_name(&inner.modules, name))
+                    .or_else(|| symbols::source_addr(&inner.modules, name))
+            })?;
             self.write_mem(ip, &bytes, true)?;
             ip = ip.saturating_add(bytes.len() as u64);
             total += bytes.len();

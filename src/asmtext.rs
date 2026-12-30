@@ -1,966 +1,1190 @@
-use crate::error::{err, Result};
-use iced_x86::code_asm::*;
+//! One-line x86-64 assembler. It reads the Intel syntax the disassembler
+//! prints and encodes with iced-x86, choosing among every 64-bit encoding
+//! that library knows.
 
-/// One instruction of Intel syntax. Covers the integer, x87, MMX-sized, and
-/// SSE forms the listing prints, including scaled-index memory.
+mod table;
+#[cfg(test)]
+mod tests;
+
+use crate::error::{err, Result, MAX_EXPR_LEN};
+use iced_x86::{Code, Encoder, EncodingKind, Instruction, Mnemonic, OpCodeOperandKind as K, OpKind, Register, RoundingControl};
+use std::cell::RefCell;
+use table::{decode, encode, is_rm, is_string_kind, lookup_reg, reg_at, same_class, set_string, vsib_class, Form, Slot, Table};
+
+/// Looks up a symbol or label. Case is kept as typed.
+pub type Resolver<'a> = &'a dyn Fn(&str) -> Option<u64>;
+
+/// One instruction of Intel syntax at address `ip`.
 pub fn assemble_line(text: &str, ip: u64) -> Result<Vec<u8>> {
+    assemble_with(text, ip, &|_| None)
+}
+
+/// Like [`assemble_line`], and names in operands resolve through `resolve`.
+pub fn assemble_with(text: &str, ip: u64, resolve: Resolver<'_>) -> Result<Vec<u8>> {
     let text = text.trim();
     if text.is_empty() {
         return Err(err("empty instruction"));
     }
-    if let Some(bytes) = fs_rax(text) {
-        return Ok(bytes);
+    if text.len() > MAX_EXPR_LEN {
+        return Err(err("instruction is too long"));
     }
-    let mut a = CodeAssembler::new(64).map_err(|e| err(e.to_string()))?;
-    encode(&mut a, text, ip)?;
-    a.assemble(ip).map_err(|e| err(e.to_string()))
+    let ctx = Ctx { t: table::table(), ip, resolve };
+    assemble(&ctx, text)
 }
 
-fn encode(a: &mut CodeAssembler, text: &str, ip: u64) -> Result<()> {
-    let lower = text.to_ascii_lowercase();
-    let (mnem, rest) = split_mnem(&lower);
-    match mnem {
-        "endbr64" => a.endbr64().map_err(ice)?,
-        "ret" | "retn" => {
-            if rest.is_empty() {
-                a.ret().map_err(ice)?;
-            } else {
-                let imm = parse_imm(rest)?;
-                a.ret_1(imm as u32).map_err(ice)?;
-            }
-        }
-        "int3" => a.int3().map_err(ice)?,
-        "int" => {
-            if parse_imm(rest)? != 3 {
-                return Err(err("only int 3 is built in"));
-            }
-            a.int3().map_err(ice)?;
-        }
-        "push" => push(a, rest)?,
-        "pop" => {
-            let r = reg64(rest).ok_or_else(|| err("pop needs a register"))?;
-            a.pop(r).map_err(ice)?;
-        }
-        "inc" => inc_dec(a, rest, true)?,
-        "dec" => inc_dec(a, rest, false)?,
-        "jmp" => jump_or_call(a, rest, ip, true)?,
-        "call" => jump_or_call(a, rest, ip, false)?,
-        "notrack" => {
-            let (next, target) = split_mnem(rest);
-            if next != "jmp" {
-                return Err(err("notrack applies to jmp"));
-            }
-            let reg = reg64(target).ok_or_else(|| err("notrack jmp needs a register"))?;
-            a.notrack().jmp(reg).map_err(ice)?;
-        }
-        "hlt" => a.hlt().map_err(ice)?,
-        "cld" => a.cld().map_err(ice)?,
-        "pause" => a.pause().map_err(ice)?,
-        "movzx" => movzx(a, rest, ip)?,
-        "nop" => nop(a, rest)?,
-        "je" | "jz" => a.je(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jne" | "jnz" => a.jne(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "ja" => a.ja(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jb" | "jc" => a.jb(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jg" => a.jg(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jl" => a.jl(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jae" | "jnc" => a.jae(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jbe" => a.jbe(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jge" => a.jge(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "jle" => a.jle(parse_imm(jump_target(rest))?).map_err(ice)?,
-        "mov" => mov(a, rest, ip)?,
-        "lea" => lea(a, rest, ip)?,
-        "syscall" => a.syscall().map_err(ice)?,
-        "leave" => a.leave().map_err(ice)?,
-        "pushfq" => a.pushfq().map_err(ice)?,
-        "popfq" => a.popfq().map_err(ice)?,
-        "not" => unary(a, rest, |a, r| a.not(r))?,
-        "neg" => unary(a, rest, |a, r| a.neg(r))?,
-        "shl" => shift(a, rest, |a, r, n| a.shl(r, n))?,
-        "shr" => shift(a, rest, |a, r, n| a.shr(r, n))?,
-        "sar" => shift(a, rest, |a, r, n| a.sar(r, n))?,
-        "xchg" => {
-            let (d, s) = split_ops(rest)?;
-            let rd = reg64(d).ok_or_else(|| err("xchg needs a register"))?;
-            let rs = reg64(s).ok_or_else(|| err("xchg needs a register"))?;
-            a.xchg(rd, rs).map_err(ice)?;
-        }
-        "imul" => imul(a, rest)?,
-        "movsxd" => movsxd(a, rest, ip)?,
-        "movq" => xmm_rrr(a, rest, |a, d, s| a.movq(d, s), |a, d, g| a.movq(d, g))?,
-        "movd" => xmm_movd(a, rest)?,
-        "pinsrq" => pinsrq(a, rest)?,
-        "xorps" => xmm_bin(a, rest, |a, d, s| a.xorps(d, s))?,
-        "addsd" => xmm_bin(a, rest, |a, d, s| a.addsd(d, s))?,
-        "fld" => fld(a, rest, ip)?,
-        "xor" => {
-            if !bin32(a, rest, |a, d, s| a.xor(d, s), |a, d, imm| a.xor(d, imm))? {
-                bin(a, rest, |a, d, s| a.xor(d, s), |a, d, imm| a.xor(d, imm))?;
-            }
-        }
-        "add" => add(a, rest, ip)?,
-        "sub" => {
-            if let Some(bytes) = fs_alu(0x2b, rest) {
-                a.db(&bytes).map_err(ice)?;
-            } else if !bin32(a, rest, |a, d, s| a.sub(d, s), |a, d, imm| a.sub(d, imm))? {
-                bin(a, rest, |a, d, s| a.sub(d, s), |a, d, imm| a.sub(d, imm))?;
-            }
-        }
-        "cmp" => {
-            let (d, s) = split_ops(rest)?;
-            if d.contains('[') || d.contains("ptr") {
-                let mem = mem_sized(d, 8, ip)?;
-                a.cmp(mem, parse_imm(s)? as i32).map_err(ice)?;
-            } else if !bin32(a, rest, |a, d, s| a.cmp(d, s), |a, d, imm| a.cmp(d, imm))? {
-                bin(a, rest, |a, d, s| a.cmp(d, s), |a, d, imm| a.cmp(d, imm))?;
-            }
-        }
-        "and" => {
-            if !bin32(a, rest, |a, d, s| a.and(d, s), |a, d, imm| a.and(d, imm))? {
-                bin(a, rest, |a, d, s| a.and(d, s), |a, d, imm| a.and(d, imm))?;
-            }
-        }
-        "or" => {
-            if !bin32(a, rest, |a, d, s| a.or(d, s), |a, d, imm| a.or(d, imm))? {
-                bin(a, rest, |a, d, s| a.or(d, s), |a, d, imm| a.or(d, imm))?;
-            }
-        }
-        "test" => {
-            let (d, s) = split_ops(rest)?;
-            if let (Some(rd), Some(rs)) = (reg32(d), reg32(s)) {
-                a.test(rd, rs).map_err(ice)?;
-            } else if let Some(rd) = reg32(d) {
-                a.test(rd, parse_imm(s)? as i32).map_err(ice)?;
-            } else {
-                let rd = reg64(d).ok_or_else(|| err("test needs a register"))?;
-                if let Some(rs) = reg64(s) {
-                    a.test(rd, rs).map_err(ice)?;
-                } else {
-                    a.test(rd, parse_imm(s)? as i32).map_err(ice)?;
-                }
-            }
-        }
-        other => {
-            return Err(err(format!(
-                "no built-in encoding for {other}. A plugin can provide assemble.full"
-            )))
-        }
+struct Ctx<'a> {
+    t: &'static Table,
+    ip: u64,
+    resolve: Resolver<'a>,
+}
+
+impl Ctx<'_> {
+    fn reg(&self, text: &str) -> Option<Register> {
+        lookup_reg(&self.t.regs, text.trim())
     }
-    Ok(())
 }
 
-fn ice(e: iced_x86::IcedError) -> crate::error::Error {
-    err(e.to_string())
+fn number(text: &str) -> Option<u64> {
+    let text = text.to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    let hex = |s: &str| if !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()) { u64::from_str_radix(s, 16).ok() } else { None };
+    if let Some(h) = text.strip_suffix('h').and_then(hex) {
+        return Some(h);
+    }
+    if let Some(h) = text.strip_prefix("0x") {
+        return hex(h);
+    }
+    if let Some(d) = text.strip_prefix("0n") {
+        return if d.bytes().all(|b| b.is_ascii_digit()) { d.parse().ok() } else { None };
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().ok();
+    }
+    hex(&text)
 }
 
-fn jump_target(text: &str) -> &str {
+#[derive(Clone, Copy, Default)]
+struct Val {
+    v: i128,
+    sym: bool,
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'$' | b'?') || b >= 0x80
+}
+
+struct Expr<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    src: &'c str,
+    i: usize,
+    depth: usize,
+}
+
+fn eval(ctx: &Ctx<'_>, text: &str) -> Result<Val> {
     let text = text.trim();
-    text.strip_prefix("short ")
-        .or_else(|| text.strip_prefix("near "))
-        .unwrap_or(text)
-        .trim()
+    if text.is_empty() {
+        return Err(err("missing value"));
+    }
+    if let Some(v) = atom(ctx, text) {
+        return Ok(v);
+    }
+    let mut e = Expr { ctx, src: text, i: 0, depth: 0 };
+    let v = e.sum()?;
+    if e.peek().is_some() {
+        return Err(err(format!("bad value {text}")));
+    }
+    Ok(v)
 }
 
-fn split_mnem(text: &str) -> (&str, &str) {
+/// A whole token that is one number or one symbol.
+fn atom(ctx: &Ctx<'_>, text: &str) -> Option<Val> {
+    let first = *text.as_bytes().first()?;
+    if first.is_ascii_digit() {
+        return number(text).map(|v| Val { v: v as i128, sym: false });
+    }
+    if text == "$" {
+        return Some(Val { v: ctx.ip as i128, sym: true });
+    }
+    if let Some(v) = (ctx.resolve)(text) {
+        return Some(Val { v: v as i128, sym: true });
+    }
+    number(text).map(|v| Val { v: v as i128, sym: false })
+}
+
+impl Expr<'_, '_> {
+    fn peek(&mut self) -> Option<u8> {
+        let b = self.src.as_bytes();
+        while self.i < b.len() && b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+        b.get(self.i).copied()
+    }
+
+    fn check(v: Val) -> Result<Val> {
+        if v.v < i64::MIN as i128 || v.v > u64::MAX as i128 {
+            return Err(err("value does not fit in 64 bits"));
+        }
+        Ok(v)
+    }
+
+    fn sum(&mut self) -> Result<Val> {
+        let mut acc = self.product()?;
+        while let Some(op @ (b'+' | b'-')) = self.peek() {
+            self.i += 1;
+            let r = self.product()?;
+            acc = Self::check(Val { v: if op == b'+' { acc.v + r.v } else { acc.v - r.v }, sym: acc.sym || r.sym })?;
+        }
+        Ok(acc)
+    }
+
+    fn product(&mut self) -> Result<Val> {
+        let mut acc = self.unary()?;
+        while let Some(op @ (b'*' | b'/')) = self.peek() {
+            self.i += 1;
+            let r = self.unary()?;
+            let v = if op == b'*' {
+                acc.v.checked_mul(r.v).ok_or_else(|| err("value does not fit in 64 bits"))?
+            } else if r.v == 0 {
+                return Err(err("division by zero"));
+            } else {
+                acc.v / r.v
+            };
+            acc = Self::check(Val { v, sym: acc.sym || r.sym })?;
+        }
+        Ok(acc)
+    }
+
+    fn unary(&mut self) -> Result<Val> {
+        self.depth += 1;
+        if self.depth > 32 {
+            return Err(err("expression is nested too deeply"));
+        }
+        let out = match self.peek() {
+            Some(b'-') => {
+                self.i += 1;
+                let r = self.unary()?;
+                Self::check(Val { v: -r.v, sym: r.sym })
+            }
+            Some(b'+') => {
+                self.i += 1;
+                self.unary()
+            }
+            Some(b'(') => {
+                self.i += 1;
+                let r = self.sum()?;
+                if self.peek() != Some(b')') {
+                    return Err(err("missing ')'"));
+                }
+                self.i += 1;
+                Ok(r)
+            }
+            Some(q @ (b'"' | b'\'' | b'`')) => {
+                let start = self.i + 1;
+                let len = self.src[start..].find(q as char).ok_or_else(|| err("missing closing quote"))?;
+                let name = &self.src[start..start + len];
+                self.i = start + len + 1;
+                (self.ctx.resolve)(name).map(|v| Val { v: v as i128, sym: true }).ok_or_else(|| err(format!("unknown symbol {name}")))
+            }
+            Some(c) if is_name_byte(c) => {
+                let b = self.src.as_bytes();
+                let start = self.i;
+                while self.i < b.len() {
+                    if is_name_byte(b[self.i]) {
+                        self.i += 1;
+                    } else if b[self.i] == b':' && !c.is_ascii_digit() && b.get(self.i + 1).is_some_and(|n| *n == b':' || n.is_ascii_digit()) {
+                        // `ns::name` and `file.c:12`.
+                        self.i += if b[self.i + 1] == b':' { 2 } else { 1 };
+                    } else {
+                        break;
+                    }
+                }
+                let name = &self.src[start..self.i];
+                atom(self.ctx, name).ok_or_else(|| {
+                    if c.is_ascii_digit() { err(format!("bad immediate {name}")) } else { err(format!("unknown symbol {name}")) }
+                })
+            }
+            _ => Err(err(format!("bad value {}", self.src))),
+        };
+        self.depth -= 1;
+        out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Reach {
+    #[default]
+    Auto,
+    Rel,
+    Abs,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mem {
+    size: Option<usize>,
+    seg: Register,
+    base: Register,
+    index: Register,
+    scale: u32,
+    disp: Val,
+    reach: Reach,
+    bcst: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Reg(Register),
+    Mem(Mem),
+    Imm(Val),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Dist {
+    #[default]
+    Auto,
+    Short,
+    Near,
+}
+
+#[derive(Default)]
+struct Line {
+    lock: bool,
+    rep: bool,
+    repne: bool,
+    bnd: bool,
+    notrack: bool,
+    xacquire: bool,
+    xrelease: bool,
+    data: u8,
+    addr32: bool,
+    seg: Register,
+    far: bool,
+    abs: bool,
+    dist: Dist,
+    /// The target is written the way the formatter prints a near branch.
+    printed_near: bool,
+    mask: Register,
+    zero: bool,
+    rc: RoundingControl,
+    sae: bool,
+    ops: Vec<Op>,
+}
+
+fn size_word(w: &str) -> Option<usize> {
+    Some(match w {
+        "byte" => 1,
+        "word" => 2,
+        "dword" => 4,
+        "fword" => 6,
+        "qword" | "mmword" => 8,
+        "tbyte" | "tword" => 10,
+        "fpuenv14" => 14,
+        "xmmword" | "oword" | "dqword" => 16,
+        "fpuenv28" => 28,
+        "ymmword" | "yword" | "qqword" => 32,
+        "mem384" => 48,
+        "zmmword" | "zword" | "dqqword" => 64,
+        "fpustate94" => 94,
+        "fpustate108" => 108,
+        _ => return None,
+    })
+}
+
+fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim();
     match text.split_once(char::is_whitespace) {
-        Some((m, r)) => (m, r.trim()),
+        Some((a, b)) => (a, b.trim()),
         None => (text, ""),
     }
 }
 
-fn split_ops(rest: &str) -> Result<(&str, &str)> {
-    let (a, b) = rest
-        .split_once(',')
-        .ok_or_else(|| err("expected two operands"))?;
-    Ok((a.trim(), b.trim()))
-}
-
-fn parse_imm(text: &str) -> Result<u64> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_suffix('h') {
-        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return u64::from_str_radix(hex, 16).map_err(|_| err("bad immediate"));
+fn split_commas(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut quote) = (0i32, 0, None);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
+            (None, ',') if depth <= 0 => {
+                out.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    if let Some(hex) = text.strip_prefix("0x") {
-        return u64::from_str_radix(hex, 16).map_err(|_| err("bad immediate"));
-    }
-    if text.chars().all(|c| c.is_ascii_hexdigit()) && text.chars().any(|c| matches!(c, 'a'..='f'))
-    {
-        return u64::from_str_radix(text, 16).map_err(|_| err("bad immediate"));
-    }
-    if let Some(hex) = text.strip_prefix("0n") {
-        return hex.parse::<u64>().map_err(|_| err("bad immediate"));
-    }
-    text.parse::<u64>().or_else(|_| u64::from_str_radix(text, 16)).map_err(|_| err(format!("bad immediate {text}")))
+    out.push(text[start..].trim());
+    out
 }
 
-fn reg64(name: &str) -> Option<AsmRegister64> {
-    Some(match name.trim() {
-        "rax" => rax,
-        "rcx" => rcx,
-        "rdx" => rdx,
-        "rbx" => rbx,
-        "rsp" => rsp,
-        "rbp" => rbp,
-        "rsi" => rsi,
-        "rdi" => rdi,
-        "r8" => r8,
-        "r9" => r9,
-        "r10" => r10,
-        "r11" => r11,
-        "r12" => r12,
-        "r13" => r13,
-        "r14" => r14,
-        "r15" => r15,
-        _ => return None,
-    })
-}
-
-fn push(a: &mut CodeAssembler, rest: &str) -> Result<()> {
-    if let Some(r) = reg64(rest) {
-        a.push(r).map_err(ice)?;
-    } else {
-        a.push(parse_imm(rest)? as i32).map_err(ice)?;
-    }
-    Ok(())
-}
-
-fn mov(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    if let Some(rd) = reg64(d) {
-        if let Some(mem) = fs_mem(s)? {
-            a.mov(rd, mem).map_err(ice)?;
-        } else if let Some(abs) = bare_abs(s) {
-            a.mov(rd, rip_mem(ip, abs)?).map_err(ice)?;
-        } else if let Some(rs) = reg64(s) {
-            a.mov(rd, rs).map_err(ice)?;
-        } else if s.contains('[') {
-            a.mov(rd, mem_operand(s)?).map_err(ice)?;
-        } else {
-            let imm = parse_imm(s)? as i64;
-            a.mov(rd, imm).map_err(ice)?;
+/// Removes trailing `{...}` decorators.
+fn decorators<'t>(line: &mut Line, ctx: &Ctx<'_>, mut text: &'t str) -> Result<(&'t str, Option<usize>)> {
+    let mut bcst = None;
+    while let Some(body) = text.strip_suffix('}') {
+        let open = body.rfind('{').ok_or_else(|| err("unbalanced '}'"))?;
+        let d = body[open + 1..].trim().to_ascii_lowercase();
+        match d.as_str() {
+            "z" => line.zero = true,
+            "sae" => line.sae = true,
+            "rn-sae" | "rne-sae" => line.rc = RoundingControl::RoundToNearest,
+            "rd-sae" => line.rc = RoundingControl::RoundDown,
+            "ru-sae" => line.rc = RoundingControl::RoundUp,
+            "rz-sae" => line.rc = RoundingControl::RoundTowardZero,
+            "bcst" => bcst = Some(0),
+            _ => {
+                if let Some(n) = d.strip_prefix("1to").and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0) {
+                    bcst = Some(n);
+                } else if let Some(k) = ctx.reg(&d).filter(|r| r.is_k()) {
+                    if k == Register::K0 {
+                        return Err(err("k0 cannot be a write mask"));
+                    }
+                    line.mask = k;
+                } else {
+                    return Err(err(format!("unknown decorator {{{d}}}")));
+                }
+            }
         }
-    } else if let Some(rd) = reg32(d) {
-        if let Some(rs) = reg32(s) {
-            a.mov(rd, rs).map_err(ice)?;
-        } else if s.contains('[') || s.contains("ptr") {
-            a.mov(rd, mem_sized(s, 4, ip)?).map_err(ice)?;
-        } else {
-            a.mov(rd, parse_imm(s)? as i32).map_err(ice)?;
-        }
-    } else if d.contains('[') || d.contains("ptr") {
-        let size = if reg32(s).is_some() {
-            4
-        } else if reg64(s).is_some() {
-            8
-        } else {
-            0
-        };
-        let dest = mem_sized(d, if size == 0 { 8 } else { size }, ip)?;
-        if let Some(rs) = reg64(s) {
-            a.mov(dest, rs).map_err(ice)?;
-        } else if let Some(rs) = reg32(s) {
-            a.mov(dest, rs).map_err(ice)?;
-        } else {
-            a.mov(dest, parse_imm(s)? as i32).map_err(ice)?;
-        }
-    } else {
-        return Err(err("mov destination must be a register or [memory]"));
+        text = body[..open].trim_end();
     }
-    Ok(())
+    Ok((text, bcst))
 }
 
-fn lea(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = reg64(d).ok_or_else(|| err("lea needs a register"))?;
-    if let Some(abs) = bare_abs(s) {
-        a.lea(rd, rip_mem(ip, abs)?).map_err(ice)?;
-    } else {
-        a.lea(rd, mem_operand(s)?).map_err(ice)?;
+fn parse_op(ctx: &Ctx<'_>, line: &mut Line, text: &str) -> Result<Option<Op>> {
+    if text.is_empty() {
+        return Err(err("missing operand"));
     }
-    Ok(())
-}
-
-fn rip_mem(ip: u64, abs: u64) -> Result<AsmMemoryOperand> {
-    let _ = ip;
-    // iced treats a RIP displacement as the target address and emits the relative field.
-    Ok(qword_ptr(iced_x86::Register::RIP) + (abs as i64))
-}
-
-fn bare_abs(text: &str) -> Option<u64> {
-    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
-    if inner.contains(['+', '-', '*']) {
-        return None;
+    if let Some(r) = ctx.reg(text) {
+        return Ok(Some(Op::Reg(r)));
     }
-    parse_imm(inner).ok()
-}
-
-fn fs_mem(text: &str) -> Result<Option<AsmMemoryOperand>> {
-    let _ = text;
-    Ok(None)
-}
-
-fn fs_rax(text: &str) -> Option<Vec<u8>> {
-    let lower = text.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("mov rax,fs:")?;
-    let disp = bare_abs(rest)? as u32;
-    let mut out = vec![0x64, 0x48, 0x8b, 0x04, 0x25];
-    out.extend(disp.to_le_bytes());
-    Some(out)
-}
-
-fn reg8(name: &str) -> Option<AsmRegister8> {
-    Some(match name.trim() {
-        "al" => al,
-        "cl" => cl,
-        "dl" => dl,
-        "bl" => bl,
-        "ah" => ah,
-        "ch" => ch,
-        "dh" => dh,
-        "bh" => bh,
-        "spl" => spl,
-        "bpl" => bpl,
-        "sil" => sil,
-        "dil" => dil,
-        "r8b" => r8b,
-        "r9b" => r9b,
-        "r10b" => r10b,
-        "r11b" => r11b,
-        "r12b" => r12b,
-        "r13b" => r13b,
-        "r14b" => r14b,
-        "r15b" => r15b,
-        _ => return None,
-    })
-}
-
-fn movzx(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let mem = mem_sized(s, 1, ip)?;
-    if let Some(rd) = reg32(d) {
-        a.movzx(rd, mem).map_err(ice)?;
-    } else if let Some(rd) = reg64(d) {
-        a.movzx(rd, mem).map_err(ice)?;
-    } else {
-        return Err(err("movzx needs a register"));
-    }
-    Ok(())
-}
-
-fn add(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    if let Some(rd) = reg8(d) {
-        if s.contains('[') || s.contains("ptr") {
-            a.add(rd, mem_sized(s, 1, ip)?).map_err(ice)?;
-        } else if let Some(rs) = reg8(s) {
-            a.add(rd, rs).map_err(ice)?;
-        } else {
-            a.add(rd, parse_imm(s)? as i32).map_err(ice)?;
-        }
-        return Ok(());
-    }
-    if d.contains('[') || d.contains("ptr") {
-        let size = if reg8(s).is_some() {
-            1
-        } else if reg32(s).is_some() {
-            4
-        } else {
-            8
-        };
-        let mem = mem_sized(d, size, ip)?;
-        if let Some(rs) = reg8(s) {
-            a.add(mem, rs).map_err(ice)?;
-        } else if let Some(rs) = reg32(s) {
-            a.add(mem, rs).map_err(ice)?;
-        } else if let Some(rs) = reg64(s) {
-            a.add(mem, rs).map_err(ice)?;
-        } else {
-            a.add(mem, parse_imm(s)? as i32).map_err(ice)?;
-        }
-        return Ok(());
-    }
-    if !bin32(a, rest, |a, d, s| a.add(d, s), |a, d, imm| a.add(d, imm))? {
-        bin(a, rest, |a, d, s| a.add(d, s), |a, d, imm| a.add(d, imm))?;
-    }
-    Ok(())
-}
-
-fn reg32(name: &str) -> Option<AsmRegister32> {
-    Some(match name.trim() {
-        "eax" => eax,
-        "ecx" => ecx,
-        "edx" => edx,
-        "ebx" => ebx,
-        "esp" => esp,
-        "ebp" => ebp,
-        "esi" => esi,
-        "edi" => edi,
-        "r8d" => r8d,
-        "r9d" => r9d,
-        "r10d" => r10d,
-        "r11d" => r11d,
-        "r12d" => r12d,
-        "r13d" => r13d,
-        "r14d" => r14d,
-        "r15d" => r15d,
-        _ => return None,
-    })
-}
-
-fn unary(
-    a: &mut CodeAssembler,
-    rest: &str,
-    op: impl FnOnce(&mut CodeAssembler, AsmRegister64) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<()> {
-    let rd = reg64(rest).ok_or_else(|| err("needs a register"))?;
-    op(a, rd).map_err(ice)?;
-    Ok(())
-}
-
-fn shift(
-    a: &mut CodeAssembler,
-    rest: &str,
-    op: impl FnOnce(&mut CodeAssembler, AsmRegister64, u32) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = reg64(d).ok_or_else(|| err("shift needs a register"))?;
-    let n = parse_imm(s)?;
-    if n > 63 {
-        return Err(err("shift count is too large"));
-    }
-    op(a, rd, n as u32).map_err(ice)?;
-    Ok(())
-}
-
-macro_rules! mem_size {
-    ($size:expr, $mem:expr) => {
-        match $size {
-            1 => byte_ptr($mem),
-            2 => word_ptr($mem),
-            4 => dword_ptr($mem),
-            _ => qword_ptr($mem),
-        }
-    };
-}
-
-fn mem_sized(text: &str, default_size: i32, _ip: u64) -> Result<AsmMemoryOperand> {
-    let (size, text) = strip_ptr_size(text, default_size);
-    if let Some(abs) = bare_abs(text) {
-        return sized_rip(size, abs);
-    }
-    mem_operand_sized(text, size)
-}
-
-fn strip_ptr_size(text: &str, default_size: i32) -> (i32, &str) {
-    let text = text.trim();
-    for (prefix, size) in [
-        ("byte ptr", 1),
-        ("word ptr", 2),
-        ("dword ptr", 4),
-        ("qword ptr", 8),
-        ("xmmword ptr", 16),
-    ] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            return (size, rest.trim());
+    // A demangled name may hold brackets or commas of its own.
+    if !text.as_bytes()[0].is_ascii_digit() && !text.starts_with('[') && !text.ends_with('}') {
+        if let Some(v) = (ctx.resolve)(text) {
+            return Ok(Some(Op::Imm(Val { v: v as i128, sym: true })));
         }
     }
-    (default_size, text)
+    let (mut text, bcst) = decorators(line, ctx, text)?;
+    if text.is_empty() {
+        return if bcst.is_some() { Err(err("broadcast needs a memory operand")) } else { Ok(None) };
+    }
+    let mut size = None;
+    let mut sized = false;
+    loop {
+        let (w, rest) = split_word(text);
+        if rest.is_empty() {
+            break;
+        }
+        match w.to_ascii_lowercase().as_str() {
+            "short" => line.dist = Dist::Short,
+            "near" => line.dist = Dist::Near,
+            "far" => line.far = true,
+            "ptr" => sized = true,
+            "offset" => {}
+            w => match size_word(w) {
+                Some(n) if !sized => {
+                    size = Some(n);
+                    sized = true;
+                }
+                _ => break,
+            },
+        }
+        text = rest;
+    }
+    if text.contains('[') && (sized || text.ends_with(']') || ctx_has_seg(ctx, text)) {
+        let mut m = parse_mem(ctx, text)?;
+        m.size = size;
+        m.bcst = bcst;
+        return Ok(Some(Op::Mem(m)));
+    }
+    if bcst.is_some() {
+        return Err(err("broadcast needs a memory operand"));
+    }
+    if sized {
+        // `qword sym` is the MASM way to write `[sym]`.
+        let disp = eval(ctx, text)?;
+        if !disp.sym {
+            return Err(err(format!("memory operand {text} needs brackets")));
+        }
+        return Ok(Some(Op::Mem(Mem { size, scale: 1, disp, ..Mem::default() })));
+    }
+    if let Some(r) = ctx.reg(text) {
+        return Ok(Some(Op::Reg(r)));
+    }
+    let b = text.as_bytes();
+    if line.dist == Dist::Auto && (16..=17).contains(&b.len()) && b[b.len() - 1] == b'h' && b[0] == b'0' {
+        line.printed_near = true;
+    }
+    Ok(Some(Op::Imm(eval(ctx, text)?)))
 }
 
-fn sized_rip(size: i32, abs: u64) -> Result<AsmMemoryOperand> {
-    let disp = abs as i64;
-    Ok(match size {
-        1 => byte_ptr(iced_x86::Register::RIP) + disp,
-        2 => word_ptr(iced_x86::Register::RIP) + disp,
-        4 => dword_ptr(iced_x86::Register::RIP) + disp,
-        _ => qword_ptr(iced_x86::Register::RIP) + disp,
-    })
+fn ctx_has_seg(ctx: &Ctx<'_>, text: &str) -> bool {
+    text.split_once(':').and_then(|(s, _)| ctx.reg(s)).is_some_and(|r| r.is_segment_register())
 }
 
-fn mem_operand(text: &str) -> Result<AsmMemoryOperand> {
-    mem_operand_sized(text, 8)
+fn take_seg<'t>(ctx: &Ctx<'_>, m: &mut Mem, text: &'t str) -> Result<&'t str> {
+    if let Some((s, rest)) = text.split_once(':') {
+        if let Some(r) = ctx.reg(s).filter(|r| r.is_segment_register()) {
+            if m.seg != Register::None {
+                return Err(err("only one segment override"));
+            }
+            m.seg = r;
+            return Ok(rest.trim());
+        }
+    }
+    Ok(text)
 }
 
-fn mem_operand_sized(text: &str, size: i32) -> Result<AsmMemoryOperand> {
-    let text = text.trim();
-    let (_size, text) = strip_ptr_size(text, size);
-    let size = _size;
-    let inner = text
+fn parse_mem(ctx: &Ctx<'_>, text: &str) -> Result<Mem> {
+    let mut m = Mem { scale: 1, ..Mem::default() };
+    let text = take_seg(ctx, &mut m, text)?;
+    let mut inner = text
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| err("memory operand needs [base], [base+disp], or [base+index*scale]"))?;
-    let inner: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut base = None;
-    let mut index = None;
-    let mut scale = 1i32;
-    let mut disp = 0i32;
-    let mut saw_disp = false;
-    let mut rip_base = false;
-    for term in split_mem_terms(&inner)? {
-        if let Some((reg, sc)) = scaled(&term)? {
-            if index.is_some() {
-                return Err(err("only one index register"));
-            }
-            if reg64_name_is_rsp(&term) {
-                return Err(err("rsp cannot be an index"));
-            }
-            index = Some(reg);
-            scale = sc;
-        } else if term == "rip" {
-            if base.is_some() || rip_base {
-                return Err(err("only one base register"));
-            }
-            rip_base = true;
-        } else if let Some(reg) = reg64(&term) {
-            if base.is_none() && !rip_base {
-                base = Some(reg);
-            } else if index.is_none() {
-                index = Some(reg);
-                scale = 1;
-            } else {
-                return Err(err("only one base register"));
-            }
-        } else {
-            if saw_disp {
-                return Err(err(format!("bad memory term {term}")));
-            }
-            disp = parse_disp(&term)?;
-            saw_disp = true;
+        .ok_or_else(|| err(format!("bad memory operand {text}")))?
+        .trim();
+    inner = take_seg(ctx, &mut m, inner)?;
+    let (w, rest) = split_word(inner);
+    if !rest.is_empty() {
+        match w.to_ascii_lowercase().as_str() {
+            "rel" => (m.reach, inner) = (Reach::Rel, rest),
+            "abs" => (m.reach, inner) = (Reach::Abs, rest),
+            _ => {}
         }
     }
-    if rip_base && index.is_some() {
-        return Err(err("rip memory cannot have an index"));
-    }
-    Ok(match (base, index, rip_base) {
-        (Some(base), Some(index), false) => mem_size!(size, base + index * scale + disp),
-        (Some(base), None, false) => mem_size!(size, base + disp),
-        (None, Some(index), false) => mem_size!(size, index * scale + disp),
-        (None, None, true) => mem_size!(size, iced_x86::Register::RIP) + disp,
-        _ => return Err(err("memory operand needs a register")),
-    })
-}
-
-fn split_mem_terms(inner: &str) -> Result<Vec<String>> {
     if inner.is_empty() {
         return Err(err("empty memory operand"));
     }
-    let mut terms = Vec::new();
-    let mut cur = String::new();
-    for c in inner.chars() {
-        if (c == '+' || c == '-') && !cur.is_empty() {
-            terms.push(std::mem::take(&mut cur));
-            if c == '-' {
-                cur.push('-');
+    if !inner.as_bytes()[0].is_ascii_digit() && ctx.reg(inner).is_none() {
+        if let Some(v) = (ctx.resolve)(inner) {
+            m.disp = Val { v: v as i128, sym: true };
+            return Ok(m);
+        }
+    }
+
+    // Split on top-level + and -.
+    let mut terms: Vec<(bool, &str)> = Vec::new();
+    let (mut depth, mut start, mut neg, mut quote) = (0i32, 0usize, false, None);
+    for (i, c) in inner.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, '+' | '-') if depth == 0 => {
+                let term = inner[start..i].trim();
+                if term.is_empty() && start != 0 {
+                    return Err(err(format!("bad memory operand [{inner}]")));
+                }
+                if !term.is_empty() {
+                    terms.push((neg, term));
+                }
+                neg = c == '-';
+                start = i + 1;
             }
-        } else {
-            cur.push(c);
+            _ => {}
         }
     }
-    if !cur.is_empty() {
-        terms.push(cur);
+    let last = inner[start..].trim();
+    if last.is_empty() {
+        return Err(err(format!("bad memory operand [{inner}]")));
     }
-    if terms.is_empty() {
-        return Err(err("empty memory operand"));
-    }
-    Ok(terms)
-}
+    terms.push((neg, last));
 
-fn scaled(term: &str) -> Result<Option<(AsmRegister64, i32)>> {
-    let Some((reg, raw)) = term.split_once('*') else {
-        return Ok(None);
-    };
-    let reg = reg64(reg).ok_or_else(|| err(format!("bad index {reg}")))?;
-    let scale = parse_imm(raw)? as i32;
-    if !matches!(scale, 1 | 2 | 4 | 8) {
-        return Err(err("scale must be 1, 2, 4, or 8"));
-    }
-    Ok(Some((reg, scale)))
-}
-
-fn reg64_name_is_rsp(term: &str) -> bool {
-    term.split_once('*').is_some_and(|(reg, _)| reg == "rsp")
-}
-
-fn parse_disp(text: &str) -> Result<i32> {
-    let text = text.trim();
-    let neg = text.starts_with('-');
-    let text = text.trim_start_matches(['+', '-']);
-    let value = parse_imm(text)? as i64;
-    let value = if neg { -value } else { value };
-    i32::try_from(value).map_err(|_| err("displacement does not fit in 32 bits"))
-}
-
-fn bin32(
-    a: &mut CodeAssembler,
-    rest: &str,
-    rr: impl FnOnce(&mut CodeAssembler, AsmRegister32, AsmRegister32) -> std::result::Result<(), iced_x86::IcedError>,
-    ri: impl FnOnce(&mut CodeAssembler, AsmRegister32, i32) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<bool> {
-    let (d, s) = split_ops(rest)?;
-    let Some(rd) = reg32(d) else {
-        return Ok(false);
-    };
-    if let Some(rs) = reg32(s) {
-        rr(a, rd, rs).map_err(ice)?;
-    } else if !s.contains('[') {
-        ri(a, rd, parse_imm(s)? as i32).map_err(ice)?;
-    } else {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn nop(a: &mut CodeAssembler, rest: &str) -> Result<()> {
-    let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes: &[u8] = match compact.as_str() {
-        "" => return a.nop().map_err(ice),
-        "[rax]" => &[0x0f, 0x1f, 0x00],
-        "[rax+rax]" => &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
-        _ => return Err(err(format!("nop {rest} is not built in"))),
-    };
-    a.db(bytes).map_err(ice)?;
-    Ok(())
-}
-
-fn inc_dec(a: &mut CodeAssembler, rest: &str, inc: bool) -> Result<()> {
-    if let Some(reg) = reg64(rest) {
-        if inc {
-            a.inc(reg).map_err(ice)?;
-        } else {
-            a.dec(reg).map_err(ice)?;
+    let mut plain: Vec<Register> = Vec::new();
+    for (neg, term) in terms {
+        if let Some(r) = ctx.reg(term) {
+            if neg {
+                return Err(err("a register cannot be subtracted"));
+            }
+            plain.push(r);
+            continue;
         }
-    } else if let Some(reg) = reg32(rest) {
-        if inc {
-            a.inc(reg).map_err(ice)?;
-        } else {
-            a.dec(reg).map_err(ice)?;
-        }
-    } else {
-        return Err(err("inc/dec needs a register"));
-    }
-    Ok(())
-}
-
-fn jump_or_call(a: &mut CodeAssembler, rest: &str, ip: u64, jump: bool) -> Result<()> {
-    let rest = jump_target(rest);
-    if let Some(reg) = reg64(rest) {
-        if jump {
-            a.jmp(reg).map_err(ice)?;
-        } else {
-            a.call(reg).map_err(ice)?;
-        }
-    } else if rest.contains('[') || rest.contains("ptr") {
-        let mem = mem_sized(rest, 8, ip)?;
-        if jump {
-            a.jmp(mem).map_err(ice)?;
-        } else {
-            a.call(mem).map_err(ice)?;
-        }
-    } else {
-        let dest = parse_imm(rest)?;
-        if jump {
-            a.jmp(dest).map_err(ice)?;
-        } else {
-            a.call(dest).map_err(ice)?;
-        }
-    }
-    Ok(())
-}
-
-fn imul(a: &mut CodeAssembler, rest: &str) -> Result<()> {
-    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-    if parts.len() == 3 {
-        let rd = reg64(parts[0]).ok_or_else(|| err("imul needs a register"))?;
-        let rs = reg64(parts[1]).ok_or_else(|| err("imul needs a register"))?;
-        a.imul_3(rd, rs, parse_imm(parts[2])? as i32).map_err(ice)?;
-        return Ok(());
-    }
-    let (d, s) = split_ops(rest)?;
-    let rd = reg64(d).ok_or_else(|| err("imul needs a register"))?;
-    let rs = reg64(s).ok_or_else(|| err("imul needs a register"))?;
-    a.imul_2(rd, rs).map_err(ice)?;
-    Ok(())
-}
-
-fn movsxd(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = reg64(d).ok_or_else(|| err("movsxd needs a 64-bit destination"))?;
-    if s.contains('[') || s.contains("ptr") {
-        a.movsxd(rd, mem_sized(s, 4, ip)?).map_err(ice)?;
-    } else {
-        let rs = reg32(s).ok_or_else(|| err("movsxd source must be a 32-bit register or memory"))?;
-        a.movsxd(rd, rs).map_err(ice)?;
-    }
-    Ok(())
-}
-
-fn xmm_bin(
-    a: &mut CodeAssembler,
-    rest: &str,
-    op: impl FnOnce(&mut CodeAssembler, AsmRegisterXmm, AsmRegisterXmm) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = xmm_reg(d).ok_or_else(|| err("xmm register"))?;
-    let rs = xmm_reg(s).ok_or_else(|| err("xmm register"))?;
-    op(a, rd, rs).map_err(ice)?;
-    Ok(())
-}
-
-fn xmm_rrr(
-    a: &mut CodeAssembler,
-    rest: &str,
-    xx: impl FnOnce(&mut CodeAssembler, AsmRegisterXmm, AsmRegisterXmm) -> std::result::Result<(), iced_x86::IcedError>,
-    xg: impl FnOnce(&mut CodeAssembler, AsmRegisterXmm, AsmRegister64) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = xmm_reg(d).ok_or_else(|| err("movq needs an xmm destination"))?;
-    if let Some(rs) = xmm_reg(s) {
-        xx(a, rd, rs).map_err(ice)?;
-    } else if let Some(rg) = reg64(s) {
-        xg(a, rd, rg).map_err(ice)?;
-    } else {
-        return Err(err("movq source must be xmm or a 64-bit register"));
-    }
-    Ok(())
-}
-
-fn xmm_movd(a: &mut CodeAssembler, rest: &str) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = xmm_reg(d).ok_or_else(|| err("movd needs an xmm destination"))?;
-    let rs = reg32(s).ok_or_else(|| err("movd source must be a 32-bit register"))?;
-    a.movd(rd, rs).map_err(ice)?;
-    Ok(())
-}
-
-fn pinsrq(a: &mut CodeAssembler, rest: &str) -> Result<()> {
-    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-    if parts.len() != 3 {
-        return Err(err("pinsrq xmm, reg, imm"));
-    }
-    let rd = xmm_reg(parts[0]).ok_or_else(|| err("pinsrq needs xmm"))?;
-    let rs = reg64(parts[1]).ok_or_else(|| err("pinsrq needs a 64-bit register"))?;
-    a.pinsrq(rd, rs, parse_imm(parts[2])? as u32).map_err(ice)?;
-    Ok(())
-}
-
-fn fld(a: &mut CodeAssembler, rest: &str, ip: u64) -> Result<()> {
-    if rest.contains('[') || rest.contains("ptr") {
-        let mem_text = rest.split(',').next_back().unwrap_or(rest).trim();
-        a.fld(mem_sized(mem_text, 8, ip)?).map_err(ice)?;
-        return Ok(());
-    }
-    let slot = rest.split("st(").nth(1).and_then(|s| s.chars().next()).and_then(|c| c.to_digit(10));
-    let reg = st_reg(slot.unwrap_or(0)).ok_or_else(|| err("fld needs st or memory"))?;
-    a.fld(reg).map_err(ice)?;
-    Ok(())
-}
-
-fn fs_alu(opcode: u8, rest: &str) -> Option<Vec<u8>> {
-    let (dest, src) = rest.split_once(',')?;
-    let src = src.trim().strip_prefix("fs:")?;
-    let disp = bare_abs(src)? as u32;
-    let code = gpr_code(dest.trim())?;
-    let rex = 0x48 | if code >= 8 { 0x04 } else { 0 };
-    let modrm = ((code & 7) << 3) | 0x04;
-    let mut out = vec![0x64, rex, opcode, modrm, 0x25];
-    out.extend(disp.to_le_bytes());
-    Some(out)
-}
-
-fn gpr_code(name: &str) -> Option<u8> {
-    Some(match name {
-        "rax" => 0,
-        "rcx" => 1,
-        "rdx" => 2,
-        "rbx" => 3,
-        "rsp" => 4,
-        "rbp" => 5,
-        "rsi" => 6,
-        "rdi" => 7,
-        "r8" => 8,
-        "r9" => 9,
-        "r10" => 10,
-        "r11" => 11,
-        "r12" => 12,
-        "r13" => 13,
-        "r14" => 14,
-        "r15" => 15,
-        _ => return None,
-    })
-}
-
-fn xmm_reg(name: &str) -> Option<AsmRegisterXmm> {
-    Some(match name.trim() {
-        "xmm0" => xmm0,
-        "xmm1" => xmm1,
-        "xmm2" => xmm2,
-        "xmm3" => xmm3,
-        "xmm4" => xmm4,
-        "xmm5" => xmm5,
-        "xmm6" => xmm6,
-        "xmm7" => xmm7,
-        "xmm8" => xmm8,
-        "xmm9" => xmm9,
-        "xmm10" => xmm10,
-        "xmm11" => xmm11,
-        "xmm12" => xmm12,
-        "xmm13" => xmm13,
-        "xmm14" => xmm14,
-        "xmm15" => xmm15,
-        _ => return None,
-    })
-}
-
-fn st_reg(n: u32) -> Option<AsmRegisterSt> {
-    Some(match n {
-        0 => st0,
-        1 => st1,
-        2 => st2,
-        3 => st3,
-        4 => st4,
-        5 => st5,
-        6 => st6,
-        7 => st7,
-        _ => return None,
-    })
-}
-
-fn bin(
-    a: &mut CodeAssembler,
-    rest: &str,
-    rr: impl FnOnce(&mut CodeAssembler, AsmRegister64, AsmRegister64) -> std::result::Result<(), iced_x86::IcedError>,
-    ri: impl FnOnce(&mut CodeAssembler, AsmRegister64, i32) -> std::result::Result<(), iced_x86::IcedError>,
-) -> Result<()> {
-    let (d, s) = split_ops(rest)?;
-    let rd = reg64(d).ok_or_else(|| err("destination must be a register"))?;
-    if let Some(rs) = reg64(s) {
-        rr(a, rd, rs).map_err(ice)?;
-    } else {
-        let imm = parse_imm(s)? as i32;
-        ri(a, rd, imm).map_err(ice)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use object::{Object, ObjectSection};
-
-    #[test]
-    fn basics() {
-        assert_eq!(assemble_line("nop", 0x1000).unwrap(), vec![0x90]);
-    }
-
-    #[test]
-    fn formatter_text_round_trips() {
-        let samples: &[&[u8]] = &[
-            &[0xf3, 0x0f, 0x1e, 0xfa],
-            &[0x90],
-            &[0x55],
-            &[0x48, 0x89, 0xe5],
-            &[0x48, 0x83, 0xec, 0x10],
-            &[0x31, 0xc0],
-            &[0xb9, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x8d, 0x45, 0xf0],
-            &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00],
-            &[0xbf, 0x20, 0x4e, 0x00, 0x00],
-            &[0xe9, 0xff, 0x00, 0x00, 0x00],
-            &[0xe8, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x89, 0x45, 0xf8],
-        ];
-        for bytes in samples {
-            let text = crate::disasm::disassemble(bytes, 0x1000, 1, 64)[0].text.clone();
-            let got = assemble_line(&text, 0x1000).unwrap_or_else(|e| panic!("{text}: {e}"));
-            assert_eq!(got, *bytes, "{text}");
-        }
-        assert_eq!(assemble_line("ret", 0x1000).unwrap(), vec![0xc3]);
-        assert_eq!(assemble_line("int3", 0x1000).unwrap(), vec![0xcc]);
-    }
-
-    #[test]
-    fn mov_and_call_round_trip_length() {
-        let mov = assemble_line("mov rax, 0x2a", 0x1000).unwrap();
-        assert!(mov.len() >= 3);
-        let call = assemble_line("call 0x1000", 0x1000).unwrap();
-        assert!(!call.is_empty());
-    }
-
-    #[test]
-    fn fixture_text_and_sse_round_trip() {
-        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
-        let data = std::fs::read(&path).expect("loop fixture");
-        let obj = object::File::parse(&*data).expect("elf");
-        let mut failures = Vec::new();
-        let mut seen = 0usize;
-        for section in obj.sections() {
-            let Ok(name) = section.name() else { continue };
-            if name != ".text" {
+        if let Some((a, b)) = term.split_once('*') {
+            let pair = match (ctx.reg(a), ctx.reg(b)) {
+                (Some(r), None) => Some((r, b)),
+                (None, Some(r)) => Some((r, a)),
+                _ => None,
+            };
+            if let Some((r, s)) = pair {
+                if neg {
+                    return Err(err("a register cannot be subtracted"));
+                }
+                if m.index != Register::None {
+                    return Err(err("only one index register"));
+                }
+                let scale = eval(ctx, s)?.v;
+                if !matches!(scale, 1 | 2 | 4 | 8) {
+                    return Err(err("scale must be 1, 2, 4, or 8"));
+                }
+                m.index = r;
+                m.scale = scale as u32;
                 continue;
             }
-            let Ok(bytes) = section.data() else { continue };
-            let decoded = crate::disasm::disassemble(bytes, section.address(), 100_000, 64);
-            for insn in decoded {
-                if insn.text.starts_with("db ") || insn.text == "db" {
-                    continue;
-                }
-                seen += 1;
-                match assemble_line(&insn.text, insn.addr) {
-                    Ok(got) => {
-                        let again = crate::disasm::disassemble(&got, insn.addr, 1, 64);
-                        let back = again.first().map(|d| d.text.as_str()).unwrap_or("");
-                        if back != insn.text {
-                            failures.push(format!("{:#x} {} -> {back} bytes {got:02x?}", insn.addr, insn.text));
-                        }
-                    }
-                    Err(e) => failures.push(format!("{:#x} {}: {e}", insn.addr, insn.text)),
-                }
-            }
         }
-        let extra: &[&[u8]] = &[
-            &[0x48, 0x8b, 0x04, 0x8b],
-            &[0xdd, 0x00],
-            &[0xd9, 0xc0],
-            &[0x0f, 0x57, 0xc0],
-            &[0xf2, 0x0f, 0x58, 0xc1],
-            &[0x66, 0x0f, 0x6e, 0xc0],
-        ];
-        for bytes in extra {
-            let text = crate::disasm::disassemble(bytes, 0x1000, 1, 64)[0].text.clone();
-            match assemble_line(&text, 0x1000) {
-                Ok(got) => {
-                    let back = crate::disasm::disassemble(&got, 0x1000, 1, 64);
-                    if back.first().map(|d| d.text.as_str()) != Some(text.as_str()) {
-                        failures.push(format!("extra {text} -> {}", back.first().map(|d| d.text.as_str()).unwrap_or("")));
-                    }
-                }
-                Err(e) => failures.push(format!("extra {text}: {e}")),
+        let v = eval(ctx, term)?;
+        m.disp.v += if neg { -v.v } else { v.v };
+        m.disp.sym |= v.sym;
+    }
+    for r in plain {
+        if r.is_vector_register() || r == Register::AL {
+            if m.index != Register::None {
+                return Err(err("only one index register"));
             }
+            m.index = r;
+        } else if m.base == Register::None {
+            m.base = r;
+        } else if m.index == Register::None {
+            m.index = r;
+        } else {
+            return Err(err("too many registers in memory operand"));
         }
-        assert!(seen > 50, "disassembled {seen} instructions");
-        assert!(failures.is_empty(), "{} failures\n{}", failures.len(), failures.join("\n"));
+    }
+    let is_sp = |r: Register| r == Register::RSP || r == Register::ESP;
+    if is_sp(m.index) {
+        if m.scale == 1 && m.base != Register::None && !is_sp(m.base) && !m.base.is_ip() {
+            std::mem::swap(&mut m.base, &mut m.index);
+        } else {
+            return Err(err("rsp cannot be an index"));
+        }
+    }
+    if m.base != Register::None && !(m.base.is_gpr64() || m.base.is_gpr32() || m.base.is_ip()) {
+        return Err(err("address registers must be 32-bit or 64-bit"));
+    }
+    if m.index != Register::None && !(m.index.is_gpr64() || m.index.is_gpr32() || m.index.is_vector_register() || m.index == Register::AL) {
+        return Err(err("address registers must be 32-bit or 64-bit"));
+    }
+    if m.base.is_ip() && m.index != Register::None {
+        return Err(err("rip memory cannot have an index"));
+    }
+    if m.index.is_gpr() && m.index != Register::AL && m.base.is_gpr() && m.base.size() != m.index.size() {
+        return Err(err("base and index registers must be the same size"));
+    }
+    if m.reach != Reach::Auto && (m.base != Register::None || m.index != Register::None) {
+        return Err(err("rel and abs apply to a plain address"));
+    }
+    Ok(m)
+}
+
+fn canonical(t: &Table, name: &str) -> String {
+    if t.by_name.contains_key(name) {
+        return name.into();
+    }
+    let fixed = match name {
+        "retn" | "retq" => "ret",
+        "sal" => "shl",
+        "wait" => "fwait",
+        "pushf" => "pushfq",
+        "popf" => "popfq",
+        "xlatb" => "xlat",
+        "retf" => "ret far",
+        "retfq" => "ret far",
+        "lret" => "ret far",
+        "movabs" => "mov",
+        "icebp" => "int1",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed.into();
+    }
+    for prefix in ["cmov", "set", "loop", "j"] {
+        let Some(cc) = name.strip_prefix(prefix) else { continue };
+        let cc = match cc {
+            "c" | "nae" => "b",
+            "nc" | "nb" => "ae",
+            "z" => "e",
+            "nz" => "ne",
+            "na" => "be",
+            "nbe" => "a",
+            "pe" => "p",
+            "po" => "np",
+            "nge" => "l",
+            "nl" => "ge",
+            "ng" => "le",
+            "nle" => "g",
+            _ => continue,
+        };
+        return format!("{prefix}{cc}");
+    }
+    name.into()
+}
+
+fn assemble(ctx: &Ctx<'_>, text: &str) -> Result<Vec<u8>> {
+    let mut line = Line::default();
+    let mut rest = text;
+    let word = loop {
+        let (w, r) = split_word(rest);
+        let w = w.to_ascii_lowercase();
+        rest = r;
+        match w.as_str() {
+            "lock" => line.lock = true,
+            "rep" | "repe" | "repz" => line.rep = true,
+            "repne" | "repnz" => line.repne = true,
+            "bnd" => line.bnd = true,
+            "notrack" => line.notrack = true,
+            "xacquire" => line.xacquire = true,
+            "xrelease" => line.xrelease = true,
+            "data16" | "o16" => line.data = 16,
+            "data64" | "o64" => line.data = 64,
+            "addr32" | "a32" => line.addr32 = true,
+            "hint-taken" => line.seg = Register::DS,
+            "hint-not-taken" => line.seg = Register::CS,
+            _ => match ctx.reg(&w) {
+                Some(s) if s.is_segment_register() => line.seg = s,
+                _ => break w,
+            },
+        }
+        if rest.is_empty() {
+            return Err(err(format!("{w} needs an instruction")));
+        }
+    };
+
+    let width = match word.as_str() {
+        "db" => 1,
+        "dw" => 2,
+        "dd" => 4,
+        "dq" => 8,
+        _ => 0,
+    };
+    if width > 0 {
+        return data(ctx, &word, width, rest);
     }
 
-    #[test]
-    fn memory_and_common_patches() {
-        assert_eq!(assemble_line("mov rax, [rbx]", 0x1000).unwrap(), vec![0x48, 0x8b, 0x03]);
-        assert_eq!(assemble_line("mov [rbx], rax", 0x1000).unwrap(), vec![0x48, 0x89, 0x03]);
-        assert_eq!(assemble_line("lea rax, [rbx+8]", 0x1000).unwrap(), vec![0x48, 0x8d, 0x43, 0x08]);
-        assert_eq!(assemble_line("syscall", 0x1000).unwrap(), vec![0x0f, 0x05]);
-        assert_eq!(assemble_line("leave", 0x1000).unwrap(), vec![0xc9]);
-        assert_eq!(assemble_line("shl rax, 3", 0x1000).unwrap(), vec![0x48, 0xc1, 0xe0, 0x03]);
-        assert_eq!(
-            assemble_line("mov rax, [rbx+rcx*4]", 0x1000).unwrap(),
-            vec![0x48, 0x8b, 0x04, 0x8b]
-        );
-        assert_eq!(
-            assemble_line("mov rax, [rbx+rcx*8+0x10]", 0x1000).unwrap(),
-            vec![0x48, 0x8b, 0x44, 0xcb, 0x10]
-        );
+    line.abs = word == "movabs";
+    if word == "retfq" {
+        line.data = 64;
     }
+    let mut name = canonical(ctx.t, &word);
+    let (next, after) = split_word(rest);
+    if next.eq_ignore_ascii_case("far") {
+        let joined = format!("{name} far");
+        if ctx.t.by_name.contains_key(&joined) {
+            name = joined;
+            rest = after;
+        } else {
+            line.far = true;
+            rest = after;
+        }
+    }
+    if name == "int" && eval(ctx, rest).is_ok_and(|v| v.v == 3) {
+        name = "int3".into();
+        rest = "";
+    }
+    let Some(ids) = ctx.t.by_name.get(&name) else {
+        return Err(err(format!("unknown instruction {word}")));
+    };
+
+    if !rest.is_empty() {
+        let whole = if rest.contains(',') && !rest.contains('[') { (ctx.resolve)(rest) } else { None };
+        if let Some(v) = whole {
+            line.ops.push(Op::Imm(Val { v: v as i128, sym: true }));
+        } else {
+            for part in split_commas(rest) {
+                if let Some(op) = parse_op(ctx, &mut line, part)? {
+                    line.ops.push(op);
+                }
+            }
+        }
+    }
+    if line.far && !name.ends_with(" far") {
+        let joined = format!("{name} far");
+        if let Some(ids) = ctx.t.by_name.get(&joined) {
+            return choose(ctx, &line, &joined, ids);
+        }
+    }
+    choose(ctx, &line, &name, ids)
+}
+
+fn data(ctx: &Ctx<'_>, word: &str, width: usize, rest: &str) -> Result<Vec<u8>> {
+    if rest.is_empty() {
+        return Err(err(format!("{word} needs a value")));
+    }
+    let mut out = Vec::new();
+    for part in split_commas(rest) {
+        let v = eval(ctx, part)?.v;
+        let bits = fit(v, width as u32 * 8).ok_or_else(|| err(format!("{part} does not fit in {word}")))?;
+        out.extend_from_slice(&bits.to_le_bytes()[..width]);
+    }
+    Ok(out)
+}
+
+/// The bit pattern of `v` in `bits`, accepting both signed and unsigned ranges.
+fn fit(v: i128, bits: u32) -> Option<u64> {
+    let lo = -(1i128 << (bits - 1));
+    let hi = (1i128 << bits) - 1;
+    if v < lo || v > hi {
+        return None;
+    }
+    Some((v & hi) as u64)
+}
+
+fn sext(v: u64, bits: u32) -> i64 {
+    let s = 64 - bits;
+    ((v << s) as i64) >> s
+}
+
+fn fits_i32(v: i128) -> bool {
+    v >= i32::MIN as i128 && v <= i32::MAX as i128
+}
+
+fn set_imm(insn: &mut Instruction, idx: u32, kind: K, v: i128) -> std::result::Result<(), String> {
+    let range = || format!("immediate {v:#x} is out of range");
+    let narrow = |bits: u32, field: u32| -> std::result::Result<i64, String> {
+        let s = sext(fit(v, bits).ok_or_else(range)?, bits);
+        if sext(s as u64, field) == s { Ok(s) } else { Err(range()) }
+    };
+    match kind {
+        K::imm8_const_1 => {
+            if v != 1 {
+                return Err(range());
+            }
+        }
+        K::imm4_m2z => {
+            if !(0..16).contains(&v) {
+                return Err(range());
+            }
+            insn.set_immediate8(v as u8);
+        }
+        K::imm8 => {
+            let b = fit(v, 8).ok_or_else(range)? as u8;
+            if insn.op_kind(idx) == OpKind::Immediate8_2nd { insn.set_immediate8_2nd(b) } else { insn.set_immediate8(b) }
+        }
+        K::imm16 => insn.set_immediate16(fit(v, 16).ok_or_else(range)? as u16),
+        K::imm32 => insn.set_immediate32(fit(v, 32).ok_or_else(range)? as u32),
+        K::imm64 => insn.set_immediate64(fit(v, 64).ok_or_else(range)?),
+        K::imm8sex16 => insn.set_immediate8to16(narrow(16, 8)? as i16),
+        K::imm8sex32 => insn.set_immediate8to32(narrow(32, 8)? as i32),
+        K::imm8sex64 => insn.set_immediate8to64(narrow(64, 8)?),
+        K::imm32sex64 => insn.set_immediate32to64(narrow(64, 32)?),
+        _ => return Err(range()),
+    }
+    Ok(())
+}
+
+fn size_matches(want: usize, have: usize, keyword: &str, kind: K) -> bool {
+    if keyword.is_empty() {
+        // Encodings without a size keyword (`lea`, `fxsave`) take any.
+        return true;
+    }
+    if size_word(keyword) == Some(want) || want == have {
+        return true;
+    }
+    // Gather and scatter are often written with the vector width.
+    match vsib_class(kind) {
+        Register::None => false,
+        v => want == v.size(),
+    }
+}
+
+enum Miss {
+    Shape,
+    Why(String),
+}
+
+fn why<T>(s: impl Into<String>) -> std::result::Result<T, Miss> {
+    Err(Miss::Why(s.into()))
+}
+
+struct Cand<'f> {
+    form: &'f Form,
+    bytes: Vec<u8>,
+    rank: (u8, u8, usize, u8, usize),
+}
+
+fn map_reg(r: Register, actual: Register, shown: Register) -> Option<(Register, bool)> {
+    if same_class(r, shown) {
+        return Some((if actual == shown { r } else { reg_at(actual.base(), r.number()) }, false));
+    }
+    if actual != shown && same_class(r, actual) {
+        return Some((r, true));
+    }
+    None
+}
+
+fn try_form<'f>(ctx: &Ctx<'_>, line: &Line, form: &'f Form, enc: &mut Encoder, order: usize) -> std::result::Result<Cand<'f>, Miss> {
+    if form.slots.len() != line.ops.len() {
+        return Err(Miss::Shape);
+    }
+    let code = form.proto.code();
+    let info = code.op_code();
+    let mut insn = form.proto;
+    let mut loose = form.alias as u8;
+    let mut far_abs = 0u8;
+    let mut rip_off: Option<i128> = None;
+    let mut has_mask_slot = false;
+
+    for (slot, op) in form.slots.iter().zip(&line.ops) {
+        match (*slot, *op) {
+            (Slot::Reg { idx, actual, shown, fixed }, Op::Reg(r)) => {
+                if fixed {
+                    if r != shown && r != actual {
+                        return Err(Miss::Shape);
+                    }
+                } else {
+                    let (reg, relaxed) = map_reg(r, actual, shown).ok_or(Miss::Shape)?;
+                    loose += relaxed as u8;
+                    insn.set_op_register(idx, reg);
+                }
+            }
+            (Slot::Reg2 { actual }, Op::Reg(r)) => {
+                if !same_class(r, actual) {
+                    return Err(Miss::Shape);
+                }
+                insn.set_op_register(0, r);
+                insn.set_op_register(1, r);
+            }
+            (Slot::Fixed(f), Op::Reg(r)) if f == r => {}
+            (Slot::Mask, Op::Reg(r)) if r.is_k() => {
+                if r == Register::K0 {
+                    return why("k0 cannot be a write mask");
+                }
+                insn.set_op_mask(r);
+                has_mask_slot = true;
+            }
+            (Slot::Seg, Op::Reg(r)) if r.is_segment_register() => insn.set_segment_prefix(r),
+            (Slot::Imm { idx, kind }, Op::Imm(v)) => set_imm(&mut insn, idx, kind, v.v).map_err(Miss::Why)?,
+            (Slot::Branch { kind }, Op::Imm(v)) => {
+                let target = fit(v.v, 64).ok_or_else(|| Miss::Why("branch target is out of range".into()))?;
+                if line.dist == Dist::Short && kind != K::br64_1 {
+                    return why("branch target is too far for a short jump");
+                }
+                if line.dist == Dist::Near && kind == K::br64_1 && (code.is_jcc_short() || code.is_jmp_short()) {
+                    return Err(Miss::Shape);
+                }
+                if line.printed_near && (code.is_jcc_short() || code.is_jmp_short()) {
+                    loose += 1;
+                }
+                insn.set_near_branch64(target);
+            }
+            (Slot::Mem { kind }, Op::Mem(m)) => {
+                if is_string_kind(kind) {
+                    let (r64, r32) = match kind {
+                        K::seg_rSI => (Register::RSI, Register::ESI),
+                        K::seg_rBX_al => (Register::RBX, Register::EBX),
+                        _ => (Register::RDI, Register::EDI),
+                    };
+                    let index_ok = m.index == Register::None || (kind == K::seg_rBX_al && m.index == Register::AL);
+                    if !index_ok || m.disp.v != 0 || m.scale != 1 || (m.base != r64 && m.base != r32) {
+                        return Err(Miss::Shape);
+                    }
+                    if let Some(s) = m.size {
+                        if !size_matches(s, form.mem_size, form.mem_keyword, kind) {
+                            return why("memory operand size does not match");
+                        }
+                    }
+                    let a32 = m.base == r32;
+                    for (i, k) in info.op_kinds().iter().enumerate() {
+                        if is_string_kind(*k) {
+                            set_string(&mut insn, i as u32, *k, a32 || line.addr32);
+                        }
+                    }
+                    if kind != K::es_rDI && m.seg != Register::None {
+                        insn.set_segment_prefix(m.seg);
+                    }
+                    continue;
+                }
+                let v = vsib_class(kind);
+                if (v == Register::None && m.index.is_vector_register()) || (v != Register::None && !same_class(v, m.index)) || m.index == Register::AL {
+                    return Err(Miss::Shape);
+                }
+                if let Some(n) = m.bcst {
+                    if form.bcst == 0 || (n != 0 && n != form.bcst) {
+                        return why("broadcast does not match this instruction");
+                    }
+                    insn.set_is_broadcast(true);
+                    if let Some(s) = m.size {
+                        if s != form.bcst_size && size_word(form.bcst_keyword) != Some(s) && s != form.mem_size {
+                            return why("memory operand size does not match");
+                        }
+                    }
+                } else if let Some(s) = m.size {
+                    if !size_matches(s, form.mem_size, form.mem_keyword, kind) {
+                        return why("memory operand size does not match");
+                    }
+                    if form.mem_keyword.is_empty() {
+                        loose += 1;
+                    }
+                }
+                let d = m.disp.v;
+                let plain = m.base == Register::None && m.index == Register::None;
+                insn.set_memory_base(m.base);
+                insn.set_memory_index(m.index);
+                insn.set_memory_index_scale(m.scale);
+                insn.set_segment_prefix(m.seg);
+                if kind == K::mem_offs {
+                    if !plain || m.reach == Reach::Rel {
+                        return Err(Miss::Shape);
+                    }
+                    let addr = fit(d, 64).ok_or_else(|| Miss::Why("address is out of range".into()))?;
+                    if line.addr32 && addr > u32::MAX as u64 {
+                        return Err(Miss::Shape);
+                    }
+                    insn.set_memory_displ_size(if line.addr32 { 4 } else { 8 });
+                    insn.set_memory_displacement64(addr);
+                    if !line.abs && !line.addr32 {
+                        far_abs = 2;
+                    }
+                } else if m.base.is_ip() {
+                    insn.set_memory_displ_size(8);
+                    if m.disp.sym {
+                        insn.set_memory_displacement64(d as u64);
+                    } else {
+                        if !fits_i32(d) {
+                            return why("displacement does not fit in 32 bits");
+                        }
+                        rip_off = Some(d);
+                        insn.set_memory_displacement64(if m.base == Register::EIP { ctx.ip as u32 as u64 } else { ctx.ip });
+                    }
+                } else if plain {
+                    let addr = fit(d, 64).ok_or_else(|| Miss::Why("address is out of range".into()))?;
+                    if line.abs {
+                        return Err(Miss::Shape);
+                    }
+                    let no_rip = matches!(kind, K::sibmem | K::mem_mpx | K::mem_mib) || line.addr32;
+                    let delta = addr.wrapping_sub(ctx.ip.wrapping_add(8)) as i64 as i128;
+                    let reachable = fits_i32(delta + 8) && fits_i32(delta - 8);
+                    let segmented = matches!(m.seg, Register::FS | Register::GS) || (m.seg != Register::None && fits_i32(addr as i64 as i128));
+                    let rel = match m.reach {
+                        Reach::Rel => true,
+                        Reach::Abs => false,
+                        Reach::Auto => !no_rip && !segmented && reachable,
+                    };
+                    if rel {
+                        insn.set_memory_base(Register::RIP);
+                        insn.set_memory_displ_size(8);
+                        insn.set_memory_displacement64(addr);
+                    } else if line.addr32 && addr <= u32::MAX as u64 {
+                        insn.set_memory_displ_size(4);
+                        insn.set_memory_displacement64(addr);
+                    } else if fits_i32(addr as i64 as i128) {
+                        insn.set_memory_displ_size(8);
+                        insn.set_memory_displacement64(addr);
+                    } else {
+                        return why("address is out of range for rip-relative or 32-bit absolute addressing");
+                    }
+                } else {
+                    let a32 = m.base.is_gpr32() || m.index.is_gpr32() || (line.addr32 && m.base == Register::None);
+                    let value = if a32 {
+                        fit(d, 32).ok_or_else(|| Miss::Why("displacement does not fit in 32 bits".into()))?
+                    } else {
+                        let s = fit(d, 64).map(|b| b as i64 as i128).unwrap_or(d);
+                        if !fits_i32(s) {
+                            return why("displacement does not fit in 32 bits");
+                        }
+                        s as i64 as u64
+                    };
+                    insn.set_memory_displacement64(value);
+                    insn.set_memory_displ_size(if m.base == Register::None {
+                        if a32 { 4 } else { 8 }
+                    } else if value == 0 {
+                        0
+                    } else {
+                        1
+                    });
+                }
+            }
+            _ => return Err(Miss::Shape),
+        }
+    }
+
+    if line.abs && !info.op_kinds().iter().any(|k| matches!(k, K::mem_offs | K::imm64)) {
+        return Err(Miss::Shape);
+    }
+    if line.far && !(code.is_jmp_far_indirect() || code.is_call_far_indirect() || code.mnemonic() == Mnemonic::Retf) {
+        return Err(Miss::Shape);
+    }
+    if form.data != line.data {
+        return why(if line.data != 0 { format!("data{} does not apply here", line.data) } else { format!("this form needs a data{} prefix", form.data) });
+    }
+    let stringy = info.op_kinds().iter().any(|k| is_string_kind(*k));
+    let explicit_string = stringy && form.slots.iter().any(|s| matches!(s, Slot::Mem { .. }));
+    if stringy && !explicit_string && line.addr32 {
+        for (i, k) in info.op_kinds().iter().enumerate() {
+            if is_string_kind(*k) {
+                set_string(&mut insn, i as u32, *k, true);
+            }
+        }
+    } else if !explicit_string && form.addr32 != line.addr32 && !(line.addr32 && form.slots.iter().any(|s| matches!(s, Slot::Mem { .. }))) {
+        return why("addr32 does not apply here");
+    }
+
+    // EVEX decorators.
+    if has_mask_slot {
+        if line.mask != Register::None {
+            return why("only one mask register");
+        }
+    } else if line.mask != Register::None {
+        if !info.can_use_op_mask_register() {
+            return why("this instruction takes no mask");
+        }
+        insn.set_op_mask(line.mask);
+    } else if info.require_op_mask_register() {
+        return why("this instruction needs a mask register");
+    } else {
+        insn.set_op_mask(Register::None);
+    }
+    if line.zero {
+        if !info.can_use_zeroing_masking() {
+            return why("this instruction takes no zeroing mask");
+        }
+        insn.set_zeroing_masking(true);
+    }
+    let in_mem = insn.op_kinds().any(|k| k == OpKind::Memory);
+    if line.rc != RoundingControl::None {
+        if !info.can_use_rounding_control() || in_mem {
+            return why("this instruction takes no rounding control");
+        }
+        insn.set_rounding_control(line.rc);
+    } else if form.proto.rounding_control() != RoundingControl::None && !info.ignores_rounding_control() {
+        return Err(Miss::Shape);
+    }
+    if line.sae {
+        if !info.can_suppress_all_exceptions() || in_mem {
+            return why("this instruction takes no {sae}");
+        }
+        insn.set_suppress_all_exceptions(true);
+    } else if form.proto.suppress_all_exceptions() {
+        return Err(Miss::Shape);
+    }
+
+    // Prefixes.
+    if line.lock {
+        if !info.can_use_lock_prefix() {
+            return why("lock does not apply here");
+        }
+        insn.set_has_lock_prefix(true);
+    }
+    if line.xacquire {
+        if !info.can_use_xacquire_prefix() {
+            return why("xacquire does not apply here");
+        }
+        insn.set_has_xacquire_prefix(true);
+    }
+    if line.xrelease {
+        if !info.can_use_xrelease_prefix() {
+            return why("xrelease does not apply here");
+        }
+        insn.set_has_xrelease_prefix(true);
+    }
+    if line.rep {
+        if !(info.can_use_rep_prefix() || form.proto.has_rep_prefix() || code == Code::Retnq) {
+            return why("rep does not apply here");
+        }
+        insn.set_has_rep_prefix(true);
+    }
+    if line.repne {
+        if !info.can_use_repne_prefix() {
+            return why("repne does not apply here");
+        }
+        insn.set_has_repne_prefix(true);
+    }
+    if line.bnd {
+        if !info.can_use_bnd_prefix() {
+            return why("bnd does not apply here");
+        }
+        insn.set_has_repne_prefix(true);
+    }
+    if line.notrack {
+        if !info.can_use_notrack_prefix() {
+            return why("notrack applies to an indirect jmp or call");
+        }
+        insn.set_segment_prefix(Register::DS);
+    }
+    if line.seg != Register::None {
+        insn.set_segment_prefix(line.seg);
+    }
+
+    let mut bytes = encode(enc, &insn, ctx.ip).map_err(Miss::Why)?;
+    if let Some(off) = rip_off {
+        let target = (ctx.ip as i128 + bytes.len() as i128 + off) as u64;
+        insn.set_memory_displacement64(if insn.memory_base() == Register::EIP { target as u32 as u64 } else { target });
+        bytes = encode(enc, &insn, ctx.ip).map_err(Miss::Why)?;
+    }
+    if !info.fwait() {
+        let back = decode(&bytes, ctx.ip);
+        if back.code() != code || back.len() != bytes.len() {
+            return why("invalid operands for this instruction");
+        }
+    }
+
+    let far_form = !line.far && (code.is_jmp_far_indirect() || code.is_call_far_indirect());
+    let class = (info.encoding() == EncodingKind::EVEX) as u8 + if far_form { 2 } else { 0 } + far_abs;
+    // On a tie, integer code stores (`mov r/m, r`) and vector code loads.
+    let kinds = info.op_kinds();
+    let tie = match kinds.first() {
+        Some(&k) if is_rm(k) && insn.op_kind(0) == OpKind::Register => {
+            if insn.op_register(0).is_gpr() && code.mnemonic() != Mnemonic::Movbe { 0 } else { 1 }
+        }
+        Some(_) if insn.op_count() > 1 && insn.op_register(0).is_gpr() => 1,
+        _ => 0,
+    };
+    let tie = if matches!(code, Code::Xchg_r16_AX | Code::Xchg_r32_EAX | Code::Xchg_r64_RAX) { 0 } else { tie };
+    let len = bytes.len();
+    Ok(Cand { form, bytes, rank: (loose, class, len, tie, order) })
+}
+
+thread_local! {
+    static ENCODER: RefCell<Encoder> = RefCell::new(Encoder::new(64));
+}
+
+fn choose(ctx: &Ctx<'_>, line: &Line, name: &str, ids: &[usize]) -> Result<Vec<u8>> {
+    let mut cands = Vec::new();
+    let mut reason: Option<String> = None;
+    ENCODER.with(|enc| {
+        let mut enc = enc.borrow_mut();
+        for (order, &id) in ids.iter().enumerate() {
+            match try_form(ctx, line, &ctx.t.forms[id], &mut enc, order) {
+                Ok(c) => cands.push(c),
+                Err(Miss::Why(w)) => {
+                    let weak = |r: &str| r.starts_with("memory operand size") || r.contains("data16") || r.contains("data64") || r.contains("addr32");
+                    if reason.as_deref().is_none_or(weak) {
+                        reason = Some(w);
+                    }
+                }
+                Err(Miss::Shape) => {}
+            }
+        }
+    });
+    if cands.is_empty() {
+        return Err(err(match reason {
+            Some(r) => format!("{name}: {r}"),
+            None => format!("invalid operands for {name}"),
+        }));
+    }
+    cands.sort_by_key(|c| c.rank);
+    let best = cands[0].rank;
+    cands.retain(|c| c.rank.0 == best.0 && c.rank.1 == best.1);
+
+    let unsized_mem = line.ops.iter().any(|o| matches!(o, Op::Mem(m) if m.size.is_none() && m.bcst.is_none()));
+    if unsized_mem && cands.iter().any(|c| c.form.mem_size != cands[0].form.mem_size) {
+        if cands.iter().any(|c| !c.form.shows_size) {
+            cands.retain(|c| !c.form.shows_size);
+        } else {
+            // Defaults the earlier assembler used.
+            let fallback = match name {
+                "mov" | "add" | "cmp" | "fld" | "push" | "pop" => Some(8),
+                "movzx" => Some(1),
+                _ => None,
+            };
+            match fallback.filter(|f| cands.iter().any(|c| c.form.mem_size == *f)) {
+                Some(f) => cands.retain(|c| c.form.mem_size == f),
+                None => {
+                    let mut words: Vec<&str> = Vec::new();
+                    let mut sizes: Vec<(usize, &str)> = cands.iter().map(|c| (c.form.mem_size, c.form.mem_keyword)).collect();
+                    sizes.sort();
+                    for (_, w) in sizes {
+                        if !w.is_empty() && !words.contains(&w) {
+                            words.push(w);
+                        }
+                    }
+                    if words.len() > 1 {
+                        return Err(err(format!("{name} needs a memory size: {} ptr", words.join(", "))));
+                    }
+                }
+            }
+        }
+    }
+    Ok(cands.swap_remove(0).bytes)
 }
