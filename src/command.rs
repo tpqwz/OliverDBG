@@ -1,5 +1,6 @@
 use crate::debugger::{compare_trace_text, Debugger, Resume, StopInfo, StopReason};
 use crate::error::{err, Result};
+use crate::expr;
 use crate::pattern::Pattern;
 use crate::scan::{self, ScanMode, ValueType};
 use std::path::Path;
@@ -489,8 +490,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "eval" => {
             let expr = after_words(line, 1);
-            let v = dbg.eval(expr.trim())?;
-            Ok(format!("{v:#x}"))
+            let v = dbg.eval_val(expr.trim())?;
+            Ok(expr::show(v))
         }
         "signal" => {
             let which = need(&args, 1)?;
@@ -725,32 +726,93 @@ fn cmd_bp(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr_tok = need(&args, 1)?;
     let addr = dbg.eval(addr_tok)?;
-    let mut condition = None;
-    if args.get(2).map(|s| s.eq_ignore_ascii_case("if")).unwrap_or(false) {
-        let expr = after_words(line, 3);
-        if expr.trim().is_empty() {
-            return Err(err("bp <addr> if <expr>"));
-        }
-        condition = Some(expr.trim().to_string());
-    }
-    dbg.set_soft_bp_full(addr, condition, false, None, false)?;
+    let rest = after_words(line, 2);
+    let (log, log_text, condition) = parse_bp_actions(&rest, false)?;
+    dbg.set_soft_bp_full(addr, condition, false, log.then_some(log_text.unwrap_or_default()), false)?;
     Ok(format!("soft breakpoint at {addr:#x}"))
 }
 
 fn cmd_bpo(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
-    dbg.set_soft_bp_full(addr, None, false, None, true)?;
+    let rest = after_words(line, 2);
+    let (_, _, condition) = parse_bp_actions(&rest, false)?;
+    dbg.set_soft_bp_full(addr, condition, false, None, true)?;
     Ok(format!("one-shot breakpoint at {addr:#x}"))
 }
 
 fn cmd_bplog(dbg: &Debugger, line: &str) -> Result<String> {
     let args = split_args(line);
     let addr = dbg.eval(need(&args, 1)?)?;
-    let text = after_words(line, 2);
-    let log_text = if text.trim().is_empty() { None } else { Some(text.trim().to_string()) };
-    dbg.set_soft_bp_full(addr, None, true, log_text, false)?;
+    let rest = after_words(line, 2);
+    let (_, log_text, condition) = parse_bp_actions(&rest, true)?;
+    dbg.set_soft_bp_full(addr, condition, true, log_text, false)?;
     Ok(format!("log breakpoint at {addr:#x}"))
+}
+
+/// `log` marks a breakpoint that writes its text. `if` is the stop or log condition.
+/// `bplog` treats the whole remainder as log text, except a trailing `if`.
+fn parse_bp_actions(rest: &str, log_only: bool) -> Result<(bool, Option<String>, Option<String>)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Ok((log_only, None, None));
+    }
+    let (body, condition) = split_if(rest);
+    let condition = match condition {
+        Some(expr) if expr.is_empty() => {
+            return Err(err(if log_only {
+                "bplog <addr> [text] [if <expr>]"
+            } else {
+                "bp <addr> [log [text]] [if <expr>]"
+            }));
+        }
+        Some(expr) => Some(expr.to_string()),
+        None => None,
+    };
+    if log_only {
+        let text = body.trim();
+        let log_text = if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        };
+        return Ok((true, log_text, condition));
+    }
+    if body.is_empty() {
+        return Ok((false, None, condition));
+    }
+    let mut words = body.splitn(2, char::is_whitespace);
+    let head = words.next().unwrap_or("");
+    if !head.eq_ignore_ascii_case("log") {
+        return Err(err("bp <addr> [log [text]] [if <expr>]"));
+    }
+    let text = words.next().unwrap_or("").trim();
+    let log_text = if text.is_empty() {
+        Some(String::new())
+    } else {
+        Some(text.to_string())
+    };
+    Ok((true, log_text, condition))
+}
+
+fn split_if(rest: &str) -> (&str, Option<&str>) {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        let at_word = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if at_word
+            && bytes.len() >= i + 2
+            && bytes[i..].len() >= 2
+            && rest[i..].get(..2).is_some_and(|w| w.eq_ignore_ascii_case("if"))
+            && (i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace())
+        {
+            let before = rest[..i].trim_end();
+            let after = rest[i + 2..].trim();
+            return (before, Some(after));
+        }
+        i += 1;
+    }
+    (rest, None)
 }
 
 fn cmd_bpm(dbg: &Debugger, cmd: &str, args: &[String]) -> Result<String> {
@@ -1110,8 +1172,13 @@ fn fmt_bps(dbg: &Debugger) -> String {
         } else {
             format!("  {}", bp.source)
         };
+        let log = if bp.log.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", bp.log)
+        };
         out.push_str(&format!(
-            "{on} {:#x} {} hits {} {}{source}\n",
+            "{on} {:#x} {} hits {} {}{log}{source}\n",
             bp.addr, bp.kind, bp.hits, bp.condition
         ));
     }
@@ -1329,12 +1396,12 @@ sn | srcnext               step over calls until the source line changes
 p | so                     step over
 rtr                        step out
 rt <expr>                  run until address
-bp <expr> [if <expr>]      software breakpoint. file:line is decimal. hits is the count
-bpo <expr>                 one-shot breakpoint. it fires once and is removed
+bp <expr> [log [text]] [if <expr>]  software breakpoint. log writes and still stops. file:line is decimal. hits is the count
+bpo <expr> [if <expr>]     one-shot breakpoint. it fires once and is removed
 bph <expr>                 hardware execute breakpoint
 bpm <expr> w|rw|x [size]   memory breakpoint. size 1/2/4/8 aligned uses DR
 whatwrite <expr> [size]    hardware write watch
-bplog <expr> [text]        log and continue. {expr} is evaluated, including hits
+bplog <expr> [text] [if <expr>]  log and continue. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    set zf 0 clears that flag. any other value sets it

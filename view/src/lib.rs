@@ -40,6 +40,7 @@ enum Line {
         enabled: bool,
         kind: String,
         condition: String,
+        log: String,
         hits: u32,
         source: String,
     },
@@ -506,6 +507,8 @@ struct Bp {
     kind: String,
     enabled: bool,
     condition: String,
+    #[serde(default)]
+    log: String,
     #[serde(default)]
     hits: u32,
     #[serde(default)]
@@ -1079,6 +1082,7 @@ extern "C" fn bp_body(api: *const ViewApi) {
                 enabled: bp.enabled,
                 kind: bp.kind,
                 condition: bp.condition,
+                log: bp.log,
                 hits: bp.hits,
                 source: bp.source,
             }
@@ -1093,6 +1097,7 @@ extern "C" fn bp_line(api: *const ViewApi) {
         enabled,
         kind,
         condition,
+        log,
         hits,
         source,
     } = LINE.with(|c| take_line(&c))
@@ -1105,7 +1110,12 @@ extern "C" fn bp_line(api: *const ViewApi) {
     } else {
         format!("  {source}")
     };
-    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}{source}##bmenu-{addr:x}");
+    let log = if log.is_empty() {
+        String::new()
+    } else {
+        format!("  {log}")
+    };
+    let line = format!("{mark} {addr:#x}  hits {hits}  {kind}  {condition}{log}{source}##bmenu-{addr:x}");
     if selectable(
         api,
         &line,
@@ -1316,7 +1326,7 @@ extern "C" fn watch_line(api: *const ViewApi) {
 }
 
 extern "C" fn watch_bar(api: *const ViewApi) {
-    text_edit(api, "watch", "expression, hex", 220.0);
+    text_edit(api, "watch", "expression", 220.0);
     if button(api, "add") {
         let expr = text_of(api, "watch");
         command(api, &format!("watch {}", expr.trim()));
