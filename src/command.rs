@@ -391,7 +391,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
                 dbg.refs_text()
             }
         }
-        "sig" => dbg.signatures(),
+        "sig" => dbg.signatures(args.get(1).map(String::as_str).unwrap_or("")),
         "profile" => {
             if args.get(1).is_some_and(|word| word == "time") {
                 Ok(dbg.profile_time())
@@ -1852,6 +1852,7 @@ find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or fin
 findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
 analyze                    functions, xrefs, and referenced strings
+sig [name]                 library functions recognized from signatures
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
 nextscan <mode> [value] [hi] | scanlist
 freeze <expr> [len] | unfreeze <expr> | freezes
@@ -1881,6 +1882,7 @@ mod tests {
         assert!(help.contains("findnext"));
         assert!(help.contains("utf16"));
         assert!(help.contains("imports [module]"));
+        assert!(help.contains("sig [name]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }

@@ -953,8 +953,10 @@ impl Debugger {
     pub fn refs_text(&self) -> Result<String> {
         self.inner.borrow().refs_text()
     }
-    pub fn signatures(&self) -> Result<String> {
-        self.inner.borrow().signatures()
+    pub fn signatures(&self, filter: &str) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        Ok(inner.signatures(filter))
     }
     pub fn graph(&self, addr: u64) -> Result<String> {
         let text = self.inner.borrow().graph_text(addr)?;
@@ -7443,6 +7445,7 @@ impl Inner {
                 self.add_data_xref(target, from);
             }
         }
+        self.apply_library_signatures();
         for addr in self.funcs.clone() {
             if self.labels.contains_key(&addr) || symbols::symbolize(&self.modules, addr).is_some_and(|s| !s.contains('+')) {
                 continue;
@@ -7618,18 +7621,74 @@ impl Inner {
         }
     }
 
-    fn signatures(&self) -> Result<String> {
+    fn signatures(&mut self, filter: &str) -> String {
+        let hits = self.apply_library_signatures();
+        let filter = filter.trim().to_ascii_lowercase();
         let mut out = String::new();
-        for (name, bytes) in SIGNATURES {
-            for addr in self.search_mem(bytes, 16)? {
-                out.push_str(&format!("{name} {addr:#x}\n"));
+        for (addr, name) in hits {
+            if !filter.is_empty() && !name.to_ascii_lowercase().contains(&filter) {
+                continue;
             }
+            out.push_str(&format!("{name} {addr:#x}\n"));
         }
         if out.is_empty() {
-            Ok("no signature".into())
+            "no signature".into()
         } else {
-            Ok(out)
+            out
         }
+    }
+
+    /// Recognize library functions in executable mappings and name an unnamed match.
+    fn apply_library_signatures(&mut self) -> Vec<(u64, &'static str)> {
+        let mut hits = Vec::new();
+        let regions: Vec<Region> = self
+            .maps
+            .iter()
+            .filter(|region| region.readable && region.executable)
+            .filter(|region| {
+                !region.path.contains("[vvar]")
+                    && !region.path.contains("[vdso]")
+                    && !region.path.contains("[vsyscall]")
+            })
+            .cloned()
+            .collect();
+        for region in regions {
+            if hits.len() >= crate::libsig::MAX_HITS {
+                break;
+            }
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            for (off, name) in crate::libsig::scan(&buf) {
+                let addr = region.start + off as u64;
+                hits.push((addr, name));
+                self.name_library_hit(addr, name);
+                if hits.len() >= crate::libsig::MAX_HITS {
+                    break;
+                }
+            }
+        }
+        hits.sort_by_key(|hit| hit.0);
+        hits.dedup_by_key(|hit| hit.0);
+        hits
+    }
+
+    fn name_library_hit(&mut self, addr: u64, name: &str) {
+        if self.exact_symbol(addr).is_some() {
+            return;
+        }
+        if let Some(existing) = self.labels.get(&addr) {
+            if !crate::libsig::is_auto_label(existing) {
+                return;
+            }
+        }
+        if self.label_names.get(name).is_some_and(|other| *other != addr) {
+            return;
+        }
+        if symbols::find_name(&self.modules, name).is_some_and(|other| other != addr) {
+            return;
+        }
+        self.set_label(addr, name);
+        self.funcs.insert(addr);
     }
 
     fn constant_symbol(&self, text: &str) -> Option<String> {
@@ -8642,8 +8701,6 @@ const XMM_NAMES: [&str; 16] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
     "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
 ];
-
-const SIGNATURES: &[(&str, &[u8])] = &[("dec_ecx", &[0xff, 0xc9])];
 
 const LOADLIB_C: &str = include_str!("../fixtures/loadlib.c");
 
