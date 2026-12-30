@@ -190,11 +190,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.only_thread(tid)?;
             Ok(format!("only {tid}"))
         }
-        "modbreak" => {
-            let off = args.get(1).is_some_and(|s| s == "off");
-            dbg.set_mod_break(!off)?;
-            Ok(if off { "modbreak off".into() } else { "modbreak on".into() })
-        }
+        "modbreak" => cmd_modbreak(dbg, &args[1..]),
         "forkfollow" => {
             let off = args.get(1).is_some_and(|s| s == "off");
             dbg.set_follow_fork(!off)?;
@@ -1300,6 +1296,22 @@ fn cmd_threadbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
     }
 }
 
+fn cmd_modbreak(dbg: &Debugger, args: &[String]) -> Result<String> {
+    match args {
+        [] => Ok(dbg.mod_break_text()),
+        [one] if one == "off" => {
+            dbg.set_mod_break(false)?;
+            Ok("modbreak off".into())
+        }
+        [one] if one == "on" => {
+            dbg.set_mod_break(true)?;
+            Ok("modbreak on".into())
+        }
+        [only, names @ ..] if only == "only" => dbg.set_mod_break_only(names),
+        _ => Err(err("modbreak [on|off|only <name>...]")),
+    }
+}
+
 fn cmd_threadexit(dbg: &Debugger, args: &[String]) -> Result<String> {
     match args.first().map(String::as_str) {
         None => Ok(if dbg.break_on_thread_exit() { "threadexit on" } else { "threadexit off" }.into()),
@@ -1510,7 +1522,7 @@ lua <path>                 run a script. command() runs one debugger command
 threadbreak [on|off]       stop when a thread is created
 threadexit [on|off]        stop when a thread is exiting and another thread remains
 only <tid>                 continue one thread. the others stay stopped
-modbreak [on|off]          stop when a new ELF is mapped, a constructor runs, or one is unmapped
+modbreak [on|off|only <name>...]  stop on a new ELF, its constructor, or an unmap. only limits that to the named modules
 forkfollow [on|off]        follow the child after fork. registers and memory then use it
 font <size>                window font size, 8 to 32. loaded on the next start
 color <rrggbb>             window panel color. loaded on the next start

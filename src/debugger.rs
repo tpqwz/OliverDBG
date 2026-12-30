@@ -367,6 +367,8 @@ struct Inner {
     bookmarks: HashSet<u64>,
     sig_act: HashMap<i32, SigAct>,
     mod_break: bool,
+    /// Empty while `modbreak` is on means every new module. Otherwise only these names.
+    mod_only: Vec<String>,
     known_mods: HashSet<String>,
     pending_module: Option<String>,
     pending_unload: Option<String>,
@@ -709,7 +711,17 @@ impl Debugger {
         self.inner.borrow_mut().start_thread(start)
     }
     pub fn set_mod_break(&self, on: bool) -> Result<()> {
-        self.inner.borrow_mut().set_mod_break(on)
+        self.inner.borrow_mut().set_mod_break(on, None)
+    }
+    pub fn set_mod_break_only(&self, names: &[String]) -> Result<String> {
+        if names.is_empty() {
+            return Err(err("modbreak only <name>..."));
+        }
+        self.inner.borrow_mut().set_mod_break(true, Some(names.to_vec()))?;
+        Ok(self.inner.borrow().mod_break_text())
+    }
+    pub fn mod_break_text(&self) -> String {
+        self.inner.borrow().mod_break_text()
     }
     pub fn sysmod_text(&self) -> Result<String> {
         self.inner.borrow().sysmod_text()
@@ -1588,6 +1600,7 @@ impl Inner {
             bookmarks: HashSet::new(),
             sig_act: HashMap::new(),
             mod_break: false,
+            mod_only: Vec::new(),
             known_mods: HashSet::new(),
             pending_module: None,
             pending_unload: None,
@@ -1816,6 +1829,9 @@ impl Inner {
         self.loader_brk = None;
         self.init_brks.clear();
         self.init_wait.clear();
+        self.known_mods.clear();
+        self.pending_module = None;
+        self.pending_unload = None;
         self.speed_site = None;
         self.speed_wait = None;
         self.speed_real = None;
@@ -1838,6 +1854,10 @@ impl Inner {
         self.capture()?;
         self.refresh()?;
         if self.mod_break {
+            // A restart clears the snapshot. Modules already mapped are not new.
+            if self.known_mods.is_empty() {
+                self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+            }
             let _ = self.arm_loader_hook();
         }
         let rip = self.regs.as_ref().map(|r| r.rip).unwrap_or(0);
@@ -1865,7 +1885,7 @@ impl Inner {
                 let fresh = !self.known_mods.is_empty() && !self.known_mods.contains(name);
                 // Heap, stack, and the loader cache are mappings, not loaded modules.
                 let elf = self.read_vec(*base, 4).ok().is_some_and(|bytes| elf_bytes(&bytes));
-                if fresh && elf {
+                if fresh && elf && self.module_is_chosen(name) {
                     if self.pending_module.is_none() {
                         self.pending_module = Some(short.clone());
                     }
@@ -1890,7 +1910,7 @@ impl Inner {
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| name.clone());
-                    if !is_shared_object(&short) {
+                    if !is_shared_object(&short) || !self.module_is_chosen(name) {
                         continue;
                     }
                     self.pending_unload = Some(short);
@@ -3114,18 +3134,54 @@ impl Inner {
         }
     }
 
-    fn set_mod_break(&mut self, on: bool) -> Result<()> {
+    fn mod_break_text(&self) -> String {
+        if !self.mod_break {
+            "modbreak off".into()
+        } else if self.mod_only.is_empty() {
+            "modbreak on".into()
+        } else {
+            format!("modbreak only {}", self.mod_only.join(" "))
+        }
+    }
+
+    /// A chosen name matches the module path, its file name, or that file name ignoring case.
+    fn module_is_chosen(&self, path: &str) -> bool {
+        if self.mod_only.is_empty() {
+            return true;
+        }
+        let short = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        self.mod_only.iter().any(|want| {
+            let want_short = Path::new(want)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| want.clone());
+            want.eq_ignore_ascii_case(path)
+                || want.eq_ignore_ascii_case(&short)
+                || want_short.eq_ignore_ascii_case(&short)
+        })
+    }
+
+    fn set_mod_break(&mut self, on: bool, only: Option<Vec<String>>) -> Result<()> {
         self.pending_module = None;
+        self.pending_unload = None;
         if !on {
             self.mod_break = false;
             self.drop_loader_hook();
             self.drop_init_hooks();
             return Ok(());
         }
+        match only {
+            Some(names) => self.mod_only = names,
+            None => self.mod_only.clear(),
+        }
         // Snapshot the modules already mapped so they are not reported as new.
         self.mod_break = false;
         let _ = self.refresh();
         self.known_mods = self.modules.iter().map(|module| module.name.clone()).collect();
+        self.drop_init_hooks();
         self.mod_break = true;
         self.arm_loader_hook()
     }

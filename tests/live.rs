@@ -1303,6 +1303,113 @@ fn init_array_stops_on_the_constructor() {
 }
 
 #[test]
+fn modbreak_only_stops_on_the_chosen_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    assert_eq!(dbg.command("modbreak").expect("query"), "modbreak off");
+    let chosen = dbg.command("modbreak only libm.so.6").expect("only libm");
+    assert_eq!(chosen, "modbreak only libm.so.6");
+    assert_eq!(dbg.command("modbreak").expect("query only"), "modbreak only libm.so.6");
+
+    dbg.command("restart").expect("restart");
+    let _bomb2 = Bomb::arm(dbg.pid().expect("pid after restart"));
+    dbg.set_blocking(true);
+    assert_eq!(
+        dbg.command("modbreak").expect("query after restart"),
+        "modbreak only libm.so.6"
+    );
+    reach_hit(&dbg);
+
+    // ctor.so is a new ELF, and it has a constructor. Neither stop is for libm.
+    let ctor_handle = call_until_ret(&dbg, "load_ctor");
+    assert_ne!(ctor_handle, 0, "dlopen ctor.so");
+    assert!(
+        dbg.modules().iter().any(|module| module.short() == "ctor.so"),
+        "ctor.so did not load"
+    );
+    assert!(
+        !dbg.modules().iter().any(|module| module.short().contains("libm")),
+        "libm was already mapped"
+    );
+
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let stop = dbg.command("g").expect("load libm");
+    assert!(dbg.breakpoints().is_empty(), "a user breakpoint planted the stop");
+    assert!(stop.contains(&format!("rip {hook:#x}")), "{stop}");
+    assert!(stop.contains("new module"), "{stop}");
+    assert!(stop.to_ascii_lowercase().contains("libm"), "{stop}");
+    assert!(!stop.contains("ctor"), "{stop}");
+    assert!(!stop.contains("breakpoint"), "{stop}");
+}
+
+#[test]
+fn modbreak_only_runs_past_an_unnamed_module_and_its_constructor() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only ctor.so").expect("only ctor");
+    // libm maps and runs its constructors. The chosen list does not include it.
+    let loaded = call_until_ret(&dbg, "load_extra");
+    assert_ne!(loaded, 0, "dlopen libm");
+    assert!(
+        dbg.modules().iter().any(|module| module.short().contains("libm")),
+        "libm did not load"
+    );
+
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let load = dbg.symbol("load_ctor").expect("load_ctor");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let mapped = dbg.command("g").expect("load ctor");
+    assert!(mapped.contains("new module"), "{mapped}");
+    assert!(mapped.contains("ctor.so"), "{mapped}");
+    assert!(mapped.contains(&format!("rip {hook:#x}")), "{mapped}");
+    let ctor = dbg.symbol("oliver_ctor").expect("oliver_ctor");
+    let init = dbg.command("g").expect("constructor");
+    assert!(init.contains(&format!("init_array {ctor:#x}")), "{init}");
+    assert_eq!(dbg.stop().expect("stop").rip, ctor);
+}
+
+#[test]
+fn modbreak_only_reports_unmap_of_the_chosen_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only libm.so.6").expect("only libm");
+    let hook = dbg.symbol("_dl_debug_state").expect("loader hook");
+    let cycle = dbg.symbol("cycle_extra").expect("cycle_extra");
+    dbg.command(&format!("set rip {cycle:x}")).expect("rip");
+    let loaded = dbg.command("g").expect("load");
+    assert!(loaded.contains("new module"), "{loaded}");
+    assert!(loaded.to_ascii_lowercase().contains("libm"), "{loaded}");
+    let mut gone = String::new();
+    for _ in 0..8 {
+        let stop = dbg.command("g").expect("continue");
+        if stop.contains("unmapped") {
+            gone = stop;
+            break;
+        }
+        assert!(stop.contains("init_array"), "{stop}");
+    }
+    assert!(gone.contains(&format!("rip {hook:#x}")), "{gone}");
+    assert!(gone.contains("unmapped"), "{gone}");
+    assert!(gone.to_ascii_lowercase().contains("libm"), "{gone}");
+}
+
+#[test]
+fn modbreak_on_still_stops_on_every_module() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+    dbg.command("modbreak only ctor.so").expect("only");
+    dbg.command("modbreak on").expect("all modules");
+    assert_eq!(dbg.command("modbreak").expect("query"), "modbreak on");
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    dbg.command(&format!("set rip {load:x}")).expect("rip");
+    let stop = dbg.command("g").expect("load");
+    assert!(stop.contains("new module"), "{stop}");
+    assert!(stop.to_ascii_lowercase().contains("libm"), "{stop}");
+}
+
+#[test]
 fn fork_follow_applies_registers_and_memory_to_the_child() {
     let (dbg, _bomb) = launched();
     reach_hit(&dbg);
