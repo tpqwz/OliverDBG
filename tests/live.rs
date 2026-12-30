@@ -3683,3 +3683,76 @@ fn breakpoints_and_restart_work_while_the_process_runs() {
     let listed = dbg.command("bl").expect("bl");
     assert!(listed.contains(&format!("{again:#x}")), "{listed}");
 }
+
+fn exportlib() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("exportlib.so")
+}
+
+fn reg(dbg: &Debugger, name: &str) -> u64 {
+    dbg.registers()
+        .expect("regs")
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("{name}"))
+        .value
+}
+
+#[test]
+fn loadlib_stops_after_the_library_is_mapped() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let text = dbg
+        .command(&format!("loadlib {}", exportlib().display()))
+        .expect("loadlib");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    assert!(text.contains("oliver_add"), "{text}");
+    assert!(text.contains("oliver_answer"), "{text}");
+    let maps = dbg.command("maps").expect("maps");
+    assert!(maps.contains("exportlib.so"), "{maps}");
+    let ready = dbg.symbol("oliver_loadlib_ready").expect("ready");
+    assert_eq!(reg(&dbg, "rip"), ready);
+    let listed = dbg.command("exports exportlib.so").expect("exports");
+    assert!(listed.contains("oliver_sum7"), "{listed}");
+}
+
+#[test]
+fn call_returns_an_export_and_restores_registers() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    dbg.command(&format!("loadlib {}", exportlib().display()))
+        .expect("loadlib");
+    let pid = dbg.pid().expect("pid");
+    let _bomb = Bomb::arm(pid);
+    let rip = reg(&dbg, "rip");
+    let rsp = reg(&dbg, "rsp");
+    let rax = reg(&dbg, "rax");
+    let sum = dbg.command("call oliver_add 3 4").expect("add");
+    assert!(sum.contains("0x7"), "{sum}");
+    assert_eq!(reg(&dbg, "rip"), rip);
+    assert_eq!(reg(&dbg, "rsp"), rsp);
+    assert_eq!(reg(&dbg, "rax"), rax);
+    let answer = dbg.command("call oliver_answer").expect("answer");
+    assert!(answer.contains("0x2a"), "{answer}");
+    let wide = dbg.command("call oliver_sum7 1 2 3 4 5 6 7").expect("sum7");
+    assert!(wide.contains("0x1c"), "{wide}");
+    assert_eq!(reg(&dbg, "rip"), rip);
+}
+
+#[test]
+fn loadlib_refuses_a_missing_library_and_a_live_session() {
+    let dbg = fresh();
+    dbg.set_blocking(true);
+    let err = dbg
+        .command("loadlib /tmp/oliverdbg-no-such-library.so")
+        .unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+    assert!(dbg.pid().is_none());
+
+    let (live, _bomb) = launched();
+    live.set_blocking(true);
+    let err = live
+        .command(&format!("loadlib {}", exportlib().display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("kill or detach"), "{err}");
+}
