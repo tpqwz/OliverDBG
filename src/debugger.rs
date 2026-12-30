@@ -16,6 +16,10 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 const PAGE: u64 = 4096;
+/// `si_code` values of a SIGTRAP: a finished single step, and an int3.
+const TRAP_BRKPT: i32 = 1;
+const TRAP_TRACE: i32 = 2;
+const SI_KERNEL: i32 = 0x80;
 
 /// Inputs for one Ghidra run. The window owns the thread. `command dec` waits.
 pub struct DecRequest {
@@ -2021,7 +2025,32 @@ impl Inner {
             return Ok(false);
         }
         let dr6 = self.target.as_ref().unwrap().dr6(stop.tid).unwrap_or(0);
-        Ok(dr6 & 0xF == 0 && dr6 & (1 << 14) != 0)
+        Ok(dr6 & 0xF == 0 && self.finished_step(stop.tid, dr6))
+    }
+
+    fn trap_code(&self, tid: i32) -> i32 {
+        self.target.as_ref().and_then(|t| t.sig_code(tid).ok()).unwrap_or(0)
+    }
+
+    /// True when this SIGTRAP ends a single step.
+    fn finished_step(&self, tid: i32, dr6: u64) -> bool {
+        dr6 & (1 << 14) != 0 || self.trap_code(tid) == TRAP_TRACE
+    }
+
+    /// True when this SIGTRAP came from the int3 of a software breakpoint at
+    /// `rip - 1`. A single step off a one-byte instruction under a breakpoint
+    /// leaves `rip` at that same place, so the trap's cause decides.
+    fn hit_int3(&self, tid: i32, dr6: u64, rip: u64, stepped_off: Option<u64>) -> bool {
+        let at = rip.wrapping_sub(1);
+        if !self.soft_enabled_at(at) {
+            return false;
+        }
+        match self.trap_code(tid) {
+            TRAP_TRACE => false,
+            // int3 wins over a stale single-step bit left in DR6.
+            TRAP_BRKPT | SI_KERNEL => true,
+            _ => !(dr6 & (1 << 14) != 0 && stepped_off == Some(at)),
+        }
     }
 
     fn wait_loop(&mut self) -> Result<StopInfo> {
@@ -2132,7 +2161,9 @@ impl Inner {
         }
         let Ok(mut regs) = target.regs() else { return };
         let at = regs.rip.wrapping_sub(1);
-        if self.bps.iter().any(|b| b.kind == Kind::Soft && b.armed && b.addr == at) {
+        if self.trap_code(raw.tid) != TRAP_TRACE
+            && self.bps.iter().any(|b| b.kind == Kind::Soft && b.armed && b.addr == at)
+        {
             regs.rip = at;
             let _ = self.target.as_ref().unwrap().set_regs(&regs);
         }
@@ -2140,7 +2171,11 @@ impl Inner {
 
     fn wait_events(&mut self) -> Result<StopInfo> {
         loop {
+            // A step that already finished is handled like one waited for below.
             if let Some(stop) = self.poll_event()? {
+                if self.animate_left > 0 && matches!(stop.reason, StopReason::Step) {
+                    continue;
+                }
                 return Ok(stop);
             }
             if !self.running {
@@ -2235,7 +2270,8 @@ impl Inner {
         if self.target.as_ref().is_some() {
             let _ = self.tgt()?.set_current(raw.tid);
         }
-        if let Some(addr) = self.rearm_after_step.take() {
+        let stepped_off = self.rearm_after_step.take();
+        if let Some(addr) = stepped_off {
             let _ = self.arm_soft(addr);
         }
         match raw.kind {
@@ -2276,7 +2312,7 @@ impl Inner {
                 self.log_line(format!("interrupted at {rip:#x}"));
                 return Ok(Some(info));
             }
-            RawKind::Signal(sig) => return self.on_signal(raw.tid, sig),
+            RawKind::Signal(sig) => return self.on_signal(raw.tid, sig, stepped_off),
             RawKind::NewThread => {
                 self.source_left = 0;
                 self.capture()?;
@@ -2304,7 +2340,7 @@ impl Inner {
         }
     }
 
-    fn on_signal(&mut self, tid: i32, sig: i32) -> Result<Option<StopInfo>> {
+    fn on_signal(&mut self, tid: i32, sig: i32, stepped_off: Option<u64>) -> Result<Option<StopInfo>> {
         self.capture()?;
         let rip = self.rip()?;
         if sig == libc::SIGSEGV {
@@ -2338,13 +2374,12 @@ impl Inner {
                 }
                 return self.consider(addr, slots.get(index).map(|s| s.cond).unwrap_or(1));
             }
-            // int3 wins over a stale single-step bit left in DR6.
             let bp_addr = rip.wrapping_sub(1);
-            if self.soft_enabled_at(bp_addr) {
+            if self.hit_int3(tid, dr6, rip, stepped_off) {
                 self.rewind(bp_addr)?;
                 return self.consider(bp_addr, 0);
             }
-            if dr6 & (1 << 14) != 0 {
+            if self.finished_step(tid, dr6) {
                 self.record_trace_row();
                 if self.until == Some(rip) {
                     self.drop_until();
