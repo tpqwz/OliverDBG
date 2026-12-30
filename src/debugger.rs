@@ -368,6 +368,8 @@ struct Inner {
     source_left: u32,
     source_from: String,
     source_over: bool,
+    /// File opened with `source`. Dropped when the instruction pointer moves.
+    source_focus: Option<symbols::SourceFocus>,
     /// `rtu` is stepping until the instruction pointer leaves system code.
     till_user: bool,
     till_user_left: u32,
@@ -1203,9 +1205,16 @@ impl Debugger {
         self.inner.borrow().heap_text()
     }
     pub fn source_pane(&self) -> Option<symbols::SourcePane> {
-        let inner = self.inner.borrow();
-        let rip = inner.regs.as_ref()?.rip;
-        symbols::source_pane(&inner.modules, rip)
+        self.inner.borrow().source_pane()
+    }
+    pub fn source_files_text(&self) -> Result<String> {
+        self.inner.borrow().source_files_text()
+    }
+    pub fn source_follow_text(&self) -> Result<String> {
+        self.inner.borrow_mut().source_follow_text()
+    }
+    pub fn source_open_text(&self, spec: &str) -> Result<String> {
+        self.inner.borrow_mut().source_open_text(spec)
     }
     pub fn source_note(&self) -> String {
         let inner = self.inner.borrow();
@@ -1759,6 +1768,7 @@ impl Inner {
             source_left: 0,
             source_from: String::new(),
             source_over: false,
+            source_focus: None,
             till_user: false,
             till_user_left: 0,
             module_roles: HashMap::new(),
@@ -6675,6 +6685,58 @@ impl Inner {
     /// The main heap is `[heap]`. A large allocation is an mmap chunk in its
     /// own mapping. A thread arena is an anonymous mapping whose chunks carry
     /// the non-main-arena flag. The size is the usable length, the chunk size
+    fn source_pane(&self) -> Option<symbols::SourcePane> {
+        let rip = self.regs.as_ref()?.rip;
+        if let Some(focus) = self.source_focus.as_ref() {
+            if focus.rip == rip {
+                if let Some(pane) = symbols::source_file_pane(&self.modules, &focus.path, focus.line) {
+                    return Some(pane);
+                }
+            }
+        }
+        symbols::source_pane(&self.modules, rip)
+    }
+
+    fn source_files_text(&self) -> Result<String> {
+        if self.target.is_none() {
+            return Err(err("no process"));
+        }
+        Ok(symbols::source_files_text(&symbols::source_files(&self.modules)))
+    }
+
+    fn source_follow_text(&mut self) -> Result<String> {
+        self.source_focus = None;
+        let pane = self.source_pane().ok_or_else(|| err(self.source_note_inner()))?;
+        Ok(symbols::source_pane_text(&pane))
+    }
+
+    fn source_open_text(&mut self, spec: &str) -> Result<String> {
+        if self.target.is_none() {
+            return Err(err("no process"));
+        }
+        let rip = self.regs.as_ref().map(|regs| regs.rip);
+        let (path, line) = symbols::resolve_source(&self.modules, spec, rip)?;
+        self.source_focus = Some(symbols::SourceFocus {
+            path: path.clone(),
+            line,
+            rip: rip.unwrap_or(0),
+        });
+        let pane = symbols::source_file_pane(&self.modules, &path, line)
+            .ok_or_else(|| err(format!("no source file {spec}")))?;
+        Ok(symbols::source_pane_text(&pane))
+    }
+
+    fn source_note_inner(&self) -> String {
+        let Some(rip) = self.regs.as_ref().map(|regs| regs.rip) else {
+            return "no process".into();
+        };
+        if symbols::module_has_lines(&self.modules, rip) {
+            "no source for this address".into()
+        } else {
+            "this module has no source lines".into()
+        }
+    }
+
     /// minus the size word. A free that glibc keeps in tcache still looks used,
     /// because that free does not clear the next chunk's previous-in-use bit.
     fn heap_text(&self) -> Result<String> {

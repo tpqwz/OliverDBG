@@ -567,78 +567,223 @@ pub struct SourcePaneLine {
 }
 
 #[derive(Clone, Debug)]
-pub struct SourcePane {
-    pub file: String,
-    pub rows: Vec<SourcePaneLine>,
+pub struct SourceFile {
+    pub name: String,
+    pub path: String,
 }
 
-/// Lines of the function that contains `addr`, from the source file.
-/// At most 120 lines, centered on the current one.
+#[derive(Clone, Debug)]
+pub struct SourcePane {
+    pub file: String,
+    pub path: String,
+    pub rows: Vec<SourcePaneLine>,
+    pub files: Vec<SourceFile>,
+}
+
+/// A file the user opened. Ignored by the pane once the instruction pointer moves.
+#[derive(Clone, Debug)]
+pub struct SourceFocus {
+    pub path: String,
+    pub line: u32,
+    pub rip: u64,
+}
+
+/// Whole files up to this many lines are listed. A longer file uses a window.
+const SOURCE_WHOLE: u32 = 400;
+/// Lines shown around the focus when the file is longer than `SOURCE_WHOLE`.
+const SOURCE_WINDOW: u32 = 200;
+
+/// Source file that contains `addr`, listed around the current line.
 pub fn source_pane(mods: &[Module], addr: u64) -> Option<SourcePane> {
     let row = line_row(mods, addr)?;
-    let module = mods.iter().find(|m| m.contains(addr))?;
-    let (start, end) = function_span(module, addr);
-    let mut covered: Vec<&SourceLine> = module
-        .lines
-        .iter()
-        .filter(|line| line.path == row.path && line.addr >= start && line.addr < end)
-        .collect();
-    if covered.is_empty() {
-        covered = module
-            .lines
-            .iter()
-            .filter(|line| line.path == row.path && line.line.abs_diff(row.line) <= 40)
-            .collect();
+    source_file_pane(mods, &row.path, row.line)
+}
+
+/// One source file, listed around `line`.
+pub fn source_file_pane(mods: &[Module], path: &str, line: u32) -> Option<SourcePane> {
+    if line == 0 || !mods.iter().any(|module| module.lines.iter().any(|row| row.path == path)) {
+        return None;
     }
-    if covered.is_empty() {
-        covered.push(row);
+    let last = source_last_line(mods, path)?;
+    if line > last {
+        return None;
     }
-    let mut min_line = covered.iter().map(|line| line.line).min().unwrap_or(row.line);
-    let mut max_line = covered.iter().map(|line| line.line).max().unwrap_or(row.line);
-    if max_line.saturating_sub(min_line) > 120 {
-        min_line = row.line.saturating_sub(40).max(min_line);
-        max_line = min_line.saturating_add(120).min(max_line);
-        if max_line.saturating_sub(min_line) < 120 {
-            min_line = max_line.saturating_sub(120).max(1);
-        }
-    }
-    let file = row.loc.split_once(':').map(|(name, _)| name).unwrap_or("source");
+    let (min_line, max_line) = source_window(line, last);
+    let file = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
     let mut rows = Vec::new();
-    for line in min_line..=max_line {
+    for n in min_line..=max_line {
         rows.push(SourcePaneLine {
-            line,
-            text: read_source_line(&row.path, line),
-            current: line == row.line,
+            line: n,
+            text: read_source_line(path, n),
+            current: n == line,
         });
     }
     Some(SourcePane {
         file: file.to_string(),
+        path: path.to_string(),
         rows,
+        files: source_files(mods),
     })
 }
 
-fn function_span(module: &Module, addr: u64) -> (u64, u64) {
-    let mut best: Option<&Sym> = None;
-    for sym in &module.symbols {
-        if sym.addr <= addr && best.map(|prev| sym.addr >= prev.addr).unwrap_or(true) {
-            best = Some(sym);
+/// Distinct source paths named by the DWARF lines of the loaded modules.
+pub fn source_files(mods: &[Module]) -> Vec<SourceFile> {
+    let mut paths: Vec<String> = mods
+        .iter()
+        .flat_map(|module| module.lines.iter().map(|row| row.path.clone()))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path.as_str())
+                .to_string();
+            SourceFile { name, path }
+        })
+        .collect()
+}
+
+/// Resolve `file` or `file:line` to a DWARF path and a line.
+/// `prefer` is the current instruction pointer, used to pick a file and a line.
+pub fn resolve_source(mods: &[Module], spec: &str, prefer: Option<u64>) -> Result<(String, u32)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(err("source needs a file"));
+    }
+    let (file, want_line) = split_source_spec(spec);
+    let path = match_source_path(mods, file, prefer).ok_or_else(|| err(format!("no source file {file}")))?;
+    let line = if let Some(line) = want_line {
+        line
+    } else if let Some(addr) = prefer {
+        line_row(mods, addr)
+            .filter(|row| row.path == path)
+            .map(|row| row.line)
+            .or_else(|| first_mapped_line(mods, &path))
+            .ok_or_else(|| err(format!("no source file {file}")))?
+    } else {
+        first_mapped_line(mods, &path).ok_or_else(|| err(format!("no source file {file}")))?
+    };
+    let last = source_last_line(mods, &path).unwrap_or(line);
+    if line == 0 || line > last {
+        return Err(err(format!("no source line {line}")));
+    }
+    Ok((path, line))
+}
+
+fn split_source_spec(spec: &str) -> (&str, Option<u32>) {
+    let Some((file, line_text)) = spec.rsplit_once(':') else {
+        return (spec, None);
+    };
+    if file.is_empty() || line_text.is_empty() || line_text.len() > 8 || !line_text.bytes().all(|b| b.is_ascii_digit()) {
+        return (spec, None);
+    }
+    match line_text.parse::<u32>() {
+        Ok(line) if line > 0 => (file, Some(line)),
+        _ => (spec, None),
+    }
+}
+
+fn match_source_path(mods: &[Module], spec: &str, prefer: Option<u64>) -> Option<String> {
+    let mut hits: Vec<&str> = mods
+        .iter()
+        .flat_map(|module| module.lines.iter().map(|row| row.path.as_str()))
+        .filter(|path| source_path_matches(path, spec))
+        .collect();
+    hits.sort();
+    hits.dedup();
+    if hits.is_empty() {
+        return None;
+    }
+    if let Some(addr) = prefer {
+        if let Some(module) = mods.iter().find(|module| module.contains(addr)) {
+            if let Some(path) = hits.iter().find(|path| module.lines.iter().any(|row| row.path == **path)) {
+                return Some((*path).to_string());
+            }
         }
     }
-    let Some(sym) = best else {
-        return (module.base, module.end);
-    };
-    let end = if sym.size > 0 {
-        sym.addr.saturating_add(sym.size)
-    } else {
-        module
-            .symbols
-            .iter()
-            .filter(|other| other.addr > sym.addr)
-            .map(|other| other.addr)
-            .min()
-            .unwrap_or(module.end)
-    };
-    (sym.addr, end.max(sym.addr.saturating_add(1)))
+    Some(hits[0].to_string())
+}
+
+fn source_path_matches(path: &str, spec: &str) -> bool {
+    if path == spec {
+        return true;
+    }
+    let path_name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+    let spec_name = Path::new(spec).file_name().and_then(|name| name.to_str()).unwrap_or(spec);
+    if path_name == spec || path_name == spec_name {
+        return spec_name == spec || path.ends_with(spec);
+    }
+    false
+}
+
+fn first_mapped_line(mods: &[Module], path: &str) -> Option<u32> {
+    mods.iter()
+        .flat_map(|module| module.lines.iter())
+        .filter(|row| row.path == path)
+        .map(|row| row.line)
+        .min()
+}
+
+fn source_last_line(mods: &[Module], path: &str) -> Option<u32> {
+    let file_lines = source_line_count(path);
+    let mapped = mods
+        .iter()
+        .flat_map(|module| module.lines.iter())
+        .filter(|row| row.path == path)
+        .map(|row| row.line)
+        .max();
+    match (file_lines, mapped) {
+        (Some(file), Some(mapped)) => Some(file.max(mapped)),
+        (Some(file), None) => Some(file),
+        (None, mapped) => mapped,
+    }
+}
+
+fn source_window(focus: u32, last: u32) -> (u32, u32) {
+    if last <= SOURCE_WHOLE {
+        return (1, last.max(1));
+    }
+    let half = SOURCE_WINDOW / 2;
+    let mut start = focus.saturating_sub(half).max(1);
+    let end = start.saturating_add(SOURCE_WINDOW - 1).min(last);
+    if end.saturating_sub(start) + 1 < SOURCE_WINDOW {
+        start = end.saturating_sub(SOURCE_WINDOW - 1).max(1);
+    }
+    (start, end)
+}
+
+/// Command text for one source pane. The focus line is marked with `>`.
+pub fn source_pane_text(pane: &SourcePane) -> String {
+    let mut out = pane.file.clone();
+    for row in &pane.rows {
+        let mark = if row.current { '>' } else { ' ' };
+        out.push_str(&format!("\n{mark}{:>4} {}", row.line, row.text));
+    }
+    out
+}
+
+pub fn source_files_text(files: &[SourceFile]) -> String {
+    if files.is_empty() {
+        return "no source files".into();
+    }
+    files
+        .iter()
+        .map(|file| {
+            if file.path == file.name {
+                file.name.clone()
+            } else {
+                format!("{}  {}", file.name, file.path)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn module_has_lines(mods: &[Module], addr: u64) -> bool {
@@ -699,6 +844,22 @@ fn read_source_file(path: &str) -> Vec<String> {
     }
     let reader = std::io::BufReader::new(file);
     std::io::BufRead::lines(reader).take(100_000).map(|row| row.unwrap_or_default()).collect()
+}
+
+fn source_line_count(path: &str) -> Option<u32> {
+    let mut cache = SOURCE_CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    if !cache.contains_key(path) {
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(path.to_string(), read_source_file(path));
+    }
+    let lines = cache.get(path)?;
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.len() as u32)
+    }
 }
 
 static SOURCE_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
@@ -1450,5 +1611,58 @@ mod tests {
         let names: Vec<String> = super::syms_of(&debug_obj, 0).into_iter().map(|sym| sym.name).collect();
         assert!(names.iter().any(|name| name == "buildid_note"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn loop_module() -> super::Module {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
+        let shown = path.to_string_lossy().into_owned();
+        super::Module {
+            name: shown.clone(),
+            base: 0,
+            end: u64::MAX,
+            symbols: Vec::new(),
+            imports: std::collections::HashMap::new(),
+            bias: 0,
+            lines: super::load_lines(&shown, 0),
+        }
+    }
+
+    #[test]
+    fn source_files_list_loop_c_and_open_a_named_line() {
+        let module = loop_module();
+        assert!(!module.lines.is_empty(), "loop fixture has no DWARF lines");
+        let files = super::source_files(std::slice::from_ref(&module));
+        assert!(
+            files.iter().any(|file| file.name == "loop.c"),
+            "{files:?}"
+        );
+        let listed = super::source_files_text(&files);
+        assert!(listed.contains("loop.c"), "{listed}");
+        let (path, line) = super::resolve_source(std::slice::from_ref(&module), "loop.c:1", None).expect("line 1");
+        assert_eq!(line, 1);
+        let pane = super::source_file_pane(std::slice::from_ref(&module), &path, line).expect("pane");
+        assert_eq!(pane.file, "loop.c");
+        let text = super::source_pane_text(&pane);
+        assert!(text.contains("#include <pthread.h>"), "{text}");
+        assert!(text.contains("trick"), "{text}");
+        assert!(pane.rows.iter().any(|row| row.line == 1 && row.current), "{text}");
+        assert!(pane.rows.len() > 120, "pane stopped at {} lines", pane.rows.len());
+        let missing = super::resolve_source(std::slice::from_ref(&module), "no-such-file.c", None).unwrap_err();
+        assert!(missing.to_string().contains("no source file"), "{missing}");
+        let past = super::resolve_source(std::slice::from_ref(&module), "loop.c:9999", None).unwrap_err();
+        assert!(past.to_string().contains("no source line"), "{past}");
+    }
+
+    #[test]
+    fn source_window_keeps_a_short_file_and_slides_a_long_one() {
+        assert_eq!(super::source_window(56, 320), (1, 320));
+        let (start, end) = super::source_window(250, 800);
+        assert_eq!(end - start + 1, 200);
+        assert!(start <= 250 && 250 <= end, "{start}..{end}");
+        let (start, end) = super::source_window(2, 800);
+        assert_eq!((start, end), (1, 200));
+        let (start, end) = super::source_window(799, 800);
+        assert_eq!(end, 800);
+        assert_eq!(end - start + 1, 200);
     }
 }

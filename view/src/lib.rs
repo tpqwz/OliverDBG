@@ -1569,6 +1569,22 @@ fn pane_note(value: &serde_json::Value) -> &str {
 extern "C" fn source_body(api: *const ViewApi) {
     let value = query_value(api, "source");
     let file = value.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let path = value.get("path").and_then(|v| v.as_str()).unwrap_or(file);
+    if let Some(files) = value.get("files").and_then(|v| v.as_array()) {
+        for entry in files {
+            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let file_path = entry.get("path").and_then(|v| v.as_str()).unwrap_or(name);
+            if name.is_empty() {
+                continue;
+            }
+            let shown = format!("{name}##srcfile-{file_path}");
+            let current = file_path == path || name == file;
+            let hit = selectable(api, &shown, current, if current { BLUE } else { 0 });
+            if hit & 1 != 0 || hit & 2 != 0 {
+                command(api, &format!("source {file_path}"));
+            }
+        }
+    }
     let Some(rows) = value.get("rows").and_then(|v| v.as_array()) else {
         label(api, pane_note(&value), DIM);
         return;
@@ -1802,6 +1818,7 @@ mod tests {
         listed: bool,
         results: String,
         hits: String,
+        source: String,
     }
 
     thread_local! {
@@ -1827,6 +1844,7 @@ mod tests {
             listed: false,
             results: String::new(),
             hits: String::new(),
+            source: String::new(),
         });
     }
 
@@ -1869,7 +1887,8 @@ mod tests {
                     && (text.contains("##trace-")
                         || text.contains("##ref-")
                         || text.contains("##out-")
-                        || text.contains("##hit-")),
+                        || text.contains("##hit-")
+                        || text.contains("##srcfile-")),
             )
         })
     }
@@ -1923,6 +1942,13 @@ mod tests {
             let custom = FIELD.with(|field| field.borrow().results.clone());
             if custom.is_empty() {
                 r#"{"kind":"","text":"","rows":[]}"#.into()
+            } else {
+                custom
+            }
+        } else if what == "source" {
+            let custom = FIELD.with(|field| field.borrow().source.clone());
+            if custom.is_empty() {
+                r#"{"file":"","rows":[],"files":[]}"#.into()
             } else {
                 custom
             }
@@ -2379,6 +2405,30 @@ mod tests {
             sim.hits.clear();
             sim.texts.clear();
             sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn source_file_click_opens_that_file() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.ran.clear();
+            sim.source = r#"{"file":"loop.c","path":"fixtures/loop.c","files":[{"name":"loop.c","path":"fixtures/loop.c"},{"name":"srcpeer.c","path":"fixtures/srcpeer.c"}],"rows":[{"line":56,"text":"int main(void) {","current":true}]}"#.into();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("source").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(
+                sim.ran.iter().any(|line| line == "source fixtures/srcpeer.c"),
+                "{:?}",
+                sim.ran
+            );
+            sim.click = false;
+            sim.ran.clear();
+            sim.source.clear();
         });
     }
 
