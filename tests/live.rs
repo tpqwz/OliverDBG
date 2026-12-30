@@ -1,7 +1,9 @@
 use oliverdbg::{Debugger, Resume, StopInfo, StopReason};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 fn fixture() -> PathBuf {
@@ -2986,6 +2988,133 @@ fn debuglink_resolves_a_symbol_the_stripped_file_omits() {
     assert!(line.contains("note.c"), "{line} at {addr:#x}");
 }
 
+static DEBUGINFOD_ENV: Mutex<()> = Mutex::new(());
+
+fn debuginfod_lock() -> MutexGuard<'static, ()> {
+    DEBUGINFOD_ENV.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct DebuginfodEnv {
+    _guard: MutexGuard<'static, ()>,
+    urls: Option<std::ffi::OsString>,
+    cache: Option<std::ffi::OsString>,
+}
+
+impl DebuginfodEnv {
+    fn hold() -> Self {
+        Self {
+            _guard: debuginfod_lock(),
+            urls: std::env::var_os("DEBUGINFOD_URLS"),
+            cache: std::env::var_os("DEBUGINFOD_CACHE_PATH"),
+        }
+    }
+
+    fn set_urls(&self, urls: Option<&str>) {
+        unsafe {
+            match urls {
+                Some(value) => std::env::set_var("DEBUGINFOD_URLS", value),
+                None => std::env::remove_var("DEBUGINFOD_URLS"),
+            }
+        }
+    }
+
+    fn set_cache(&self, path: &std::path::Path) {
+        unsafe {
+            std::env::set_var("DEBUGINFOD_CACHE_PATH", path);
+        }
+    }
+}
+
+impl Drop for DebuginfodEnv {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.urls {
+                Some(value) => std::env::set_var("DEBUGINFOD_URLS", value),
+                None => std::env::remove_var("DEBUGINFOD_URLS"),
+            }
+            match &self.cache {
+                Some(value) => std::env::set_var("DEBUGINFOD_CACHE_PATH", value),
+                None => std::env::remove_var("DEBUGINFOD_CACHE_PATH"),
+            }
+        }
+    }
+}
+
+struct LoopbackDebuginfod {
+    url: String,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LoopbackDebuginfod {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn serve_debuginfod(expect_id: &str, body: Vec<u8>) -> LoopbackDebuginfod {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("debuginfod bind");
+    listener.set_nonblocking(true).expect("debuginfod nonblock");
+    let addr = listener.local_addr().expect("debuginfod addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let want = format!("/buildid/{expect_id}/debuginfo");
+    let join = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                                if buf.len() > 8192 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let path = text.split_whitespace().nth(1).unwrap_or("");
+                    let response = if path == want {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&body);
+                        out
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    };
+                    let _ = stream.write_all(&response);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    LoopbackDebuginfod {
+        url: format!("http://{addr}"),
+        stop,
+        join: Some(join),
+    }
+}
+
 fn gnu_build_id_hex(path: &std::path::Path) -> String {
     let output = std::process::Command::new("readelf")
         .args(["-n"])
@@ -3011,6 +3140,8 @@ fn hex_bytes(text: &str) -> Vec<u8> {
 
 #[test]
 fn buildid_resolves_a_symbol_the_stripped_file_omits() {
+    let env = DebuginfodEnv::hold();
+    env.set_urls(None);
     let path = buildid_bin();
     let nm = std::process::Command::new("nm").arg(&path).output().expect("nm");
     let listed = String::from_utf8_lossy(&nm.stdout);
@@ -3094,6 +3225,112 @@ fn buildid_resolves_a_symbol_the_stripped_file_omits() {
     );
     let _ = std::fs::remove_dir_all(&absent_dir);
     let _ = std::fs::remove_dir_all(&mismatch_dir);
+}
+
+#[test]
+fn debuginfod_resolves_a_symbol_the_stripped_file_omits() {
+    let env = DebuginfodEnv::hold();
+    env.set_urls(None);
+    let path = buildid_bin();
+    let nm = std::process::Command::new("nm").arg(&path).output().expect("nm");
+    let listed = String::from_utf8_lossy(&nm.stdout);
+    assert!(
+        !listed.split_whitespace().any(|word| word == "buildid_note"),
+        "{listed}"
+    );
+    let id = gnu_build_id_hex(&path);
+    let planted = PathBuf::from(env!("OUT_DIR"))
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    let debug_bytes = std::fs::read(&planted).expect("saved debug file");
+
+    let isolated = std::env::temp_dir().join(format!(
+        "oliverdbg-debuginfod-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&isolated);
+    std::fs::create_dir_all(&isolated).expect("isolated dir");
+    let stripped = isolated.join("buildid");
+    std::fs::copy(&path, &stripped).expect("copy stripped");
+    assert!(
+        !isolated.join(".build-id").exists(),
+        "the debuginfod copy must omit every local .build-id file"
+    );
+    assert!(
+        !isolated.join("buildid.debug").exists(),
+        "the debuginfod copy must omit a beside-binary debug file"
+    );
+
+    let cache = isolated.join("cache");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    env.set_cache(&cache);
+
+    let missing = fresh();
+    let missing_stop = missing.launch(&stripped, &[]).expect("launch without urls");
+    let _missing_bomb = Bomb::arm(missing_stop.pid);
+    assert!(
+        missing.eval("buildid_note").is_err(),
+        "with DEBUGINFOD_URLS unset a stripped copy should not resolve buildid_note"
+    );
+
+    let server = serve_debuginfod(&id, debug_bytes.clone());
+    env.set_urls(Some(&server.url));
+    let dbg = fresh();
+    let stop = dbg.launch(&stripped, &[]).expect("launch debuginfod");
+    let _bomb = Bomb::arm(stop.pid);
+    let addr = dbg.eval("buildid_note").expect("eval buildid_note");
+    assert_eq!(dbg.symbol("buildid_note").expect("symbol"), addr);
+    let names = dbg.command("names buildid_note").expect("names");
+    assert!(
+        names.split_whitespace().any(|word| word == "buildid_note"),
+        "names should list the static symbol from the debuginfod file:\n{names}"
+    );
+    let line = dbg.source_line(addr).unwrap_or_default();
+    assert!(line.contains("buildid.c"), "{line} at {addr:#x}");
+    drop(server);
+
+    let cached = fresh();
+    let cached_stop = cached.launch(&stripped, &[]).expect("launch cached");
+    let _cached_bomb = Bomb::arm(cached_stop.pid);
+    assert!(
+        cached.eval("buildid_note").is_ok(),
+        "a cached debuginfod file should still resolve buildid_note after the server stops"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).expect("fresh cache");
+    let mut mismatch_bytes = debug_bytes.clone();
+    let needle = hex_bytes(&id);
+    let at = mismatch_bytes
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .expect("build-id bytes in the debug file");
+    mismatch_bytes[at] ^= 0xff;
+    let bad = serve_debuginfod(&id, mismatch_bytes);
+    env.set_urls(Some(&bad.url));
+    let wrong = fresh();
+    let wrong_stop = wrong.launch(&stripped, &[]).expect("launch mismatch");
+    let _wrong_bomb = Bomb::arm(wrong_stop.pid);
+    assert!(
+        wrong.eval("buildid_note").is_err(),
+        "a debuginfod file whose build-id does not match should be ignored"
+    );
+    drop(bad);
+
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).expect("down cache");
+    env.set_urls(Some("http://127.0.0.1:1"));
+    let down = fresh();
+    let down_stop = down.launch(&stripped, &[]).expect("launch down server");
+    let _down_bomb = Bomb::arm(down_stop.pid);
+    assert!(
+        down.eval("buildid_note").is_err(),
+        "a down debuginfod server should leave buildid_note unresolved"
+    );
+
+    env.set_urls(None);
+    let _ = std::fs::remove_dir_all(&isolated);
 }
 
 fn reach_hit(dbg: &Debugger) {
