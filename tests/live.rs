@@ -2136,7 +2136,7 @@ fn process_picture_entry_children_and_lua() {
     assert_eq!(got.trim(), "0x4", "{got}");
     let caps = dbg.command("caps").expect("caps");
     assert!(caps.lines().any(|line| line.starts_with("core") && line.contains("script.lua")), "{caps}");
-    for name in ["seh", "handles", "backend.windows", "backend.macos"] {
+    for name in ["seh", "backend.windows", "backend.macos"] {
         assert!(caps.lines().any(|line| line.starts_with("open") && line.contains(name)), "{name} {caps}");
     }
 
@@ -2176,4 +2176,123 @@ fn time_of(text: &str, addr: u64) -> u128 {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|n| n.parse().ok())
         .unwrap_or(0)
+}
+
+#[test]
+fn handles_lists_standard_descriptors_and_is_core() {
+    let idle = Debugger::new();
+    let caps = idle.command("caps").expect("caps");
+    assert!(caps.lines().any(|line| line == "core\thandles"), "{caps}");
+    assert!(!caps.lines().any(|line| line == "open\thandles"), "{caps}");
+    assert!(idle.command("handles").is_err(), "handles without a process");
+
+    let (dbg, _bomb) = launched();
+    let rows = dbg.handles().expect("handles");
+    let text = dbg.command("handles").expect("handles command");
+    for fd in 0..3u64 {
+        let want = std::fs::read_link(format!("/proc/self/fd/{fd}")).expect("own fd");
+        let want = want.to_string_lossy();
+        let row = rows.iter().find(|h| h.id == fd).unwrap_or_else(|| panic!("no fd {fd}: {rows:?}"));
+        assert_eq!(row.target, want);
+        assert!(row.offset.is_some(), "{row:?}");
+        assert_ne!(row.flags, "?");
+        assert!(
+            text.lines().any(|line| line.split_whitespace().next() == Some(&fd.to_string()) && line.ends_with(&*want)),
+            "{text}"
+        );
+    }
+}
+
+/// Starts the descriptor fixture and stops once its table is set up.
+fn fds_fixture(tag: &str) -> (Debugger, Bomb, String) {
+    let path = std::env::temp_dir().join(format!("oliverdbg fds {tag} {}", std::process::id()));
+    std::fs::write(&path, vec![b'x'; 2048]).expect("data file");
+    let path = path.canonicalize().expect("canonical").to_string_lossy().into_owned();
+    let dbg = Debugger::new();
+    dbg.set_blocking(true);
+    let exe = PathBuf::from(env!("OUT_DIR")).join("fds");
+    let stop = dbg.launch(&exe, &[path.clone()]).expect("launch");
+    let bomb = Bomb::arm(stop.pid);
+    let stop = dbg.command("rt ready").expect("rt ready");
+    assert_eq!(dbg.stop().expect("stop").rip, dbg.symbol("ready").expect("ready"), "{stop}");
+    (dbg, bomb, path)
+}
+
+fn handle_target(dbg: &Debugger, fd: u64) -> Option<String> {
+    dbg.handles().expect("handles").into_iter().find(|h| h.id == fd).map(|h| h.target)
+}
+
+#[test]
+fn handles_reports_type_access_flags_and_offset() {
+    let (dbg, _bomb, path) = fds_fixture("table");
+    let rows = dbg.handles().expect("handles");
+    let text = dbg.command("handles").expect("handles command");
+    let _ = std::fs::remove_file(&path);
+    let row = |fd: u64| rows.iter().find(|h| h.id == fd).unwrap_or_else(|| panic!("no fd {fd}: {rows:?}"));
+
+    let file = row(20);
+    assert_eq!((file.kind.as_str(), file.access.as_str(), file.offset), ("file", "rw", Some(1234)));
+    assert!(file.flag_names.contains("cloexec"), "{file:?}");
+    assert_eq!(file.target, path);
+    assert_eq!((row(21).access.as_str(), row(21).offset), ("w", Some(0)));
+    assert!(row(21).flag_names.contains("append") && !row(21).flag_names.contains("cloexec"), "{:?}", row(21));
+    assert_eq!((row(22).kind.as_str(), row(22).target.as_str()), ("dir", "/"));
+    assert_eq!((row(23).kind.as_str(), row(23).access.as_str()), ("char", "r"));
+    assert_eq!((row(24).kind.as_str(), row(25).access.as_str()), ("pipe", "w"));
+    assert!(row(24).flag_names.contains("nonblock"), "{:?}", row(24));
+    assert_eq!(row(26).kind, "socket");
+    assert_eq!((row(27).kind.as_str(), row(27).target.as_str()), ("anon", "anon_inode:[eventfd]"));
+    assert!(rows.windows(2).all(|w| w[0].id < w[1].id), "{rows:?}");
+
+    let line = text.lines().find(|l| l.split_whitespace().next() == Some("20")).expect(&text);
+    let words: Vec<&str> = line.split_whitespace().take(6).collect();
+    let octal = file.flags.as_str();
+    assert!(octal.starts_with('0') && u32::from_str_radix(octal, 8).is_ok(), "{octal}");
+    assert_eq!(words, ["20", "file", "rw", "1234", octal, "cloexec"], "{line}");
+    assert!(line.ends_with(&path), "{line}");
+}
+
+#[test]
+fn handles_follow_the_selected_fork_child() {
+    let (dbg, _bomb, path) = fds_fixture("child");
+    let _ = std::fs::remove_file(&path);
+    let path = format!("{path} (deleted)");
+    let parent = dbg.pid().expect("parent");
+    dbg.command("children on").expect("children");
+    dbg.command("g").expect("first fork");
+    dbg.command("g").expect("second fork");
+    let list = dbg.command("children").expect("list");
+    let kids: Vec<i32> = list.lines().filter_map(|l| l.split_whitespace().nth(2)?.parse().ok()).collect();
+    assert_eq!(kids.len(), 2, "{list}");
+    let _kid_bombs = (Bomb::arm(kids[0]), Bomb::arm(kids[1]));
+    let stop = dbg.command("rt settled").expect("rt settled");
+    assert_eq!(handle_target(&dbg, 31).as_deref(), Some("/dev/full"), "{stop}");
+
+    dbg.command("child 1").expect("child 1");
+    assert_eq!(dbg.pid(), Some(parent));
+    assert_eq!(handle_target(&dbg, 20), Some(path.clone()));
+    assert_eq!(handle_target(&dbg, 31), None);
+    let text = dbg.command("handles").expect("handles");
+    assert!(text.contains(&path) && !text.contains("/dev/full"), "{text}");
+
+    dbg.command("child 2").expect("child 2");
+    assert_eq!(handle_target(&dbg, 30).as_deref(), Some("/dev/zero"));
+    assert_eq!(handle_target(&dbg, 20), None);
+
+    dbg.command(&format!("thread {parent}")).expect("back to parent");
+    assert_eq!(handle_target(&dbg, 31).as_deref(), Some("/dev/full"));
+    assert_eq!(handle_target(&dbg, 30), None);
+}
+
+#[test]
+fn handles_follow_a_forkfollow_child() {
+    let (dbg, _bomb, path) = fds_fixture("follow");
+    let _ = std::fs::remove_file(&path);
+    let parent = dbg.pid().expect("parent");
+    dbg.command("forkfollow on").expect("forkfollow");
+    let stop = dbg.command("g").expect("fork");
+    assert_ne!(dbg.pid(), Some(parent), "{stop}");
+    let stop = dbg.command("rt settled").expect("rt settled");
+    assert_eq!(handle_target(&dbg, 23), None, "{stop}");
+    assert!(std::fs::read_link(format!("/proc/{parent}/fd/23")).is_ok(), "parent lost fd 23");
 }

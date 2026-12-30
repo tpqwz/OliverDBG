@@ -1,5 +1,5 @@
 use crate::error::{err, Result};
-use crate::model::{Region, RegSet};
+use crate::model::{Handle, Region, RegSet};
 use super::{HwSlot, RawStop};
 use std::path::Path;
 
@@ -26,6 +26,7 @@ impl Target {
     pub fn regs(&self) -> Result<RegSet> { Err(err("no process")) }
     pub fn set_regs(&self, _regs: &RegSet) -> Result<()> { Err(err("no process")) }
     pub fn maps(&self) -> Result<Vec<Region>> { Err(err("no process")) }
+    pub fn handles(&self) -> Result<Vec<Handle>> { Err(err("no process")) }
     pub fn cont_all(&mut self, _sig: Option<i32>) -> Result<()> { Err(err("no process")) }
     pub fn step_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }
     pub fn interrupt_one(&mut self, _tid: i32) -> Result<()> { Err(err("no process")) }

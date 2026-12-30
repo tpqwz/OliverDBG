@@ -3,7 +3,7 @@ use crate::backend::{HwSlot, RawKind, RawStop, Target};
 use crate::disasm::{self, Flow};
 use crate::error::{err, Result, MAX_DISASM, MAX_HITS, MAX_LOG, MAX_TRACE};
 use crate::expr::{self, ExprEnv};
-use crate::model::{RegSet, Region};
+use crate::model::{Handle, RegSet, Region};
 use crate::pattern::Pattern;
 use crate::plugin::{self, GbdHost, LoadedPlugin};
 use crate::scan::{self, Hit, ScanMode, ValueType};
@@ -440,6 +440,10 @@ impl Debugger {
     }
     pub fn refresh_maps(&self) -> Result<()> {
         self.inner.borrow_mut().refresh()
+    }
+    /// Open handles of the process the current thread belongs to.
+    pub fn handles(&self) -> Result<Vec<Handle>> {
+        self.inner.borrow_mut().tgt()?.handles()
     }
     pub fn threads(&self) -> Vec<ThreadInfo> {
         self.inner.borrow().thread_info()
@@ -6140,7 +6144,7 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("dwarf.lines", "core"),
     ("script.lua", "core"),
     ("seh", "open"),
-    ("handles", "open"),
+    ("handles", "core"),
     ("backend.windows", "open"),
     ("backend.macos", "open"),
 ];

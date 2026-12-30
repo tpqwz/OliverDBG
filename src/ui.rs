@@ -888,6 +888,7 @@ enum Tab {
     Names,
     Maps,
     Threads,
+    Handles,
     Scanner,
     Watches,
     Patches,
@@ -913,6 +914,7 @@ impl Tab {
             Tab::Names => "names",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
+            Tab::Handles => "handles",
             Tab::Scanner => "scanner",
             Tab::Watches => "watches",
             Tab::Patches => "patches",
@@ -959,6 +961,7 @@ fn tab_from_name(name: &str) -> Option<Tab> {
         "names" => Tab::Names,
         "maps" => Tab::Maps,
         "threads" => Tab::Threads,
+        "handles" => Tab::Handles,
         "scanner" => Tab::Scanner,
         "watches" => Tab::Watches,
         "patches" => Tab::Patches,
@@ -1006,6 +1009,7 @@ fn default_dock() -> DockState<Tab> {
             Tab::Names,
             Tab::Maps,
             Tab::Threads,
+            Tab::Handles,
             Tab::Patches,
         ],
     );
@@ -1044,6 +1048,8 @@ struct App {
     cmd_browse: Option<usize>,
     cmd_draft: String,
     prefs: oliverdbg::windowset::WindowSet,
+    /// The handles tab asks every frame. Commands and stops drop this.
+    handles_cache: Option<(Instant, serde_json::Value)>,
 }
 
 impl App {
@@ -1073,6 +1079,7 @@ impl App {
             cmd_browse: None,
             cmd_draft: String::new(),
             prefs,
+            handles_cache: None,
         };
         if let Some(path) = args.first() {
             app.texts.insert("path".into(), path.clone());
@@ -1133,6 +1140,7 @@ impl App {
     }
 
     fn note_stop(&mut self, stop: &StopInfo) {
+        self.handles_cache = None;
         self.status = format_stop(stop);
         if let Some(line) = self.dbg.source_line(stop.rip) {
             self.status.push(' ');
@@ -1185,6 +1193,7 @@ impl App {
         if let Some(query) = dec_query(line) {
             return self.start_decompile(query);
         }
+        self.handles_cache = None;
         match self.dbg.command(line) {
             Ok(text) => {
                 self.reload_prefs();
@@ -1329,6 +1338,31 @@ impl App {
                 .iter()
                 .map(|t| serde_json::json!({"tid": t.tid, "running": t.running, "current": t.current, "priority": t.priority, "suspended": t.suspended, "fs_base": t.fs_base}))
                 .collect::<Vec<_>>()),
+            "handles" => {
+                if let Some((at, rows)) = &self.handles_cache {
+                    if at.elapsed() < Duration::from_secs(1) {
+                        return rows.clone();
+                    }
+                }
+                let rows = match self.dbg.handles() {
+                    Ok(rows) => serde_json::json!(rows
+                        .into_iter()
+                        .take(800)
+                        .map(|h| serde_json::json!({
+                            "id": h.id,
+                            "kind": h.kind,
+                            "access": h.access,
+                            "flags": h.flags,
+                            "flag_names": h.flag_names,
+                            "offset": h.offset,
+                            "target": h.target,
+                        }))
+                        .collect::<Vec<_>>()),
+                    Err(e) => err(e.to_string()),
+                };
+                self.handles_cache = Some((Instant::now(), rows.clone()));
+                rows
+            }
             "hits" => {
                 let width = self.dbg.scan_type().and_then(|t| t.width()).unwrap_or(4);
                 let hits: Vec<_> = self

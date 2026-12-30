@@ -29,6 +29,7 @@
      modules -> [{base,name}]
      maps -> [{start,end,perms,path}]
      threads -> [{tid,running,current}]
+     handles -> [{id,kind,access,flags,flag_names,offset,target}] (offset may be null)
      hits -> {"hits":[{addr,value}],"width"}
      watches -> [{expr,value}]
      patches -> [{addr,current}]

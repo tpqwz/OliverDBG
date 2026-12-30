@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/loop.c");
     println!("cargo:rerun-if-changed=fixtures/ctor.c");
     println!("cargo:rerun-if-changed=fixtures/note.c");
+    println!("cargo:rerun-if-changed=fixtures/fds.c");
     println!("cargo:rerun-if-changed=plugins/logplugin.rs");
     println!("cargo:rerun-if-changed=plugins/evilplugin.rs");
 
@@ -44,6 +45,15 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/loop.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "fixtures/fds.c", "-o"])
+        .arg(out.join("fds"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/fds.c");
     }
 
     let note = out.join("note");

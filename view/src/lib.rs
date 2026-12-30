@@ -447,6 +447,18 @@ struct Thr {
 }
 
 #[derive(Deserialize)]
+struct Handle {
+    id: u64,
+    kind: String,
+    access: String,
+    flags: String,
+    #[serde(default)]
+    flag_names: String,
+    offset: Option<u64>,
+    target: String,
+}
+
+#[derive(Deserialize)]
 struct Hit {
     addr: u64,
     value: String,
@@ -597,6 +609,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
+        "handles" => scroll(api, "handles", false, 0.0, handles_body),
         "scanner" => {
             horizontal(api, scan_bar);
             scroll(api, "scan", false, 0.0, scan_lines);
@@ -1087,6 +1100,29 @@ extern "C" fn threads_body(api: *const ViewApi) {
     }
 }
 
+extern "C" fn handles_body(api: *const ViewApi) {
+    let Ok(rows) = list::<Handle>(api, "handles") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no handles", DIM);
+        return;
+    }
+    // Named flags trail the target so the fixed columns fit the default pane.
+    let row = |id: &str, kind: &str, access: &str, offset: &str, flags: &str, target: &str| {
+        format!("{id:>4} {kind:<6} {access:<2} {offset:>7} {flags:<8} {target}")
+    };
+    label(api, &row("fd", "type", "rw", "offset", "flags", "target"), BLUE);
+    for h in rows {
+        let offset = h.offset.map_or_else(|| "?".to_string(), |o| o.to_string());
+        let mut line = row(&h.id.to_string(), &h.kind, &h.access, &offset, &h.flags, &h.target);
+        if !h.flag_names.is_empty() {
+            line.push_str(&format!("  ({})", h.flag_names));
+        }
+        label(api, &line, 0);
+    }
+}
+
 extern "C" fn thread_line(api: *const ViewApi) {
     let Line::Thr {
         tid,
@@ -1450,6 +1486,7 @@ mod tests {
         labels: Vec<String>,
         hex_mode: String,
         dump_dis: String,
+        handles: String,
     }
 
     thread_local! {
@@ -1461,6 +1498,7 @@ mod tests {
             labels: Vec::new(),
             hex_mode: String::new(),
             dump_dis: String::new(),
+            handles: "[]".into(),
         });
     }
 
@@ -1521,6 +1559,9 @@ mod tests {
     }
     extern "C" fn stub_query(_: *mut c_void, what: *const c_char) -> *mut c_char {
         let what = unsafe { CStr::from_ptr(what) }.to_string_lossy();
+        if what == "handles" {
+            return CString::new(FIELD.with(|field| field.borrow().handles.clone())).unwrap().into_raw();
+        }
         let json = if what.starts_with("status") {
             r#"{"text":"idle","output":"","view":"test","running":false,"rip":0}"#
         } else if what.starts_with("mem") {
@@ -1614,6 +1655,7 @@ mod tests {
             "names",
             "maps",
             "threads",
+            "handles",
             "scanner",
             "watches",
             "patches",
@@ -1628,6 +1670,33 @@ mod tests {
             let c = CString::new(name).unwrap();
             (view.tab)(&API, c.as_ptr());
         }
+    }
+
+    #[test]
+    fn handles_tab_shows_each_descriptor_and_errors() {
+        let draw = |json: &str| {
+            FIELD.with(|field| {
+                let mut sim = field.borrow_mut();
+                sim.handles = json.into();
+                sim.labels.clear();
+            });
+            let view = unsafe { &*oliver_view() };
+            let name = CString::new("handles").unwrap();
+            (view.tab)(&API, name.as_ptr());
+            FIELD.with(|field| field.borrow().labels.join("\n"))
+        };
+        let shown = draw(r#"[
+            {"id":20,"kind":"file","access":"rw","flags":"02100002","flag_names":"cloexec","offset":1234,"target":"/tmp/a##b"},
+            {"id":21,"kind":"pipe","access":"?","flags":"?","offset":null,"target":"pipe:[7]"}
+        ]"#);
+        let words = |needle: &str| -> Vec<String> {
+            let line = shown.lines().find(|l| l.contains(needle)).expect(&shown);
+            line.split_whitespace().map(String::from).collect()
+        };
+        assert_eq!(words("/tmp/a##b"), ["20", "file", "rw", "1234", "02100002", "/tmp/a##b", "(cloexec)"]);
+        assert_eq!(words("pipe:[7]"), ["21", "pipe", "?", "?", "?", "pipe:[7]"]);
+        assert_eq!(draw("[]"), "no handles");
+        assert_eq!(draw(r#"{"error":"no process"}"#), "no process");
     }
 
     #[test]

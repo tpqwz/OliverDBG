@@ -136,6 +136,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.dump_map(addr, Path::new(path))
         }
         "threads" => Ok(fmt_threads(dbg)),
+        "handles" => fmt_handles(dbg),
         "entrypause" => {
             let on = match args.get(1).map(String::as_str) {
                 Some("on") => true,
@@ -587,7 +588,7 @@ const COMMANDS: &[&str] = &[
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "threads", "handles", "threadbreak", "thread", "threadstart", "only", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -1184,6 +1185,22 @@ fn fmt_threads(dbg: &Debugger) -> String {
     out
 }
 
+fn fmt_handles(dbg: &Debugger) -> Result<String> {
+    let rows = dbg.handles()?;
+    if rows.is_empty() {
+        return Ok("no handles".into());
+    }
+    let mut out = format!("{:>5} {:<7} {:<6} {:>10}  {:<24} {}\n", "fd", "type", "access", "offset", "flags", "target");
+    for h in rows {
+        let offset = h.offset.map_or_else(|| "?".to_string(), |o| o.to_string());
+        out.push_str(&format!(
+            "{:>5} {:<7} {:<6} {:>10}  {:<24} {}\n",
+            h.id, h.kind, h.access, offset, format!("{} {}", h.flags, h.flag_names).trim_end(), h.target
+        ));
+    }
+    Ok(out)
+}
+
 fn fmt_watches(dbg: &Debugger) -> String {
     let rows = dbg.watches();
     if rows.is_empty() {
@@ -1352,6 +1369,7 @@ eb <expr> <hex bytes>
 stack [count] | k          stack and call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
+handles                    open descriptors: type, access, offset, flags, target
 imports | exports        imported PLT names, and defined symbols of the program
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause on|off          launch stops at the main executable entry
