@@ -162,7 +162,7 @@ fn dumps_show_floats_utf16_disassembly_and_elf() {
     let dis = dbg.command(&format!("dump dis {hit:x}")).expect("dump dis");
     // The first instruction depends on the compiler's defaults (endbr64 or push rbp).
     let first = dbg.disasm(hit, 1).expect("disasm hit").remove(0);
-    let row = dis.lines().find(|line| line.contains(&format!("{hit:016x}"))).expect(&dis);
+    let row = dis.lines().find(|line| line.contains(&dbg.loc(hit))).expect(&dis);
     assert!(row.contains(&first.bytes) && row.contains(&first.text), "{dis}");
     assert!(dis.contains("push rbp"), "{dis}");
     let elf = dbg.command("elf").expect("elf");
@@ -1007,7 +1007,7 @@ fn listing_classes_dump_struct_fpu_and_asm() {
     // hold the same digits as an instruction byte.
     let rows = dbg.disasm(spin, 2).unwrap();
     let after_class = |listing: &str, addr: u64| -> String {
-        let row = listing.lines().find(|line| line.contains(&format!("{addr:016x} ["))).expect(listing);
+        let row = listing.lines().find(|line| line.contains(&dbg.loc(addr)) && line.contains('[')).expect(listing);
         row.split_once("] ").expect(row).1.to_string()
     };
     let shown = dbg.command(&format!("u {spin:x} 2")).unwrap();
@@ -1527,9 +1527,12 @@ fn exec_rebases_breakpoints_onto_the_new_image() {
     assert!(stop.contains("exec"), "{stop}");
     let again = dbg.symbol("hit").expect("hit after exec");
     let listed = dbg.command("bl").expect("bl");
-    assert!(listed.contains(&format!("{again:#x}")), "breakpoint was not moved to the new load: {listed}");
+    assert!(listed.contains(&dbg.loc(again)), "breakpoint was not moved to the new load: {listed}");
     if again != hit {
-        assert!(!listed.contains(&format!("{hit:#x}")), "old breakpoint address stayed: {listed}");
+        assert!(
+            !dbg.breakpoints().iter().any(|bp| bp.addr == hit),
+            "old breakpoint address stayed: {listed}"
+        );
     }
     let stop = dbg.command("g").expect("run to hit");
     assert!(stop.contains("breakpoint"), "{stop}");
@@ -1544,7 +1547,10 @@ fn exec_rebases_breakpoints_onto_the_new_image() {
     let stop = dbg.command("g").expect("exec after");
     assert!(stop.contains("exec"), "{stop}");
     let listed = dbg.command("bl").expect("bl");
-    assert!(!listed.contains(&format!("{hit:#x}")), "old image breakpoint stayed: {listed}");
+    assert!(
+        !dbg.breakpoints().iter().any(|bp| bp.addr == hit),
+        "old image breakpoint stayed: {listed}"
+    );
     let maps = dbg.command("maps").expect("maps");
     assert!(maps.contains("/after"), "{maps}");
     let after = dbg.symbol("after_hit").expect("after_hit");
@@ -2883,7 +2889,7 @@ fn a_second_session_restores_the_saved_breakpoint_and_comment() {
     assert_eq!(row.label, "sessionmark", "{row:?}");
     assert_eq!(dbg.command("note").expect("note"), "second open");
     let list = dbg.command("bl").expect("bl");
-    assert!(list.contains(&format!("{restored:#x}")), "{list}");
+    assert!(list.contains(&dbg.loc(restored)), "{list}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3130,7 +3136,7 @@ fn trace_limits_marks_unhit_profile_and_range_breakpoints() {
     let listing = dbg.command(&format!("u 0x{:x} 4", seen[0])).expect("u");
     let marked = listing
         .lines()
-        .find(|line| line.contains(&format!("{:016x}", seen[0])))
+        .find(|line| line.contains(&dbg.loc(seen[0])))
         .unwrap_or_else(|| panic!("{listing}"));
     assert!(marked.contains("hits "), "{marked}");
 
@@ -3753,7 +3759,7 @@ fn breakpoints_and_restart_work_while_the_process_runs() {
     assert!(!dbg.is_running(), "restart left the process running: {restarted}");
     let again = dbg.symbol("hit").expect("hit after restart");
     let listed = dbg.command("bl").expect("bl");
-    assert!(listed.contains(&format!("{again:#x}")), "{listed}");
+    assert!(listed.contains(&dbg.loc(again)), "{listed}");
 }
 
 #[test]
@@ -3841,7 +3847,7 @@ fn hardware_and_memory_breakpoints_take_a_condition_and_a_log() {
     let hit = dbg.symbol("hit").expect("hit after restart");
     let listed = dbg.command("bl").expect("bl after restart");
     assert!(listed.contains("hits == 2"), "{listed}");
-    assert!(listed.contains(&format!("{hit:#x}")), "{listed}");
+    assert!(listed.contains(&dbg.loc(hit)), "{listed}");
     let stop = dbg.command("g").expect("second hit after restart");
     assert!(stop.contains(&format!("{hit:#x}")), "{stop}");
     let bp = dbg
@@ -4355,4 +4361,48 @@ fn regs_or_stack_show_the_string_keep_tag_holds() {
         "a saved register row should still show the string:\n{browsed}"
     );
     dbg.command("traceview off").expect("traceview off");
+}
+
+#[test]
+fn listing_shows_the_main_module_and_an_offset() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main, "{stop:?}");
+    let module = dbg
+        .modules()
+        .into_iter()
+        .find(|m| m.contains(main) && !m.name.starts_with('['))
+        .expect("main module");
+    let shown = dbg.loc(main);
+    assert!(
+        shown.starts_with(&format!("{}+", module.short())),
+        "expected module+offset, got {shown}"
+    );
+    let listing = dbg.command("u main 4").expect("u");
+    assert!(
+        listing.contains(&shown),
+        "listing should show {shown}, not only a 16-digit address:\n{listing}"
+    );
+    assert!(
+        !listing.lines().any(|line| line.contains(&format!("{main:016x}"))),
+        "listing still printed the absolute address:\n{listing}"
+    );
+    dbg.command("bp main").expect("bp");
+    let bps = dbg.command("bl").expect("bl");
+    assert!(bps.contains(&shown), "breakpoint list should show {shown}:\n{bps}");
+    let callstack = dbg.command("k").expect("k");
+    assert!(
+        callstack.contains(&format!("{}+", module.short())),
+        "call stack should show a module offset:\n{callstack}"
+    );
+    let stack = dbg.command("stack 8").expect("stack");
+    assert!(!stack.is_empty(), "{stack}");
+    let resolved = dbg.command(&format!("eval {shown}")).expect("eval loc");
+    assert_eq!(dbg.eval(&shown).expect("eval"), main, "{resolved}");
+    let off = main - module.base;
+    let form = format!("{}+{off:#x}", module.short());
+    let again = dbg.command(&format!("eval {form}")).expect("eval module+offset");
+    assert_eq!(dbg.eval(&form).expect("module+offset"), main, "{again}");
 }

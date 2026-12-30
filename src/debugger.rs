@@ -1048,6 +1048,10 @@ impl Debugger {
     pub fn eval(&self, expr: &str) -> Result<u64> {
         self.inner.borrow().eval(expr)
     }
+    /// `module+offset` when the address sits in a loaded module, otherwise absolute.
+    pub fn loc(&self, addr: u64) -> String {
+        self.inner.borrow().loc(addr)
+    }
     pub fn eval_val(&self, expr: &str) -> Result<Val> {
         self.inner.borrow().eval_val(expr)
     }
@@ -6175,6 +6179,16 @@ impl Inner {
     }
 
     fn eval_named_val(&self, expr: &str, extra: &[(&str, u64)]) -> Result<Val> {
+        let text = expr.trim();
+        if text.contains('+') {
+            if let Some(addr) = symbols::resolve_loc(&self.modules, text) {
+                return Ok(Val {
+                    bits: addr,
+                    width: 8,
+                    signed: false,
+                });
+            }
+        }
         let target = self.target.as_ref().ok_or_else(|| err("no process"))?;
         let regs = self.regs.clone().unwrap_or_default();
         let env = ExprEnv {
@@ -6190,7 +6204,14 @@ impl Inner {
                 if let Some(v) = self.label_names.get(name) {
                     return Some(*v);
                 }
-                symbols::find_name(&self.modules, name).or_else(|| symbols::source_addr(&self.modules, name))
+                symbols::find_name(&self.modules, name)
+                    .or_else(|| symbols::source_addr(&self.modules, name))
+                    .or_else(|| {
+                        self.modules
+                            .iter()
+                            .find(|m| !m.name.starts_with('[') && (m.short() == name || m.name == name))
+                            .map(|m| m.base)
+                    })
             },
             mem: &|addr, n| {
                 let mut buf = vec![0u8; n];
@@ -6722,10 +6743,11 @@ impl Inner {
 
     fn show_addr(&self, addr: u64) -> String {
         let name = self.name_of(addr);
+        let at = self.loc(addr);
         if name.is_empty() {
-            format!("{addr:#x}")
+            at
         } else {
-            format!("{name} {addr:#x}")
+            format!("{name} {at}")
         }
     }
 
