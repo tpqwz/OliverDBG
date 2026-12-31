@@ -787,6 +787,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
             horizontal(api, names_bar);
             scroll(api, "names", false, 0.0, names_body);
         }
+        "references" => scroll(api, "references", false, 0.0, refs_body),
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
         "scanner" => {
@@ -1248,6 +1249,37 @@ extern "C" fn names_bar(api: *const ViewApi) {
     text_edit(api, "names_filter", "name", 180.0);
 }
 
+extern "C" fn refs_body(api: *const ViewApi) {
+    let value = query_value(api, "results");
+    if show_err(api, &value) {
+        return;
+    }
+    let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let rows = value
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        label(api, "no search or reference list", DIM);
+        return;
+    }
+    if !kind.is_empty() {
+        label(api, kind, BLUE);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let addr = row.get("addr").and_then(|v| v.as_u64()).unwrap_or(0);
+        let text = row.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let shown = format!("{text}##ref-{i}-{addr:x}");
+        if selectable(api, &shown, selected(api) == Some(addr), 0) & 1 != 0 {
+            follow_addr(api, addr);
+        }
+    }
+}
+
 extern "C" fn names_body(api: *const ViewApi) {
     let Ok(rows) = list::<Name>(api, "names") else {
         return;
@@ -1381,7 +1413,10 @@ extern "C" fn hit_line(api: *const ViewApi) {
     let Line::Hit { addr, value, width } = LINE.with(|c| take_line(&c)) else {
         return;
     };
-    label(api, &format!("{addr:#x}  {value}"), AMBER);
+    let line = format!("{addr:#x}  {value}##hit-{addr:x}");
+    if selectable(api, &line, false, AMBER) & 1 != 0 {
+        follow_addr(api, addr);
+    }
     if btn(api, "freeze", &format!("fr-{addr:x}")) {
         command(api, &format!("freeze {addr:x} {width}"));
     }
@@ -1710,6 +1745,30 @@ fn map_kind(path: &str) -> &'static str {
 extern "C" fn output_body(api: *const ViewApi) {
     let status = query_value(api, "status");
     let output = status.get("output").and_then(|v| v.as_str()).unwrap_or("");
+    let listed = status.get("listed").and_then(|v| v.as_bool()).unwrap_or(false);
+    if listed {
+        let value = query_value(api, "results");
+        let rows = value.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if !rows.is_empty() {
+            // Keep the command text, including a count line, and make each hit a click.
+            let mut next = 0usize;
+            for (i, line) in output.lines().enumerate().take(40) {
+                let row = rows.get(next);
+                let text = row.and_then(|row| row.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                if !text.is_empty() && text == line {
+                    let addr = row.and_then(|row| row.get("addr")).and_then(|v| v.as_u64()).unwrap_or(0);
+                    let shown = format!("{text}##out-{i}-{addr:x}");
+                    if selectable(api, &shown, selected(api) == Some(addr), DIM) & 1 != 0 {
+                        follow_addr(api, addr);
+                    }
+                    next += 1;
+                } else {
+                    label(api, line, DIM);
+                }
+            }
+            return;
+        }
+    }
     for line in output.lines().take(40) {
         label(api, line, DIM);
     }
@@ -1739,6 +1798,10 @@ mod tests {
         click: bool,
         trace: String,
         tracesel: String,
+        output: String,
+        listed: bool,
+        results: String,
+        hits: String,
     }
 
     thread_local! {
@@ -1760,6 +1823,10 @@ mod tests {
             click: false,
             trace: String::new(),
             tracesel: String::new(),
+            output: String::new(),
+            listed: false,
+            results: String::new(),
+            hits: String::new(),
         });
     }
 
@@ -1797,7 +1864,13 @@ mod tests {
         let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
         FIELD.with(|field| {
             let sim = field.borrow();
-            i32::from(sim.click && text.contains("##trace-"))
+            i32::from(
+                sim.click
+                    && (text.contains("##trace-")
+                        || text.contains("##ref-")
+                        || text.contains("##out-")
+                        || text.contains("##hit-")),
+            )
         })
     }
     extern "C" fn stub_text(_: *mut c_void, id: *const c_char, _: *const c_char, _: f32) -> i32 {
@@ -1829,11 +1902,30 @@ mod tests {
         let what = unsafe { CStr::from_ptr(what) }.to_string_lossy().into_owned();
         FIELD.with(|field| field.borrow_mut().queries.push(what.clone()));
         let json = if what.starts_with("status") {
-            r#"{"text":"idle","output":"","view":"test","running":false,"rip":0}"#.into()
+            FIELD.with(|field| {
+                let sim = field.borrow();
+                format!(
+                    r#"{{"text":"idle","output":{},"view":"test","running":false,"rip":0,"listed":{}}}"#,
+                    serde_json::to_string(&sim.output).unwrap(),
+                    sim.listed
+                )
+            })
         } else if what.starts_with("mem") {
             r#"{"base":0,"bytes":[]}"#.into()
         } else if what.starts_with("hits") {
-            r#"{"hits":[],"width":4}"#.into()
+            let custom = FIELD.with(|field| field.borrow().hits.clone());
+            if custom.is_empty() {
+                r#"{"hits":[],"width":4}"#.into()
+            } else {
+                custom
+            }
+        } else if what == "results" {
+            let custom = FIELD.with(|field| field.borrow().results.clone());
+            if custom.is_empty() {
+                r#"{"kind":"","text":"","rows":[]}"#.into()
+            } else {
+                custom
+            }
         } else if what.starts_with("disasm") {
             let custom = FIELD.with(|field| field.borrow().disasm.clone());
             if custom.is_empty() { "[]".into() } else { custom }
@@ -1959,6 +2051,7 @@ mod tests {
             "breakpoints",
             "modules",
             "names",
+            "references",
             "maps",
             "threads",
             "scanner",
@@ -2210,6 +2303,82 @@ mod tests {
             let mut sim = field.borrow_mut();
             assert_eq!(sim.ran, vec!["step".to_string()]);
             sim.key.clear();
+        });
+    }
+
+    #[test]
+    fn search_result_click_follows_the_address() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.listed = true;
+            sim.output = "2 shown\n0x2000\n0x2010".into();
+            sim.results = r#"{"kind":"scanlist","text":"2 shown\n0x2000\n0x2010","rows":[{"addr":8192,"text":"0x2000"},{"addr":8208,"text":"0x2010"}]}"#.into();
+            sim.labels.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        (view.bottom)(&API);
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(8208));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("2010"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("2010"));
+            assert!(sim.labels.iter().any(|line| line == "2 shown"), "{:?}", sim.labels);
+            sim.click = false;
+            sim.listed = false;
+            sim.output.clear();
+            sim.results.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn reference_row_click_follows_the_address() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.results = r#"{"kind":"xref","text":"0x3000","rows":[{"addr":12288,"text":"0x3000"}]}"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("references").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(12288));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("3000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("3000"));
+            sim.click = false;
+            sim.results.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn scan_hit_click_follows_the_address() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.hits = r#"{"hits":[{"addr":16384,"value":"7"}],"width":4}"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("scanner").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(16384));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("4000"));
+            sim.click = false;
+            sim.hits.clear();
+            sim.texts.clear();
+            sim.nums.clear();
         });
     }
 

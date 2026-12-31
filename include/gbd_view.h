@@ -19,7 +19,8 @@
    host, so they survive a reload.
 
    query:
-     status -> {"text","output","view","running","rip"}
+     status -> {"text","output","view","running","rip","listed"}
+     results -> {"kind","text","rows":[{"addr","text"}]}
      disasm <hex> <count> -> [{addr,bytes,text,comment,label,branch,mem,next,is_bp,is_ip}]
      follow <hex> -> {"target"}
      insnprev <hex> -> {"addr"}

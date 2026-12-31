@@ -942,6 +942,7 @@ enum Tab {
     Breakpoints,
     Modules,
     Names,
+    References,
     Maps,
     Threads,
     Scanner,
@@ -967,6 +968,7 @@ impl Tab {
             Tab::Breakpoints => "breakpoints",
             Tab::Modules => "modules",
             Tab::Names => "names",
+            Tab::References => "references",
             Tab::Maps => "maps",
             Tab::Threads => "threads",
             Tab::Scanner => "scanner",
@@ -1013,6 +1015,7 @@ fn tab_from_name(name: &str) -> Option<Tab> {
         "breakpoints" => Tab::Breakpoints,
         "modules" => Tab::Modules,
         "names" => Tab::Names,
+        "references" => Tab::References,
         "maps" => Tab::Maps,
         "threads" => Tab::Threads,
         "scanner" => Tab::Scanner,
@@ -1060,6 +1063,7 @@ fn default_dock() -> DockState<Tab> {
             Tab::Scanner,
             Tab::Modules,
             Tab::Names,
+            Tab::References,
             Tab::Maps,
             Tab::Threads,
             Tab::Patches,
@@ -1190,6 +1194,10 @@ impl App {
         self.num("follow") != 0
     }
 
+    fn output_is_listed(&self) -> bool {
+        !self.output.is_empty() && self.output == self.dbg.listed_text() && !self.dbg.listed_rows().is_empty()
+    }
+
     fn note_stop(&mut self, stop: &StopInfo) {
         self.status = format_stop(stop);
         if let Some(line) = self.dbg.source_line(stop.rip) {
@@ -1299,6 +1307,7 @@ impl App {
                     "view": self.view_note,
                     "running": self.dbg.is_running(),
                     "rip": rip,
+                    "listed": self.output_is_listed(),
                 })
             }
             "disasm" => {
@@ -1399,6 +1408,16 @@ impl App {
                     "source": bp.source,
                 }))
                 .collect::<Vec<_>>()),
+            "results" => serde_json::json!({
+                "kind": self.dbg.listed_kind(),
+                "text": self.dbg.listed_text(),
+                "rows": self
+                    .dbg
+                    .listed_rows()
+                    .iter()
+                    .map(|row| serde_json::json!({"addr": row.addr, "text": row.text}))
+                    .collect::<Vec<_>>(),
+            }),
             "names" => {
                 let filter = self.texts.get("names_filter").map(|s| s.as_str()).unwrap_or("");
                 serde_json::json!(self
