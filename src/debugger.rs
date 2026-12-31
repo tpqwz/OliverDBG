@@ -1307,8 +1307,11 @@ impl Debugger {
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
                 let mm = u64::from_le_bytes(regs.st[i][..8].try_into().unwrap());
-                let wide: String = regs.st[i].iter().take(10).map(|b| format!("{b:02x}")).collect();
-                format!("st{i} {bytes}  80bit {wide}  mm{i} {mm:#x}")
+                let mut wide_bytes = [0u8; 10];
+                wide_bytes.copy_from_slice(&regs.st[i][..10]);
+                let wide: String = wide_bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let float = crate::command::format_f80(wide_bytes);
+                format!("st{i} {bytes}  80bit {wide}  {float}  mm{i} {mm:#x}")
             })
             .collect::<Vec<_>>()
             .join("\n")
