@@ -7317,6 +7317,85 @@ fn imprecise_findasm_tokens_match_register_classes() {
     assert!(seq.to_ascii_lowercase().contains("mov"), "{seq}");
 }
 
+fn xor_regs(line: &str) -> Option<(String, String)> {
+    let insn = findasm_insn(line).to_ascii_lowercase();
+    let rest = insn.split_once(char::is_whitespace).map(|(_, rest)| rest)?;
+    let mut ops = rest.split(',').map(|op| op.trim().to_string());
+    Some((ops.next()?, ops.next()?))
+}
+
+fn seq_insns(line: &str) -> Vec<String> {
+    findasm_insn(line)
+        .split(" ; ")
+        .filter(|part| !part.starts_with("skip "))
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect()
+}
+
+fn first_reg(insn: &str) -> String {
+    let rest = insn.split_once(char::is_whitespace).map(|(_, rest)| rest).unwrap_or("");
+    rest.split(',').next().unwrap_or("").trim().to_string()
+}
+
+#[test]
+fn depending_findasm_registers_bind_ra_and_rb() {
+    let (dbg, _bomb) = launched();
+    let same = dbg.command("findasm xor RA,RA").expect("findasm xor RA,RA");
+    assert!(!same.starts_with("no instruction"), "{same}");
+    let same_lines: Vec<&str> = same.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        same_lines.iter().any(|line| {
+            xor_regs(line).is_some_and(|(left, right)| left == right && left != "eax" && is_reg_width(&left, 32))
+        }),
+        "xor RA,RA missed a same-register 32-bit xor other than eax:\n{same}"
+    );
+    for line in &same_lines {
+        let (left, right) = xor_regs(line).unwrap_or_else(|| panic!("xor operands: {line}"));
+        assert_eq!(left, right, "xor RA,RA listed different registers: {line}");
+        assert!(is_reg_width(&left, 32), "xor RA,RA listed a register that is not 32-bit: {line}");
+        assert!(!line.to_ascii_lowercase().contains("xor rax,rax"), "{line}");
+    }
+
+    let diff = dbg.command("findasm xor RA,RB").expect("findasm xor RA,RB");
+    assert!(!diff.starts_with("no instruction"), "{diff}");
+    let diff_lines: Vec<&str> = diff.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        diff_lines.iter().any(|line| {
+            xor_regs(line).is_some_and(|(left, right)| left != right && is_reg_width(&left, 32) && is_reg_width(&right, 32))
+        }),
+        "xor RA,RB missed a different-register 32-bit xor:\n{diff}"
+    );
+    for line in &diff_lines {
+        let (left, right) = xor_regs(line).unwrap_or_else(|| panic!("xor operands: {line}"));
+        assert_ne!(left, right, "xor RA,RB listed a same-register pair: {line}");
+        assert!(
+            is_reg_width(&left, 32) && is_reg_width(&right, 32),
+            "xor RA,RB listed a register that is not 32-bit: {line}"
+        );
+    }
+
+    let seq = dbg
+        .command("findseq mov RA,[CONST] ; cmp RA,[CONST]")
+        .expect("findseq depending");
+    assert!(!seq.starts_with("no sequence"), "{seq}");
+    let seq_lines: Vec<&str> = seq.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        seq_lines.iter().any(|line| {
+            let parts = seq_insns(line);
+            parts.len() == 2 && first_reg(&parts[0]) == first_reg(&parts[1]) && is_reg_width(&first_reg(&parts[0]), 32)
+        }),
+        "findseq missed a load and compare that share one 32-bit register:\n{seq}"
+    );
+    for line in &seq_lines {
+        let parts = seq_insns(line);
+        assert_eq!(parts.len(), 2, "{line}");
+        let load = first_reg(&parts[0]);
+        let cmp = first_reg(&parts[1]);
+        assert_eq!(load, cmp, "findseq used two registers: {line}");
+        assert!(is_reg_width(&load, 32), "findseq register is not 32-bit: {line}");
+    }
+}
+
 #[test]
 fn search_history_keeps_earlier_lists() {
     let (dbg, _bomb) = launched();

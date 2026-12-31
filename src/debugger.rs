@@ -4871,7 +4871,8 @@ impl Inner {
     /// next decode is not the next part, one byte is skipped and decoding tries again.
     fn match_seq(&self, buf: &[u8], base: u64, first: &disasm::Decoded, parts: &[String]) -> Option<String> {
         let (hay, extra) = self.insn_hay(first);
-        if !asm_match(&hay, &parts[0]) {
+        let mut binds = DepBind::new();
+        if !asm_match_bind(&hay, &parts[0], &mut binds) {
             return None;
         }
         let mut pieces = vec![seq_text(&first.text, &extra)];
@@ -4880,11 +4881,13 @@ impl Inner {
         for part in &parts[1..] {
             let insn = decode_at(buf, base, cursor)?;
             let (hay, extra) = self.insn_hay(&insn);
-            if asm_match(&hay, part) {
+            let before = binds.clone();
+            if asm_match_bind(&hay, part, &mut binds) {
                 pieces.push(seq_text(&insn.text, &extra));
                 cursor = insn.next;
                 continue;
             }
+            binds = before;
             if skipped {
                 return None;
             }
@@ -4892,7 +4895,7 @@ impl Inner {
             let byte = *buf.get(off)?;
             let insn = decode_at(buf, base, cursor.wrapping_add(1))?;
             let (hay, extra) = self.insn_hay(&insn);
-            if !asm_match(&hay, part) {
+            if !asm_match_bind(&hay, part, &mut binds) {
                 return None;
             }
             skipped = true;
@@ -9973,6 +9976,20 @@ fn row_addr(row: &str) -> Option<u64> {
 }
 
 fn asm_match(hay: &str, query: &str) -> bool {
+    asm_match_bind(hay, query, &mut DepBind::new())
+}
+
+fn asm_match_bind(hay: &str, query: &str, binds: &mut DepBind) -> bool {
+    let mut trial = binds.clone();
+    if asm_match_inner(hay, query, &mut trial) {
+        *binds = trial;
+        true
+    } else {
+        false
+    }
+}
+
+fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
     let (mnem, rest) = query
         .split_once(char::is_whitespace)
         .map(|(word, rest)| (word, rest.trim()))
@@ -9997,7 +10014,7 @@ fn asm_match(hay: &str, query: &str) -> bool {
     let hay_ops: Vec<&str> = hay_rest.split(',').map(str::trim).collect();
     // `mov R32` names the destination. A single class token matches that first operand.
     if imprecise && query_ops.len() == 1 && hay_ops.len() != 1 {
-        let matched = operand_match(query_ops[0], hay_ops[0]);
+        let matched = operand_match(query_ops[0], hay_ops[0], binds);
         // `r8` is also a register name. Keep the old substring hits for that spelling.
         return matched || (query_ops[0] == "r8" && hay.contains("r8"));
     }
@@ -10007,15 +10024,17 @@ fn asm_match(hay: &str, query: &str) -> bool {
     query_ops
         .iter()
         .zip(hay_ops)
-        .all(|(want, have)| operand_match(want, have))
+        .all(|(want, have)| operand_match(want, have, binds))
 }
 
 fn query_imprecise(rest: &str) -> bool {
     rest.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| matches!(token, "any" | "const" | "r8" | "r16" | "r32" | "r64"))
+        .any(|token| {
+            matches!(token, "any" | "const" | "r8" | "r16" | "r32" | "r64") || depending_reg(token).is_some()
+        })
 }
 
-fn operand_match(want: &str, have: &str) -> bool {
+fn operand_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
     if want == "?" || want == "any" {
         return !have.is_empty();
     }
@@ -10025,10 +10044,69 @@ fn operand_match(want: &str, have: &str) -> bool {
     if let Some(bits) = reg_class(want) {
         return bare_reg_class(have, bits) || (want == "r8" && register_tokens(have).iter().any(|reg| reg == "r8"));
     }
+    if let Some((which, bits)) = depending_reg(want) {
+        return bind_bare_dep(binds, which, bits, have);
+    }
     if want.contains('[') && query_imprecise(want) {
-        return memory_pattern_match(want, have);
+        return memory_pattern_match(want, have, binds);
     }
     have.contains(want)
+}
+
+/// Depending-register slots for one `findasm` instruction or one `findseq`.
+/// `A` of a width is the same slot as `RA` or `R32A`. `B` is the other letter.
+#[derive(Clone, Default)]
+struct DepBind {
+    slot: [[Option<String>; 4]; 2],
+}
+
+impl DepBind {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn width_slot(bits: u8) -> usize {
+    match bits {
+        8 => 0,
+        16 => 1,
+        32 => 2,
+        _ => 3,
+    }
+}
+
+fn depending_reg(token: &str) -> Option<(usize, u8)> {
+    match token {
+        "ra" | "r32a" => Some((0, 32)),
+        "rb" | "r32b" => Some((1, 32)),
+        "r8a" => Some((0, 8)),
+        "r8b" => Some((1, 8)),
+        "r16a" => Some((0, 16)),
+        "r16b" => Some((1, 16)),
+        "r64a" => Some((0, 64)),
+        "r64b" => Some((1, 64)),
+        _ => None,
+    }
+}
+
+fn bind_bare_dep(binds: &mut DepBind, which: usize, bits: u8, have: &str) -> bool {
+    if !bare_reg_class(have, bits) {
+        return false;
+    }
+    bind_dep_name(binds, which, bits, have.trim())
+}
+
+fn bind_dep_name(binds: &mut DepBind, which: usize, bits: u8, name: &str) -> bool {
+    let wi = width_slot(bits);
+    let other = 1 - which;
+    if binds.slot[other][wi].as_deref() == Some(name) {
+        return false;
+    }
+    if let Some(prev) = binds.slot[which][wi].clone() {
+        return prev == name;
+    }
+    binds.slot[which][wi] = Some(name.to_string());
+    true
 }
 
 fn reg_class(token: &str) -> Option<u8> {
@@ -10103,7 +10181,7 @@ fn memory_inner(operand: &str) -> Option<&str> {
     (end > start).then_some(&operand[start + 1..end])
 }
 
-fn memory_pattern_match(want: &str, have: &str) -> bool {
+fn memory_pattern_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
     let Some(want_inner) = memory_inner(want) else {
         return false;
     };
@@ -10112,35 +10190,58 @@ fn memory_pattern_match(want: &str, have: &str) -> bool {
     };
     let have_regs = register_tokens(have_inner);
     let have_disp = memory_displacements(have_inner);
-    for token in memory_tokens(want_inner) {
-        if token == "any" {
-            continue;
-        }
-        if token == "const" {
-            if have_disp.is_empty() {
-                return false;
-            }
-            continue;
-        }
-        if let Some(bits) = reg_class(&token) {
-            let class_hit = have_regs.iter().any(|reg| reg_width(reg) == Some(bits));
-            let named_r8 = token == "r8" && have_regs.iter().any(|reg| reg == "r8");
-            if !class_hit && !named_r8 {
-                return false;
-            }
-            continue;
-        }
-        if reg_width(&token).is_some() {
-            if !have_regs.iter().any(|reg| reg == &token) {
-                return false;
-            }
-            continue;
-        }
-        if is_const_text(&token) && !have_disp.iter().any(|disp| disp == &token) {
-            return false;
-        }
+    let tokens = memory_tokens(want_inner);
+    memory_tokens_match(&tokens, 0, &have_regs, &have_disp, binds)
+}
+
+fn memory_tokens_match(
+    tokens: &[String],
+    index: usize,
+    have_regs: &[String],
+    have_disp: &[String],
+    binds: &mut DepBind,
+) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return true;
+    };
+    if token == "any" {
+        return memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
     }
-    true
+    if token == "const" {
+        return !have_disp.is_empty() && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+    }
+    if let Some(bits) = reg_class(token) {
+        let class_hit = have_regs.iter().any(|reg| reg_width(reg) == Some(bits));
+        let named_r8 = token == "r8" && have_regs.iter().any(|reg| reg == "r8");
+        return (class_hit || named_r8) && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+    }
+    if let Some((which, bits)) = depending_reg(token) {
+        if let Some(bound) = binds.slot[which][width_slot(bits)].clone() {
+            return have_regs.iter().any(|reg| reg == &bound)
+                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+        }
+        for reg in have_regs {
+            if reg_width(reg) != Some(bits) {
+                continue;
+            }
+            let mut next = binds.clone();
+            if bind_dep_name(&mut next, which, bits, reg)
+                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, &mut next)
+            {
+                *binds = next;
+                return true;
+            }
+        }
+        return false;
+    }
+    if reg_width(token).is_some() {
+        return have_regs.iter().any(|reg| reg == token)
+            && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+    }
+    if is_const_text(token) && !have_disp.iter().any(|disp| disp == token) {
+        return false;
+    }
+    memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds)
 }
 
 fn memory_tokens(inner: &str) -> Vec<String> {
@@ -11500,5 +11601,45 @@ mod layout_tests {
         assert!(!asm_match("xor eax,eax", "mov r32"));
         assert!(asm_match("push rbp", "push r64"));
         assert!(asm_match("mov rax,[r8+10h]", "mov rax,[r8]"));
+    }
+
+    #[test]
+    fn depending_findasm_registers_bind_the_same_register() {
+        assert!(asm_match("xor eax,eax", "xor ra,ra"));
+        assert!(asm_match("xor ecx,ecx", "xor ra,ra"));
+        assert!(asm_match("xor edi,edi", "xor r32a,r32a"));
+        assert!(!asm_match("xor eax,edx", "xor ra,ra"));
+        assert!(!asm_match("xor rax,rax", "xor ra,ra"));
+        assert!(asm_match("xor eax,edx", "xor ra,rb"));
+        assert!(asm_match("xor ecx,edi", "xor r32a,r32b"));
+        assert!(!asm_match("xor eax,eax", "xor ra,rb"));
+        assert!(!asm_match("xor rax,rbx", "xor ra,rb"));
+        assert!(!asm_match("xor rax,[rbp-8]", "xor ra,rb"));
+        assert!(asm_match("xor al,al", "xor r8a,r8a"));
+        assert!(asm_match("xor ax,cx", "xor r16a,r16b"));
+        assert!(!asm_match("xor ax,ax", "xor r16a,r16b"));
+        assert!(asm_match("xor rax,rax", "xor r64a,r64a"));
+        assert!(asm_match("xor rax,rdx", "xor r64a,r64b"));
+        assert!(!asm_match("xor rax,rax", "xor r64a,r64b"));
+        assert!(asm_match("mov eax,[rbp-8]", "mov ra,[const]"));
+        assert!(!asm_match("mov rax,[rbp-8]", "mov ra,[const]"));
+        assert!(asm_match("mov eax,[ecx]", "mov ra,[rb]"));
+        assert!(!asm_match("mov eax,[eax]", "mov ra,[rb]"));
+        assert!(!asm_match("lea rax,[rbp-10h]", "lea r64a,[r64a+const]"));
+        assert!(asm_match("lea rax,[rax-10h]", "lea r64a,[r64a+const]"));
+        assert!(asm_match("mov edi,4e20h", "mov edi"));
+        assert!(!asm_match("xor r32,r32", "xor r32"));
+        assert!(asm_match("xor eax,eax", "xor r32,r32"));
+
+        let mut same = DepBind::new();
+        assert!(asm_match_bind("mov eax,[rbp-8]", "mov ra,[const]", &mut same));
+        assert!(asm_match_bind("cmp eax,[rbp-0ch]", "cmp ra,[const]", &mut same));
+        let mut split = DepBind::new();
+        assert!(asm_match_bind("mov eax,[rbp-8]", "mov ra,[const]", &mut split));
+        assert!(!asm_match_bind("cmp ecx,[rbp-0ch]", "cmp ra,[const]", &mut split));
+        let mut pair = DepBind::new();
+        assert!(asm_match_bind("mov eax,edx", "mov ra,rb", &mut pair));
+        assert!(asm_match_bind("add eax,edx", "add ra,rb", &mut pair));
+        assert!(!asm_match_bind("add eax,ecx", "add ra,rb", &mut pair));
     }
 }
