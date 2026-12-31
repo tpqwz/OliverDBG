@@ -357,3 +357,22 @@ __attribute__((noinline, used)) void rep_copy(void) {
         :
         : "rsi", "rdi", "rcx", "memory");
 }
+
+/* Two nested counted loops. The outer register steps by 2 and the inner by 1.
+   Kept at the end so the source lines the tests name do not move. */
+__attribute__((noinline, used)) void nest_loops(void) {
+    __asm__ volatile(
+        "xor %%ecx, %%ecx\n\t"
+        "1:\n\t"
+        "xor %%edx, %%edx\n\t"
+        "2:\n\t"
+        "add $1, %%edx\n\t"
+        "cmp $3, %%edx\n\t"
+        "jl 2b\n\t"
+        "add $2, %%ecx\n\t"
+        "cmp $6, %%ecx\n\t"
+        "jl 1b\n\t"
+        :
+        :
+        : "ecx", "edx", "cc");
+}

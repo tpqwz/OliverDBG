@@ -336,6 +336,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "comments" => Ok(dbg.comments_text(&after_words(line, 1))),
         "switches" => dbg.switches_text(&after_words(line, 1)),
         "cascades" => dbg.cascades_text(&after_words(line, 1)),
+        "loops" => dbg.loops_text(&after_words(line, 1)),
         "watch" => {
             let expr = after_words(line, 1);
             dbg.add_watch(expr.trim())?;
@@ -613,6 +614,7 @@ fn listed_command(cmd: &str, args: &[String]) -> bool {
             | "comments"
             | "switches"
             | "cascades"
+            | "loops"
     )
 }
 
@@ -744,7 +746,7 @@ const COMMANDS: &[&str] = &[
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
-    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades",
+    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades", "loops",
 ];
 
 /// Unique command-field completion. Ambiguous and unknown prefixes stay unreplaced.
@@ -1228,6 +1230,7 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
             "back" => "<",
             "forward" => ">",
             "loop" => "L",
+            depth if depth.len() == 1 && depth.as_bytes()[0].is_ascii_digit() => depth,
             _ => " ",
         };
         let bytes = if dbg.show_bytes() { format!("{:<22} ", row.bytes) } else { String::new() };
@@ -1896,6 +1899,7 @@ sym <name> | label <expr> <name> | comment <expr> <text>
 comments [text]            list every user comment. text keeps a name or comment that contains it. a click follows that address
 switches [text]            list jump tables. text keeps a name, jump, or case that contains it. a click follows the jump
 cascades [text]            list cascaded comparisons. text keeps a name, value, or case that contains it. a click follows the first compare
+loops [text]               list loops. text keeps a name, end, depth, or variable that contains it. a click follows the loop start
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
@@ -1965,6 +1969,7 @@ mod tests {
         assert!(help.contains("comments [text]"));
         assert!(help.contains("switches [text]"));
         assert!(help.contains("cascades [text]"));
+        assert!(help.contains("loops [text]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -2040,6 +2045,9 @@ mod tests {
         let cascades = result_rows("0x401400  cascade+0x4  3 cases  0x1=0x401410");
         assert_eq!(cascades[0].addr, 0x401400);
         assert!(result_rows("no cascades").is_empty());
+        let loops = result_rows("0x401500  nest_loops+0x2  0x401520  depth 1  rcx +2");
+        assert_eq!(loops[0].addr, 0x401500);
+        assert!(result_rows("no loops").is_empty());
     }
 
     #[test]
@@ -2071,6 +2079,13 @@ mod tests {
     fn cascades_needs_a_process() {
         let dbg = Debugger::new();
         let err = execute(&dbg, "cascades").unwrap_err();
+        assert!(err.to_string().contains("no process"), "{err}");
+    }
+
+    #[test]
+    fn loops_needs_a_process() {
+        let dbg = Debugger::new();
+        let err = execute(&dbg, "loops").unwrap_err();
         assert!(err.to_string().contains("no process"), "{err}");
     }
 }

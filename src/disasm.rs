@@ -1202,6 +1202,666 @@ pub fn backward_loops(bytes: &[u8], ip: u64) -> Vec<LoopSpan> {
     out
 }
 
+/// One register or memory slot that a loop updates by a constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopVar {
+    pub loc: String,
+    pub step: i64,
+}
+
+/// A closed loop inside one procedure. `end` is the last instruction address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundLoop {
+    pub start: u64,
+    pub end: u64,
+    pub depth: u32,
+    pub parent: Option<u64>,
+    pub var: Option<LoopVar>,
+}
+
+const MAX_FOUND_LOOPS: usize = 4096;
+const MAX_LOOP_SPAN: usize = 8192;
+const MAX_LOOP_PATHS: usize = 64;
+
+/// Loops inside each procedure. A loop is a closed instruction range whose
+/// last reachable jump returns to the first address, with one entry from
+/// outside and any number of exits. `starts` are extra procedure entries.
+/// A nested loop lies strictly inside its parent. The variable is blank
+/// when no location steps by the same constant on every path back.
+pub fn loops(bytes: &[u8], base: u64, starts: &[u64]) -> Vec<FoundLoop> {
+    let map = decode_map(bytes, base);
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let end = base.saturating_add(bytes.len() as u64);
+    let procs = procedure_starts(&map, base, end, starts);
+    let graph = LoopGraph::build(&map);
+    let mut headers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for insn in map.values() {
+        if let Some(target) = direct_jump_target(insn) {
+            if target <= insn.ip() && map.contains_key(&target) {
+                headers.entry(target).or_default().push(insn.ip());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (start, latches) in headers {
+        if found.len() >= MAX_FOUND_LOOPS {
+            break;
+        }
+        let Some(closed) = close_loop(&map, &graph, start, &latches, &procs) else {
+            continue;
+        };
+        found.push(closed);
+    }
+    found.sort_by_key(|item| (item.start, item.end));
+    found.dedup_by_key(|item| item.start);
+    nest_loops(&mut found);
+    let snapshot = found.clone();
+    for item in &mut found {
+        item.var = infer_loop_var(&map, item, &snapshot);
+    }
+    found.sort_by_key(|item| item.start);
+    found
+}
+
+fn procedure_starts(map: &BTreeMap<u64, Instruction>, base: u64, end: u64, extra: &[u64]) -> Vec<u64> {
+    let mut starts = vec![base];
+    for &addr in extra {
+        if addr >= base && addr < end && map.contains_key(&addr) {
+            starts.push(addr);
+        }
+    }
+    for insn in map.values() {
+        if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            let target = insn.near_branch_target();
+            if target >= base && target < end && map.contains_key(&target) {
+                starts.push(target);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+fn procedure_of(addr: u64, starts: &[u64]) -> u64 {
+    match starts.binary_search(&addr) {
+        Ok(_) => addr,
+        Err(0) => addr,
+        Err(index) => starts[index - 1],
+    }
+}
+
+struct LoopGraph {
+    preds: BTreeMap<u64, Vec<u64>>,
+    calls: BTreeMap<u64, Vec<u64>>,
+}
+
+impl LoopGraph {
+    fn build(map: &BTreeMap<u64, Instruction>) -> Self {
+        let mut preds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut calls: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for insn in map.values() {
+            let from = insn.ip();
+            if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+                let target = insn.near_branch_target();
+                if target != 0 && map.contains_key(&target) {
+                    calls.entry(target).or_default().push(from);
+                }
+            }
+            for next in insn_successors(insn) {
+                if map.contains_key(&next) {
+                    preds.entry(next).or_default().push(from);
+                }
+            }
+        }
+        Self { preds, calls }
+    }
+}
+
+fn direct_jump_target(insn: &Instruction) -> Option<u64> {
+    match insn.flow_control() {
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+            let target = insn.near_branch_target();
+            if target == 0 { None } else { Some(target) }
+        }
+        _ => None,
+    }
+}
+
+fn insn_successors(insn: &Instruction) -> Vec<u64> {
+    match insn.flow_control() {
+        FlowControl::UnconditionalBranch => direct_jump_target(insn).into_iter().collect(),
+        FlowControl::ConditionalBranch => {
+            let mut out = vec![insn.next_ip()];
+            if let Some(target) = direct_jump_target(insn) {
+                if target != insn.next_ip() {
+                    out.push(target);
+                }
+            }
+            out
+        }
+        FlowControl::IndirectBranch | FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => Vec::new(),
+        _ => vec![insn.next_ip()],
+    }
+}
+
+fn close_loop(
+    map: &BTreeMap<u64, Instruction>,
+    graph: &LoopGraph,
+    start: u64,
+    latches: &[u64],
+    procs: &[u64],
+) -> Option<FoundLoop> {
+    let proc = procedure_of(start, procs);
+    let mut reachable_latches: Vec<u64> = latches
+        .iter()
+        .copied()
+        .filter(|latch| *latch >= start && procedure_of(*latch, procs) == proc)
+        .collect();
+    reachable_latches.sort_unstable();
+    reachable_latches.dedup();
+    // The closed range ends at the last latch that the header can still reach.
+    let mut end = None;
+    for latch in reachable_latches.iter().rev().copied() {
+        if span_len(map, start, latch) > MAX_LOOP_SPAN {
+            continue;
+        }
+        if last_return_jump(map, start, latch) == Some(latch) {
+            end = Some(latch);
+            break;
+        }
+    }
+    let end = end?;
+    if !one_entry(map, graph, start, end, procs) {
+        return None;
+    }
+    if !range_stays_in_procedure(start, end, proc, procs) {
+        return None;
+    }
+    Some(FoundLoop {
+        start,
+        end,
+        depth: 1,
+        parent: None,
+        var: None,
+    })
+}
+
+fn span_len(map: &BTreeMap<u64, Instruction>, start: u64, end: u64) -> usize {
+    map.range(start..=end).count()
+}
+
+fn last_return_jump(map: &BTreeMap<u64, Instruction>, start: u64, end: u64) -> Option<u64> {
+    let mut last = None;
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    while let Some(addr) = queue.pop_front() {
+        if !seen.insert(addr) {
+            continue;
+        }
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        if direct_jump_target(insn) == Some(start) && addr >= start && addr <= end {
+            last = Some(last.map_or(addr, |have: u64| have.max(addr)));
+        }
+        for next in insn_successors(insn) {
+            if next == start {
+                continue;
+            }
+            if next >= start && next <= end && map.contains_key(&next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    last
+}
+
+fn one_entry(map: &BTreeMap<u64, Instruction>, graph: &LoopGraph, start: u64, end: u64, procs: &[u64]) -> bool {
+    let mut entered = procedure_of(start, procs) == start;
+    if let Some(froms) = graph.calls.get(&start) {
+        if froms.iter().any(|from| *from < start || *from > end) {
+            entered = true;
+        }
+    }
+    if let Some(froms) = graph.preds.get(&start) {
+        if froms.iter().any(|from| *from < start || *from > end) {
+            entered = true;
+        }
+    }
+    for (addr, _) in map.range(start..=end) {
+        if *addr == start {
+            continue;
+        }
+        if let Some(froms) = graph.preds.get(addr) {
+            if froms.iter().any(|from| *from < start || *from > end) {
+                return false;
+            }
+        }
+        if let Some(froms) = graph.calls.get(addr) {
+            if froms.iter().any(|from| *from < start || *from > end) {
+                return false;
+            }
+        }
+    }
+    entered
+}
+
+fn range_stays_in_procedure(start: u64, end: u64, proc: u64, procs: &[u64]) -> bool {
+    let next = procs.partition_point(|item| *item <= proc);
+    procs.get(next).is_none_or(|item| *item > end) && procedure_of(start, procs) == proc && procedure_of(end, procs) == proc
+}
+
+fn nest_loops(found: &mut [FoundLoop]) {
+    let spans: Vec<(u64, u64)> = found.iter().map(|item| (item.start, item.end)).collect();
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(spans[i].1.saturating_sub(spans[i].0)));
+    let mut depth = vec![1u32; found.len()];
+    let mut parent = vec![None; found.len()];
+    for &i in &order {
+        let (start, end) = spans[i];
+        let mut best: Option<(usize, u64)> = None;
+        for (j, &(outer_start, outer_end)) in spans.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if outer_start < start && end < outer_end {
+                let width = outer_end.saturating_sub(outer_start);
+                if best.is_none_or(|(_, have)| width < have) {
+                    best = Some((j, width));
+                }
+            }
+        }
+        if let Some((j, _)) = best {
+            parent[i] = Some(spans[j].0);
+            depth[i] = depth[j].saturating_add(1);
+        }
+    }
+    for (i, item) in found.iter_mut().enumerate() {
+        item.depth = depth[i];
+        item.parent = parent[i];
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LoopLoc {
+    Reg(Register),
+    Mem {
+        base: Register,
+        index: Register,
+        scale: u32,
+        disp: u64,
+        rip: Option<u64>,
+    },
+}
+
+fn infer_loop_var(map: &BTreeMap<u64, Instruction>, item: &FoundLoop, all: &[FoundLoop]) -> Option<LoopVar> {
+    let nested: Vec<&FoundLoop> = all
+        .iter()
+        .filter(|other| item.start < other.start && other.end < item.end)
+        .collect();
+    let mut opaque: HashSet<LoopLoc> = HashSet::new();
+    for inner in &nested {
+        for (_, insn) in map.range(inner.start..=inner.end) {
+            for loc in written_locs(insn) {
+                opaque.insert(loc);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    let mut steps = 0usize;
+    walk_loop_paths(
+        map,
+        item,
+        &nested,
+        item.start,
+        &mut BTreeMap::new(),
+        &mut HashSet::new(),
+        &mut paths,
+        &mut steps,
+    );
+    if paths.is_empty() || paths.len() > MAX_LOOP_PATHS {
+        return None;
+    }
+    let mut agreed: Option<(LoopLoc, i64)> = None;
+    let mut conflict = false;
+    let first = &paths[0];
+    for (loc, step) in first {
+        if opaque.contains(loc) {
+            continue;
+        }
+        let Some(step) = step else {
+            continue;
+        };
+        if *step == 0 {
+            continue;
+        }
+        if !paths.iter().all(|path| path.get(loc) == Some(&Some(*step))) {
+            continue;
+        }
+        if !slot_stable(map, item, loc) {
+            continue;
+        }
+        if agreed.is_some() {
+            // Prefer the location compared beside a latch.
+            if latch_compares(map, item, loc) && agreed.as_ref().is_some_and(|(have, _)| !latch_compares(map, item, have)) {
+                agreed = Some((loc.clone(), *step));
+                conflict = false;
+            } else if latch_compares(map, item, loc) == agreed.as_ref().is_some_and(|(have, _)| latch_compares(map, item, have)) {
+                conflict = true;
+            }
+        } else {
+            agreed = Some((loc.clone(), *step));
+        }
+    }
+    if conflict {
+        return None;
+    }
+    let (loc, step) = agreed?;
+    Some(LoopVar {
+        loc: loc_text(&loc),
+        step,
+    })
+}
+
+fn walk_loop_paths(
+    map: &BTreeMap<u64, Instruction>,
+    item: &FoundLoop,
+    nested: &[&FoundLoop],
+    addr: u64,
+    state: &mut BTreeMap<LoopLoc, Option<i64>>,
+    path: &mut HashSet<u64>,
+    out: &mut Vec<BTreeMap<LoopLoc, Option<i64>>>,
+    steps: &mut usize,
+) {
+    if out.len() >= MAX_LOOP_PATHS || *steps > 20_000 {
+        return;
+    }
+    *steps += 1;
+    if let Some(inner) = nested.iter().find(|inner| inner.start == addr) {
+        for exit in nested_exits(map, inner) {
+            if exit == item.start {
+                out.push(state.clone());
+                continue;
+            }
+            if exit >= item.start && exit <= item.end {
+                walk_loop_paths(map, item, nested, exit, state, path, out, steps);
+            }
+        }
+        return;
+    }
+    if !path.insert(addr) {
+        return;
+    }
+    let Some(insn) = map.get(&addr) else {
+        path.remove(&addr);
+        return;
+    };
+    apply_insn(insn, state);
+    if direct_jump_target(insn) == Some(item.start) {
+        out.push(state.clone());
+    }
+    for next in insn_successors(insn) {
+        if next == item.start {
+            if direct_jump_target(insn) != Some(item.start) {
+                out.push(state.clone());
+            }
+            continue;
+        }
+        if next >= item.start && next <= item.end && map.contains_key(&next) {
+            let mut next_state = state.clone();
+            walk_loop_paths(map, item, nested, next, &mut next_state, path, out, steps);
+        }
+    }
+    path.remove(&addr);
+}
+
+fn nested_exits(map: &BTreeMap<u64, Instruction>, inner: &FoundLoop) -> Vec<u64> {
+    let mut exits = Vec::new();
+    for (_, insn) in map.range(inner.start..=inner.end) {
+        for next in insn_successors(insn) {
+            if next < inner.start || next > inner.end {
+                exits.push(next);
+            }
+        }
+    }
+    exits.sort_unstable();
+    exits.dedup();
+    exits
+}
+
+fn apply_insn(insn: &Instruction, state: &mut BTreeMap<LoopLoc, Option<i64>>) {
+    if let Some((loc, step)) = constant_step(insn) {
+        match state.get(&loc) {
+            Some(None) => {}
+            Some(Some(have)) => {
+                state.insert(loc, Some(have.saturating_add(step)));
+            }
+            None => {
+                state.insert(loc, Some(step));
+            }
+        }
+        return;
+    }
+    for loc in written_locs(insn) {
+        state.insert(loc, None);
+    }
+}
+
+fn constant_step(insn: &Instruction) -> Option<(LoopLoc, i64)> {
+    match insn.mnemonic() {
+        Mnemonic::Inc => dest_loc(insn).map(|loc| (loc, 1)),
+        Mnemonic::Dec => dest_loc(insn).map(|loc| (loc, -1)),
+        Mnemonic::Add if is_immediate(insn.op_kind(1)) => dest_loc(insn).map(|loc| (loc, imm_signed(insn, 1))),
+        Mnemonic::Sub if is_immediate(insn.op_kind(1)) => dest_loc(insn).map(|loc| (loc, imm_signed(insn, 1).saturating_neg())),
+        Mnemonic::Lea => lea_step(insn),
+        _ => None,
+    }
+}
+
+fn lea_step(insn: &Instruction) -> Option<(LoopLoc, i64)> {
+    if insn.op_kind(0) != OpKind::Register || insn.op_kind(1) != OpKind::Memory {
+        return None;
+    }
+    if insn.memory_index() != Register::None {
+        return None;
+    }
+    let dest = insn.op_register(0).full_register();
+    let base = insn.memory_base().full_register();
+    if dest == Register::None || dest != base {
+        return None;
+    }
+    let disp = insn.memory_displacement64() as i64;
+    if disp == 0 {
+        return None;
+    }
+    Some((LoopLoc::Reg(dest), disp))
+}
+
+fn dest_loc(insn: &Instruction) -> Option<LoopLoc> {
+    match insn.op_kind(0) {
+        OpKind::Register => {
+            let reg = insn.op_register(0).full_register();
+            if reg == Register::None { None } else { Some(LoopLoc::Reg(reg)) }
+        }
+        OpKind::Memory => Some(mem_loc(insn)),
+        _ => None,
+    }
+}
+
+fn mem_loc(insn: &Instruction) -> LoopLoc {
+    if insn.is_ip_rel_memory_operand() {
+        LoopLoc::Mem {
+            base: Register::None,
+            index: Register::None,
+            scale: 1,
+            disp: 0,
+            rip: Some(insn.ip_rel_memory_address()),
+        }
+    } else {
+        LoopLoc::Mem {
+            base: insn.memory_base().full_register(),
+            index: insn.memory_index().full_register(),
+            scale: insn.memory_index_scale(),
+            disp: insn.memory_displacement64(),
+            rip: None,
+        }
+    }
+}
+
+fn loc_text(loc: &LoopLoc) -> String {
+    match loc {
+        LoopLoc::Reg(reg) => reg_name(*reg),
+        LoopLoc::Mem { rip: Some(addr), .. } => format!("[{addr:#x}]"),
+        LoopLoc::Mem { base, index, scale, disp, rip: None } => {
+            let mut text = String::from("[");
+            let mut any = false;
+            if *base != Register::None {
+                text.push_str(&reg_name(*base));
+                any = true;
+            }
+            if *index != Register::None {
+                if any {
+                    text.push('+');
+                }
+                text.push_str(&reg_name(*index));
+                if *scale > 1 {
+                    text.push_str(&format!("*{scale}"));
+                }
+                any = true;
+            }
+            let disp = *disp as i64;
+            if disp != 0 || !any {
+                if any {
+                    if disp < 0 {
+                        text.push_str(&format!("{disp}"));
+                    } else {
+                        text.push_str(&format!("+{disp}"));
+                    }
+                } else {
+                    text.push_str(&format!("{disp}"));
+                }
+            }
+            text.push(']');
+            text
+        }
+    }
+}
+
+fn written_locs(insn: &Instruction) -> Vec<LoopLoc> {
+    let mut out = Vec::new();
+    if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+        for reg in [
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::RSI,
+            Register::RDI,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ] {
+            out.push(LoopLoc::Reg(reg));
+        }
+        return out;
+    }
+    match insn.mnemonic() {
+        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Nop | Mnemonic::Pause | Mnemonic::Jmp
+        | Mnemonic::Ret | Mnemonic::Leave | Mnemonic::Endbr64 => return out,
+        _ => {}
+    }
+    if insn.flow_control() == FlowControl::ConditionalBranch || insn.flow_control() == FlowControl::UnconditionalBranch {
+        return out;
+    }
+    if let Some(loc) = dest_loc(insn) {
+        // Compare-style reads of a destination are already skipped. A destination that
+        // is also a source still counts as a write when the mnemonic is not a pure read.
+        if writes_destination(insn) {
+            out.push(loc);
+        }
+    }
+    out
+}
+
+fn writes_destination(insn: &Instruction) -> bool {
+    !matches!(
+        insn.mnemonic(),
+        Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Push
+            | Mnemonic::Bt
+            | Mnemonic::Nop
+            | Mnemonic::Pause
+            | Mnemonic::Jmp
+            | Mnemonic::Ret
+    )
+}
+
+fn slot_stable(map: &BTreeMap<u64, Instruction>, item: &FoundLoop, loc: &LoopLoc) -> bool {
+    let LoopLoc::Mem { base, index, rip, .. } = loc else {
+        return true;
+    };
+    if rip.is_some() {
+        return true;
+    }
+    for (_, insn) in map.range(item.start..=item.end) {
+        let written = written_locs(insn);
+        if *base != Register::None && written.iter().any(|item| item == &LoopLoc::Reg(base.full_register())) {
+            return false;
+        }
+        if *index != Register::None && written.iter().any(|item| item == &LoopLoc::Reg(index.full_register())) {
+            return false;
+        }
+    }
+    true
+}
+
+fn latch_compares(map: &BTreeMap<u64, Instruction>, item: &FoundLoop, loc: &LoopLoc) -> bool {
+    let Some(latch) = map.get(&item.end) else {
+        return false;
+    };
+    // The compare is usually the instruction before the latch, or the latch itself for LOOP.
+    let mut addrs = vec![item.end];
+    if let Some(prev) = map.range(item.start..item.end).next_back() {
+        addrs.push(*prev.0);
+    }
+    let _ = latch;
+    for addr in addrs {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        if !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) {
+            continue;
+        }
+        if dest_loc(insn).as_ref() == Some(loc) {
+            return true;
+        }
+        if insn.op_count() > 1 && insn.op_kind(1) == OpKind::Register {
+            if loc == &LoopLoc::Reg(insn.op_register(1).full_register()) {
+                return true;
+            }
+        }
+        if insn.op_count() > 1 && insn.op_kind(1) == OpKind::Memory && loc == &mem_loc(insn) {
+            return true;
+        }
+    }
+    false
+}
+
+fn imm_signed(insn: &Instruction, operand: u32) -> i64 {
+    let raw = insn.immediate(operand);
+    match insn.op_kind(operand) {
+        OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => raw as i8 as i64,
+        OpKind::Immediate16 => raw as i16 as i64,
+        OpKind::Immediate32 | OpKind::Immediate32to64 => raw as i32 as i64,
+        _ => raw as i64,
+    }
+}
+
 /// A string instruction with a repeat prefix. One single step finishes one
 /// element and leaves the instruction pointer on that same instruction while
 /// the count is still running. `rep ret` and `pause` are not string instructions.
@@ -1311,6 +1971,76 @@ mod tests {
         assert_eq!(found[0].target, 0x1000);
         assert_eq!(found[0].start, 0x1000);
         assert_eq!(found[0].end, 0x1004);
+    }
+
+    #[test]
+    fn nested_counted_loops_report_depth_and_steps() {
+        // xor ecx,ecx; 1: xor edx,edx; 2: add edx,1; cmp edx,3; jl 2; add ecx,2; cmp ecx,6; jl 1; ret
+        let code: &[u8] = &[
+            0x31, 0xc9, 0x31, 0xd2, 0x83, 0xc2, 0x01, 0x83, 0xfa, 0x03, 0x7c, 0xf8, 0x83, 0xc1, 0x02, 0x83,
+            0xf9, 0x06, 0x7c, 0xee, 0xc3,
+        ];
+        let found = loops(code, 0x1000, &[]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        let outer = found.iter().find(|item| item.depth == 1).expect("outer");
+        let inner = found.iter().find(|item| item.depth == 2).expect("inner");
+        assert_eq!(outer.start, 0x1002);
+        assert_eq!(inner.start, 0x1004);
+        assert_eq!(inner.parent, Some(outer.start));
+        assert_eq!(outer.var.as_ref().map(|var| (var.loc.as_str(), var.step)), Some(("rcx", 2)));
+        assert_eq!(inner.var.as_ref().map(|var| (var.loc.as_str(), var.step)), Some(("rdx", 1)));
+    }
+
+    #[test]
+    fn lone_countdown_loop_stays_depth_one() {
+        // dec ecx; jne dec
+        let found = loops(&[0xff, 0xc9, 0x75, 0xfc], 0x1000, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].depth, 1);
+        assert_eq!(found[0].start, 0x1000);
+        assert_eq!(found[0].var.as_ref().map(|var| (var.loc.as_str(), var.step)), Some(("rcx", -1)));
+    }
+
+    #[test]
+    fn forward_branch_is_not_a_loop() {
+        // cmp eax,1; je +1; nop; ret
+        let found = loops(&[0x83, 0xf8, 0x01, 0x74, 0x01, 0x90, 0xc3], 0x1000, &[]);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn second_entry_is_not_one_loop() {
+        // jmp inside; start: dec ecx; inside: nop; jne start
+        let found = loops(&[0xeb, 0x02, 0xff, 0xc9, 0x90, 0x75, 0xfb], 0x1000, &[]);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn register_step_that_is_not_constant_leaves_the_variable_blank() {
+        // add ecx, edx; jne start
+        let found = loops(&[0x01, 0xd1, 0x75, 0xfc], 0x1000, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].var.is_none(), "{found:?}");
+    }
+
+    #[test]
+    fn memory_slot_step_is_reported() {
+        // add dword [rbp-4], 1; cmp dword [rbp-4], 4; jl start
+        let code: &[u8] = &[0x83, 0x45, 0xfc, 0x01, 0x83, 0x7d, 0xfc, 0x04, 0x7c, 0xf6];
+        let found = loops(code, 0x1000, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let var = found[0].var.as_ref().expect("memory step");
+        assert_eq!(var.step, 1);
+        assert!(var.loc.contains("rbp"), "{var:?}");
+    }
+
+    #[test]
+    fn unconditional_backward_jump_is_a_loop() {
+        // pause; jmp pause
+        let found = loops(&[0xf3, 0x90, 0xeb, 0xfc], 0x1000, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].start, 0x1000);
+        assert!(found[0].var.is_none(), "{found:?}");
     }
 
     #[test]
