@@ -210,6 +210,51 @@ fn dumps_show_floats_utf16_disassembly_and_elf() {
     assert!(elf.contains("section .text"), "{elf}");
     assert!(elf.contains("section .rela.dyn"), "{elf}");
     assert!(elf.contains("reloc "), "{elf}");
+    assert!(elf.contains("header type DYN machine X86_64"), "{elf}");
+    assert!(elf.contains("segment LOAD"), "{elf}");
+}
+
+#[test]
+fn elf_lists_headers_named_modules_and_a_file_with_no_relocations() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp");
+    dbg.command("g").expect("run");
+    let elf = dbg.command("elf").expect("elf");
+    assert!(elf.contains("header type DYN machine X86_64"), "{elf}");
+    assert!(elf.contains("segment INTERP"), "{elf}");
+    assert!(elf.contains("segment LOAD"), "{elf}");
+    assert!(elf.contains("R_X86_64_JUMP_SLOT usleep"), "{elf}");
+    assert!(elf.contains("R_X86_64_GLOB_DAT __libc_start_main"), "{elf}");
+    assert!(!elf.contains("r_type"), "{elf}");
+    let relocs = elf.lines().filter(|line| line.starts_with("reloc ")).count();
+    assert!(relocs > 12, "{relocs} relocations:\n{elf}");
+    let named = dbg.command("elf loop").expect("elf loop");
+    assert_eq!(named, elf, "{named}");
+    let libc = dbg.command("elf libc.so.6").expect("elf libc");
+    assert_ne!(libc, "no module", "{libc}");
+    assert_ne!(libc, elf, "{libc}");
+    assert!(libc.contains("section .text"), "{libc}");
+    assert!(
+        libc.contains("R_X86_64_JUMP_SLOT calloc") || libc.contains("R_X86_64_GLOB_DAT stdout"),
+        "{libc}"
+    );
+    assert!(
+        !libc.lines().any(|line| line.starts_with("reloc ") && line.contains("usleep")),
+        "{libc}"
+    );
+    let missing = dbg.command("elf no-such-module.so").expect("missing");
+    assert_eq!(missing, "no module", "{missing}");
+
+    let dbg = fresh();
+    let stop = dbg.launch(&sigcopy(), &[]).expect("launch sigcopy");
+    let _bomb = Bomb::arm(stop.pid);
+    let bare = dbg.command("elf").expect("elf sigcopy");
+    assert!(bare.contains("section .text"), "{bare}");
+    assert!(bare.contains("header type"), "{bare}");
+    assert!(bare.contains("segment LOAD"), "{bare}");
+    assert!(bare.lines().any(|line| line == "no relocations"), "{bare}");
+    assert!(!bare.lines().any(|line| line.starts_with("reloc ")), "{bare}");
 }
 
 #[test]

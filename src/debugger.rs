@@ -1399,14 +1399,10 @@ impl Debugger {
         self.inner.borrow().freezes.clone()
     }
     pub fn elf_dump(&self) -> Result<String> {
-        let path = self
-            .inner
-            .borrow()
-            .launched
-            .as_ref()
-            .map(|(path, _, _)| path.clone())
-            .ok_or_else(|| err("no program"))?;
-        symbols::elf_dump(&path)
+        self.inner.borrow().elf_text(None)
+    }
+    pub fn elf_named(&self, module: &str) -> Result<String> {
+        self.inner.borrow().elf_text(Some(module))
     }
     pub fn mark_proc(&self, addr: u64) -> String {
         self.inner.borrow_mut().funcs.insert(addr);
@@ -7081,6 +7077,18 @@ impl Inner {
             }
         }
         Ok(out)
+    }
+
+    fn elf_text(&self, wanted: Option<&str>) -> Result<String> {
+        let path = if let Some(wanted) = wanted {
+            let Some(module) = self.named_module(Some(wanted)) else {
+                return Ok("no module".into());
+            };
+            PathBuf::from(symbols::mapped_path(&module.name))
+        } else {
+            self.program_elf_path().map_err(|_| err("no program"))?
+        };
+        symbols::elf_dump(&path)
     }
 
     fn named_module(&self, wanted: Option<&str>) -> Option<&symbols::Module> {
