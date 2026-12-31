@@ -59,4 +59,13 @@ mod tests {
         assert_eq!(p.find(&[0x90, 0x48, 0x8b, 0x01, 0xc3]), Some(1));
         assert!(p.find(&[0x48, 0x8b, 0xff]).is_none());
     }
+
+    #[test]
+    fn question_mark_matches_any_byte() {
+        let p = Pattern::parse("de ad ? f1").unwrap();
+        assert_eq!(p.bytes, vec![Some(0xde), Some(0xad), None, Some(0xf1)]);
+        assert!(p.hits_at(&[0xde, 0xad, 0x00, 0xf1], 0));
+        assert!(p.hits_at(&[0xde, 0xad, 0xff, 0xf1], 0));
+        assert!(!p.hits_at(&[0xde, 0xad, 0x00, 0xf2], 0));
+    }
 }

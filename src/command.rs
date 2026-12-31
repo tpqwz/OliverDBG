@@ -406,6 +406,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "dec" | "decompile" => dbg.decompile(&after_words(line, 1)),
         "find" => cmd_find(dbg, line),
+        "findnext" => cmd_findnext(dbg),
         "findasm" => dbg.find_asm(&after_words(line, 1)),
         "findseq" => dbg.find_seq(&after_words(line, 1)),
         "findconst" => dbg.find_const(&after_words(line, 1)),
@@ -647,7 +648,7 @@ const COMMANDS: &[&str] = &[
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
-    "findasm", "findseq", "findconst", "findinter", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
+    "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
     "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig",
 ];
@@ -1215,20 +1216,54 @@ fn cmd_eb(dbg: &Debugger, args: &[String]) -> Result<String> {
 fn cmd_find(dbg: &Debugger, line: &str) -> Result<String> {
     let text = after_words(line, 1).trim().to_string();
     if text.is_empty() {
+        return cmd_findnext(dbg);
+    }
+    let pattern = parse_find(&text)?;
+    fmt_find(dbg.find_pattern(pattern, 32, false)?)
+}
+
+fn cmd_findnext(dbg: &Debugger) -> Result<String> {
+    fmt_find(dbg.find_again(32)?)
+}
+
+fn parse_find(text: &str) -> Result<Pattern> {
+    let (utf16, body) = if let Some(rest) = text.strip_prefix("utf16").or_else(|| text.strip_prefix("utf-16")).or_else(|| text.strip_prefix("str16")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            (true, rest.trim())
+        } else {
+            (false, text)
+        }
+    } else {
+        (false, text)
+    };
+    if body.is_empty() {
         return Err(err("find <text or hex bytes>"));
     }
-    let needle = if text.split_whitespace().count() > 1
-        && text.split_whitespace().all(|t| t.len() <= 2 && t.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        let pat = Pattern::parse(&text)?;
-        if pat.bytes.iter().any(|b| b.is_none()) {
-            return Err(err("find does not take wildcards"));
+    if utf16 {
+        let mut bytes = Vec::new();
+        for unit in body.encode_utf16() {
+            bytes.push(Some(unit.to_le_bytes()[0]));
+            bytes.push(Some(unit.to_le_bytes()[1]));
         }
-        pat.bytes.into_iter().flatten().collect()
-    } else {
-        text.as_bytes().to_vec()
-    };
-    let hits = dbg.search_bytes(&needle, 32)?;
+        if bytes.is_empty() {
+            return Err(err("empty search"));
+        }
+        return Ok(Pattern { bytes });
+    }
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    if tokens.len() > 1 && tokens.iter().all(|tok| pattern_token(tok)) {
+        return Pattern::parse(body);
+    }
+    Ok(Pattern {
+        bytes: body.as_bytes().iter().copied().map(Some).collect(),
+    })
+}
+
+fn pattern_token(tok: &str) -> bool {
+    tok == "?" || tok == "??" || tok == "*" || (tok.len() <= 2 && tok.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn fmt_find(hits: Vec<u64>) -> Result<String> {
     if hits.is_empty() {
         Ok("not found".into())
     } else {
@@ -1746,7 +1781,8 @@ findasm <mnemonic> [text]  every instruction with that mnemonic
 findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them
 findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import
-find <text>
+find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
+findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
 analyze                    functions, xrefs, and referenced strings
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
@@ -1775,6 +1811,8 @@ mod tests {
         let dbg = Debugger::new();
         let help = execute(&dbg, "help").unwrap();
         assert!(help.contains("bpm"));
+        assert!(help.contains("findnext"));
+        assert!(help.contains("utf16"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -1807,5 +1845,17 @@ mod tests {
         let (log, text, _, args, ret) = parse_bp_actions("log args", false).unwrap();
         assert!(log && !args && !ret);
         assert_eq!(text.as_deref(), Some("args"));
+    }
+
+    #[test]
+    fn find_parses_masks_utf16_and_plain_text() {
+        let masked = parse_find("de ad ? f1").unwrap();
+        assert_eq!(masked.bytes, vec![Some(0xde), Some(0xad), None, Some(0xf1)]);
+        let wide = parse_find("utf16 Hi").unwrap();
+        assert_eq!(wide.bytes, vec![Some(b'H'), Some(0), Some(b'i'), Some(0)]);
+        let text = parse_find("oliverdbg-unique-string").unwrap();
+        assert_eq!(text.bytes, b"oliverdbg-unique-string".iter().copied().map(Some).collect::<Vec<_>>());
+        let exact = parse_find("48 8b 01").unwrap();
+        assert_eq!(exact.bytes, vec![Some(0x48), Some(0x8b), Some(0x01)]);
     }
 }
