@@ -6764,3 +6764,170 @@ fn stack_pane_decodes_paused_arguments() {
     assert_take7_stack_decode(&stripped_dbg);
     let _ = std::fs::remove_file(&stripped);
 }
+
+fn callstack_line<'a>(printed: &'a str, needle: &str) -> &'a str {
+    printed
+        .lines()
+        .find(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("call stack missing {needle}:\n{printed}"))
+}
+
+fn continue_to_symbol(dbg: &Debugger, name: &str) {
+    let addr = dbg.symbol(name).unwrap_or_else(|_| panic!("{name}"));
+    dbg.command(&format!("bp {addr:#x}")).unwrap_or_else(|err| panic!("bp {name}: {err}"));
+    let stopped = dbg.command("g");
+    let rip = dbg.eval("rip").unwrap_or_else(|err| panic!("rip {name}: {err}"));
+    assert_eq!(rip, addr, "g did not stop at {name}: {stopped:?} rip {rip:#x}");
+    dbg.command(&format!("bc {addr:#x}")).unwrap_or_else(|err| panic!("clear {name}: {err}"));
+}
+
+fn assert_take7_callstack(dbg: &Debugger) {
+    stop_called(dbg, "pass7", "take7");
+    let printed = dbg.command("k").expect("k take7");
+    let top = callstack_line(&printed, "take7");
+    for piece in ["take7(", "rdi=0x1", "rsi=0x2", "rdx=0x3", "rcx=0x4", "r8=0x5", "r9=0x6", "ARG.1=0x7"] {
+        assert!(top.contains(piece), "take7 frame missing {piece}:\n{printed}");
+    }
+    let parent = callstack_line(&printed, "pass7");
+    assert!(
+        !parent.contains("pass7("),
+        "pass7 frame grew arguments of its own:\n{printed}"
+    );
+    let stack = dbg.command("stack 16").expect("stack take7");
+    assert!(
+        stack.contains("take7(") && stack.contains("ARG.1=0x7"),
+        "stack pane decode was lost:\n{stack}"
+    );
+}
+
+fn assert_show_text_callstack(dbg: &Debugger, named: bool) {
+    stop_called(dbg, "pass_string", "show_text");
+    let printed = dbg.command("k").expect("k show_text");
+    let top = callstack_line(&printed, "show_text");
+    assert!(
+        top.contains("oliverdbg-guess-string"),
+        "show_text frame missing the guessed string:\n{printed}"
+    );
+    if named {
+        assert!(top.contains("show_text(s="), "described show_text frame did not use s:\n{printed}");
+        assert!(!top.contains("show_text(rdi="), "described show_text frame still guessed:\n{printed}");
+    } else {
+        assert!(top.contains("show_text("), "guessed show_text frame missing:\n{printed}");
+        assert!(!top.contains("show_text(s="), "undescribed show_text frame used a name:\n{printed}");
+    }
+}
+
+fn assert_parent_argument(dbg: &Debugger, callee: &str) {
+    let printed = dbg.command("k").expect("k parent");
+    let top = callstack_line(&printed, callee);
+    assert!(
+        top.contains(&format!("{callee}(")) && top.contains("rdi="),
+        "{callee} frame missing the guessed argument:\n{printed}"
+    );
+    let parent = printed
+        .lines()
+        .find(|line| line.contains("parent+") || line.split_whitespace().any(|word| word == "parent"))
+        .unwrap_or_else(|| panic!("call stack missing parent:\n{printed}"));
+    assert!(
+        parent.contains("parent(") && parent.contains("rdi=0x1"),
+        "parent frame did not recover parent(1) from the call:\n{printed}"
+    );
+    assert!(
+        !parent.contains(&format!("  {callee}(")),
+        "parent frame decoded the child call instead of parent:\n{printed}"
+    );
+}
+
+#[test]
+fn call_stack_decodes_frame_arguments() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let shown = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(
+        shown.contains("show_text(") && shown.contains("oliverdbg-guess-string"),
+        "guessed show_text log failed before the call-stack decode: {shown}"
+    );
+
+    assert_take7_callstack(&dbg);
+    assert_show_text_callstack(&dbg, false);
+
+    assert_eq!(dbg.command("prototype show_text(s)").expect("prototype"), "show_text(s)");
+    assert_show_text_callstack(&dbg, true);
+    dbg.command("prototype show_text -").expect("clear prototype");
+
+    let puts = dbg.symbol("puts").expect("puts");
+    dbg.command(&format!("bp {puts:#x}")).expect("bp puts");
+    let stopped = dbg.command("call say");
+    let rip = dbg.eval("rip").expect("rip puts");
+    assert_eq!(rip, puts, "call say did not stop at puts: {stopped:?} rip {rip:#x}");
+    dbg.command(&format!("bc {puts:#x}")).expect("clear puts");
+    let puts_stack = dbg.command("k").expect("k puts");
+    let puts_frame = callstack_line(&puts_stack, "puts");
+    assert!(
+        (puts_frame.contains("puts(s=") || puts_frame.contains("_IO_puts"))
+            && puts_stack.contains("oliverdbg-guess-string"),
+        "puts frame missing the known string:\n{puts_stack}"
+    );
+    assert!(
+        puts_stack.contains("puts(s="),
+        "puts frame did not decode puts(s=...):\n{puts_stack}"
+    );
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_call = call_comment_named(&dbg, clock, "clock_gettime");
+    assert!(clock_call.contains("CLOCK_MONOTONIC"), "{clock_call}");
+    assert!(clock_call.contains("LOCAL.4"), "{clock_call}");
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+
+    let (nested, _nested_bomb) = launched();
+    nested.set_blocking(true);
+    let nested_main = nested.symbol("main").expect("nested main");
+    let nested_stop = run_until(&nested, nested_main);
+    assert_eq!(nested_stop.rip, nested_main);
+    nested.command("predict").expect("nested predict");
+    continue_to_symbol(&nested, "leaf");
+    assert_parent_argument(&nested, "leaf");
+    continue_to_symbol(&nested, "nfp_stack");
+    assert_parent_argument(&nested, "nfp_stack");
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-callstack-args-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    assert_take7_callstack(&stripped_dbg);
+    assert_show_text_callstack(&stripped_dbg, false);
+
+    let nested_strip = fresh();
+    let nested_strip_stop = nested_strip.launch(&stripped, &[]).expect("launch stripped nested");
+    let _nested_strip_bomb = Bomb::arm(nested_strip_stop.pid);
+    nested_strip.set_blocking(true);
+    let nested_strip_main = nested_strip.symbol("main").expect("stripped nested main");
+    let nested_strip_at = run_until(&nested_strip, nested_strip_main);
+    assert_eq!(nested_strip_at.rip, nested_strip_main);
+    nested_strip.command("predict").expect("stripped nested predict");
+    continue_to_symbol(&nested_strip, "leaf");
+    assert_parent_argument(&nested_strip, "leaf");
+    let _ = std::fs::remove_file(&stripped);
+}
