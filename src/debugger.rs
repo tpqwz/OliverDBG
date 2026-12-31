@@ -3579,7 +3579,8 @@ impl Inner {
                 }
             }
             if log_args {
-                self.log_line(self.logged_call_args());
+                let logged = self.logged_call_args();
+                self.log_line(logged);
             }
             if log_ret {
                 self.arm_ret_catch();
@@ -3754,10 +3755,14 @@ impl Inner {
         Some((ret, name))
     }
 
-    fn logged_call_args(&self) -> String {
+    fn logged_call_args(&mut self) -> String {
         let Some(rip) = self.regs.as_ref().map(|regs| regs.rip) else {
             return "arguments unavailable".into();
         };
+        // A maps refresh, including the scratch page `call` allocates, drops
+        // the stored guesses. Refill the mapping that holds this stop so the
+        // log can show the same guessed call as the listing.
+        self.ensure_preds_at(rip);
         let insn = self.insn_here(rip);
         let at_call = insn.as_ref().is_some_and(|insn| insn.flow == Flow::Call);
         let name = if at_call {
@@ -3790,6 +3795,25 @@ impl Inner {
             }
             return crate::apilib::format_call(&proto, &parts, false)
                 .unwrap_or_else(|| format!("{api}({})", parts.join(", ")));
+        }
+        // Same guessed call the listing shows. A known or described call
+        // already returned above. No stored guess leaves the six registers.
+        if at_call {
+            if let Some(insn) = insn.as_ref() {
+                let shown = self.call_symbol(insn);
+                let shown = if shown.is_empty() {
+                    if name.is_empty() {
+                        format!("{rip:#x}")
+                    } else {
+                        name.clone()
+                    }
+                } else {
+                    shown
+                };
+                if let Some(guess) = self.guessed_call(insn, &shown, self.preds.get(&rip), true) {
+                    return guess;
+                }
+            }
         }
         const REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let mut parts = Vec::new();
