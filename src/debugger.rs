@@ -3740,13 +3740,7 @@ impl Inner {
                 let Some(value) = self.sysv_arg_frame(index, !at_call) else {
                     return format!("{name} arguments unavailable");
                 };
-                let mut part = format!("{arg}={value:#x}");
-                if crate::apilib::string_argument(arg) {
-                    if let Some(text) = self.preview_cstr(value) {
-                        part.push_str(&format!(" \"{text}\""));
-                    }
-                }
-                parts.push(part);
+                parts.push(self.show_live_arg(&name, arg, value));
             }
             if variadic {
                 parts.push("...".into());
@@ -6295,6 +6289,16 @@ impl Inner {
                         comment.push_str(&site.note);
                     }
                 }
+                if d.flow != Flow::Call {
+                    if let Some(name) = self.load_constant_name(&d) {
+                        if !comment.contains(&name) {
+                            if !comment.is_empty() {
+                                comment.push(' ');
+                            }
+                            comment.push_str(&name);
+                        }
+                    }
+                }
                 if d.text.to_ascii_lowercase().starts_with("ret ") {
                     let imm = d.text.split_whitespace().nth(1).unwrap_or("");
                     if !imm.is_empty() && imm.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -6407,26 +6411,22 @@ impl Inner {
     }
 
     fn decoded_prototype(&self, name: &str) -> Option<String> {
-        let (args, _) = crate::apilib::arguments(name)?;
-        let mut values = Vec::with_capacity(args.len());
-        for index in 0..args.len() {
-            values.push(self.sysv_arg(index)?);
+        let (args, variadic) = crate::apilib::arguments(name)?;
+        if args.is_empty() {
+            return crate::apilib::decoded_parts(name, &[], variadic);
         }
-        crate::apilib::decoded(name, &values)
+        let mut parts = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            parts.push(self.show_live_arg(name, arg, self.sysv_arg(index)?));
+        }
+        crate::apilib::decoded_parts(name, &parts, variadic)
     }
 
     /// Comment for a call. At the stopped instruction a known prototype shows
     /// live argument values. Elsewhere a known prototype uses the predicted
-    /// argument registers when every named argument is a constant.
+    /// argument registers when every named argument is predicted.
     fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool, pred: Option<&crate::predict::Site>) -> String {
-        let sym = if let Some(name) = self.call_import(insn) {
-            name
-        } else {
-            let Some(target) = self.resolved_call_target(insn) else {
-                return String::new();
-            };
-            self.call_name(target)
-        };
+        let sym = self.call_symbol(insn);
         if sym.is_empty() {
             return String::new();
         }
@@ -6440,20 +6440,83 @@ impl Inner {
         crate::apilib::prototype(&sym).map(|p| p.to_string()).unwrap_or(sym)
     }
 
+    fn call_symbol(&self, insn: &disasm::Decoded) -> String {
+        if let Some(name) = self.call_import(insn) {
+            name
+        } else if let Some(target) = self.resolved_call_target(insn) {
+            self.call_name(target)
+        } else {
+            String::new()
+        }
+    }
+
     fn predicted_prototype(&self, name: &str, pred: Option<&crate::predict::Site>) -> Option<String> {
         let site = pred?;
-        let (args, _) = crate::apilib::arguments(name)?;
+        let (args, variadic) = crate::apilib::arguments(name)?;
         if args.is_empty() {
-            return crate::apilib::decoded(name, &[]);
+            return crate::apilib::decoded_parts(name, &[], variadic);
         }
         if args.len() > 6 {
             return None;
         }
-        let mut values = Vec::with_capacity(args.len());
-        for index in 0..args.len() {
-            values.push(site.args[index]?);
+        let mut parts = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            parts.push(self.show_predicted_arg(name, arg, site.args[index]?));
         }
-        crate::apilib::decoded(name, &values)
+        crate::apilib::decoded_parts(name, &parts, variadic)
+    }
+
+    fn show_live_arg(&self, api: &str, arg: &str, value: u64) -> String {
+        let mut part = format!("{arg}={value:#x}");
+        if let Some(kind) = crate::apilib::arg_kind(api, arg) {
+            if let Some(name) = crate::apilib::named_const(kind, value) {
+                part.push(' ');
+                part.push_str(&name);
+            }
+        }
+        if crate::apilib::string_argument(arg) {
+            if let Some(text) = self.preview_cstr(value) {
+                part.push_str(&format!(" \"{text}\""));
+            }
+        }
+        part
+    }
+
+    fn show_predicted_arg(&self, api: &str, arg: &str, value: crate::predict::Value) -> String {
+        match value {
+            crate::predict::Value::Const(n) => self.show_live_arg(api, arg, n),
+            crate::predict::Value::Stack(_) => format!("{arg}={}", crate::predict::show_value(value)),
+        }
+    }
+
+    /// Constant name on the instruction that loads a typed argument of the next known call.
+    fn load_constant_name(&self, insn: &disasm::Decoded) -> Option<String> {
+        let written = crate::predict::written_gpr(&insn.bytes, insn.addr)?;
+        let slot = crate::predict::sysv_slot(written)?;
+        const ARG: [usize; 6] = [7, 6, 2, 1, 8, 9];
+        let mut ip = insn.next;
+        for _ in 0..48 {
+            let next = self.decode_one(ip).ok()?;
+            if next.flow == Flow::Call {
+                let name = self.call_symbol(&next);
+                let (args, _) = crate::apilib::arguments(&name)?;
+                let arg = *args.get(slot)?;
+                let kind = crate::apilib::arg_kind(&name, arg)?;
+                let site = self.preds.get(&next.addr)?;
+                let crate::predict::Value::Const(value) = site.args[slot]? else {
+                    return None;
+                };
+                return crate::apilib::named_const(kind, value);
+            }
+            if matches!(next.flow, Flow::Return | Flow::Branch | Flow::Cond | Flow::Other) {
+                return None;
+            }
+            if crate::predict::written_gpr(&next.bytes, next.addr) == Some(ARG[slot]) {
+                return None;
+            }
+            ip = next.next;
+        }
+        None
     }
 
     fn name_of(&self, addr: u64) -> String {
@@ -6522,6 +6585,9 @@ impl Inner {
                 }
                 if let Some(v) = self.label_names.get(name) {
                     return Some(*v);
+                }
+                if let Some(v) = crate::apilib::constant_value(name) {
+                    return Some(v);
                 }
                 symbols::find_name(&self.modules, name)
                     .or_else(|| symbols::source_addr(&self.modules, name))
