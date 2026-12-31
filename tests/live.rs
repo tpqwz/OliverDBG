@@ -7316,3 +7316,65 @@ fn imprecise_findasm_tokens_match_register_classes() {
     assert!(seq.to_ascii_lowercase().contains("push"), "{seq}");
     assert!(seq.to_ascii_lowercase().contains("mov"), "{seq}");
 }
+
+#[test]
+fn search_history_keeps_earlier_lists() {
+    let (dbg, _bomb) = launched();
+    let guess = dbg.command("find oliverdbg-guess-string").expect("find guess");
+    let unique = dbg.command("find oliverdbg-unique-string").expect("find unique");
+    let listed = dbg.command("searchhist").expect("searchhist");
+    assert!(listed.contains("find oliverdbg-unique-string"), "{listed}");
+    assert!(listed.contains("find oliverdbg-guess-string"), "{listed}");
+    let guess_n = listed
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.splitn(2, "  ");
+            let n = parts.next()?;
+            let name = parts.next()?;
+            if name == "find oliverdbg-guess-string" {
+                Some(n.to_string())
+            } else {
+                None
+            }
+        })
+        .expect(&listed);
+    let recalled = dbg.command(&format!("searchhist {guess_n}")).expect("recall guess");
+    assert_eq!(recalled, guess);
+    assert_eq!(dbg.listed_text(), guess);
+    assert!(
+        dbg.listed_rows().iter().any(|row| guess.contains(&format!("{:#x}", row.addr))),
+        "{:?}",
+        dbg.listed_rows()
+    );
+    let again = dbg.command("find").expect("bare find");
+    assert_eq!(again, "not found");
+    let next = dbg.command("findnext").expect("findnext");
+    assert_eq!(next, "not found");
+    let after = dbg.command("find oliverdbg-unique-string").expect("find unique again");
+    assert_eq!(after, unique);
+
+    let mov = dbg.command("findasm mov edi").expect("findasm mov edi");
+    let calls = dbg.command("findasm call usleep").expect("findasm call usleep");
+    assert_ne!(mov, calls);
+    let hist = dbg.command("searchhist").expect("searchhist after findasm");
+    let mov_n = hist
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.splitn(2, "  ");
+            let n = parts.next()?;
+            let name = parts.next()?;
+            if name == "findasm mov edi" {
+                Some(n.to_string())
+            } else {
+                None
+            }
+        })
+        .expect(&hist);
+    let recalled_mov = dbg
+        .command(&format!("searchhist {mov_n}"))
+        .expect("recall mov edi");
+    assert_eq!(recalled_mov, mov);
+    assert_eq!(dbg.listed_text(), mov);
+    assert!(dbg.listed_rows().iter().any(|row| row.text.contains("mov")), "{:?}", dbg.listed_rows());
+    assert!(hist.contains("findasm call usleep"), "{hist}");
+}
