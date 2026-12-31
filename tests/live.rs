@@ -5919,3 +5919,127 @@ fn known_api_decode_names_constants_and_strings() {
         "predicted usleep missing:\n{nap_listing}"
     );
 }
+
+#[test]
+fn stack_vars_name_locals_args_and_retaddr() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_rows = dbg.disasm(clock, 20).expect("take_clock rows");
+    let canary = clock_rows
+        .iter()
+        .find(|row| row.comment.contains("stack rsp-0x10"))
+        .expect("canary slot");
+    assert!(canary.comment.contains("LOCAL.1"), "{:?}", canary.comment);
+    let tick = clock_rows
+        .iter()
+        .find(|row| row.comment.contains("stack rsp-0x28"))
+        .expect("tick slot");
+    assert!(tick.comment.contains("LOCAL.4"), "{:?}", tick.comment);
+    let clock_call = clock_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("clock_gettime"))
+        .expect("clock_gettime call");
+    assert!(
+        clock_call.comment.contains("CLOCK_MONOTONIC"),
+        "predicted clock id was not named: {:?}",
+        clock_call.comment
+    );
+    assert!(
+        clock_call.comment.contains("rsp-0x28") && clock_call.comment.contains("LOCAL.4"),
+        "predicted stack pointer missing the local name: {:?}",
+        clock_call.comment
+    );
+
+    let take7 = dbg.symbol("take7").expect("take7");
+    let take7_rows = dbg.disasm(take7, 32).expect("take7 rows");
+    for (off, local) in [
+        ("stack rsp-0x10", "LOCAL.1"),
+        ("stack rsp-0x18", "LOCAL.2"),
+        ("stack rsp-0x20", "LOCAL.3"),
+        ("stack rsp-0x28", "LOCAL.4"),
+        ("stack rsp-0x30", "LOCAL.5"),
+        ("stack rsp-0x38", "LOCAL.6"),
+    ] {
+        let row = take7_rows
+            .iter()
+            .find(|row| row.comment.contains(off))
+            .unwrap_or_else(|| panic!("spill {off} missing: {take7_rows:?}"));
+        assert!(row.comment.contains(local), "{off} was not {local}: {:?}", row.comment);
+        assert!(!row.comment.contains("ARG."), "spill named as a stack argument: {:?}", row.comment);
+    }
+    let arg = take7_rows
+        .iter()
+        .find(|row| row.comment.contains("stack rsp+0x8"))
+        .expect("seventh argument");
+    assert!(arg.comment.contains("ARG.1"), "{:?}", arg.comment);
+
+    let nfp = dbg.symbol("nfp_stack").expect("nfp_stack");
+    let nfp_rows = dbg.disasm(nfp, 20).expect("nfp_stack rows");
+    let nfp_canary = nfp_rows
+        .iter()
+        .find(|row| row.comment.contains("stack rsp-0x10"))
+        .expect("nfp canary");
+    assert!(nfp_canary.comment.contains("LOCAL.1"), "{:?}", nfp_canary.comment);
+    let cells0 = nfp_rows
+        .iter()
+        .find(|row| row.comment.contains("stack rsp-0xd8"))
+        .expect("cells[0]");
+    assert!(cells0.comment.contains("LOCAL.26"), "{:?}", cells0.comment);
+
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let thread = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("pthread_create"))
+        .expect("pthread_create");
+    assert!(
+        thread.comment.contains("rsp-0x18") && thread.comment.contains("LOCAL.2"),
+        "main local missing: {:?}",
+        thread.comment
+    );
+    let usleep = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    assert!(
+        usleep.comment.contains("usleep(usec=0x4e20)") || usleep.comment.contains("usleep(usec)"),
+        "{:?}",
+        usleep.comment
+    );
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+
+    dbg.command(&format!("bp {nfp:#x}")).expect("bp nfp_stack");
+    dbg.begin(Resume::Continue).expect("continue to nfp_stack");
+    let at_nfp = dbg.wait().expect("nfp_stack stop");
+    assert_eq!(at_nfp.rip, nfp);
+    dbg.disasm(nfp, 8).expect("list nfp_stack");
+    let rsp_nfp = dbg.eval("rsp").expect("rsp nfp");
+    assert_eq!(dbg.eval("LOCAL.1").expect("nfp LOCAL.1"), rsp_nfp - 0x10);
+    assert_eq!(dbg.eval("RETADDR").expect("nfp RETADDR"), rsp_nfp);
+
+    dbg.command(&format!("set rip {clock:x}")).expect("rip take_clock");
+    dbg.disasm(clock, 8).expect("list take_clock");
+    let rsp = dbg.eval("rsp").expect("rsp");
+    assert_eq!(dbg.eval("RETADDR").expect("RETADDR"), rsp);
+    assert_eq!(dbg.eval("LOCAL.0").expect("LOCAL.0"), rsp - 8);
+    assert_eq!(dbg.eval("LOCAL.1").expect("LOCAL.1"), rsp - 0x10);
+    assert_eq!(dbg.eval("LOCAL.4").expect("LOCAL.4"), rsp - 0x28);
+    let listed = dbg.command("eval LOCAL.1").expect("eval LOCAL.1");
+    assert!(listed.contains(&format!("{:#x}", rsp - 0x10)), "{listed}");
+
+    dbg.command(&format!("set rip {take7:x}")).expect("rip take7");
+    dbg.disasm(take7, 8).expect("list take7");
+    let rsp7 = dbg.eval("rsp").expect("rsp take7");
+    assert_eq!(dbg.eval("ARG.1").expect("ARG.1"), rsp7 + 8);
+    assert_eq!(dbg.eval("LOCAL.1").expect("take7 LOCAL.1"), rsp7 - 0x10);
+}

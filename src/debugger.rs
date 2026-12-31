@@ -360,6 +360,8 @@ struct Inner {
     preds_ready: bool,
     /// Executable mapping starts already walked for listing predictions.
     pred_maps: HashSet<u64>,
+    /// Last address passed to `disasm`. `eval` of `ARG`, `LOCAL`, and `RETADDR` uses that procedure when the stop is inside it.
+    last_listed: Option<u64>,
     watches: Vec<String>,
     hits: Vec<Hit>,
     scan_ty: Option<ValueType>,
@@ -1152,14 +1154,18 @@ impl Debugger {
         self.inner.borrow().resolve_name(name).ok_or_else(|| err(format!("unknown name {name}")))
     }
     pub fn eval(&self, expr: &str) -> Result<u64> {
-        self.inner.borrow().eval(expr)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_stack_preds();
+        inner.eval(expr)
     }
     /// `module+offset` when the address sits in a loaded module, otherwise absolute.
     pub fn loc(&self, addr: u64) -> String {
         self.inner.borrow().loc(addr)
     }
     pub fn eval_val(&self, expr: &str) -> Result<Val> {
-        self.inner.borrow().eval_val(expr)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_stack_preds();
+        inner.eval_val(expr)
     }
     pub fn read_mem(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
         self.inner.borrow().read_vec(addr, len)
@@ -1199,6 +1205,7 @@ impl Debugger {
     pub fn disasm(&self, addr: u64, count: usize) -> Result<Vec<InsnView>> {
         let mut inner = self.inner.borrow_mut();
         inner.ensure_preds_at(addr);
+        inner.last_listed = Some(addr);
         inner.disasm(addr, count)
     }
     /// Branch, call, or memory-operand target of the instruction at `addr`.
@@ -1871,6 +1878,7 @@ impl Inner {
             preds: HashMap::new(),
             preds_ready: false,
             pred_maps: HashSet::new(),
+            last_listed: None,
             watches: Vec::new(),
             hits: Vec::new(),
             scan_ty: None,
@@ -6589,6 +6597,9 @@ impl Inner {
                 if let Some(v) = crate::apilib::constant_value(name) {
                     return Some(v);
                 }
+                if let Some(v) = self.stack_var_addr(name) {
+                    return Some(v);
+                }
                 symbols::find_name(&self.modules, name)
                     .or_else(|| symbols::source_addr(&self.modules, name))
                     .or_else(|| {
@@ -7877,6 +7888,59 @@ impl Inner {
         found.sort_by_key(|item| item.start);
         found.dedup_by_key(|item| item.start);
         found
+    }
+
+    fn ensure_stack_preds(&mut self) {
+        if let Some(rip) = self.regs.as_ref().map(|regs| regs.rip) {
+            self.ensure_preds_at(rip);
+        }
+        if let Some(listed) = self.last_listed {
+            self.ensure_preds_at(listed);
+        }
+    }
+
+    fn is_proc_start(&self, addr: u64) -> bool {
+        if self.funcs.contains(&addr) {
+            return true;
+        }
+        self.modules.iter().any(|module| module.symbols.iter().any(|sym| sym.func && sym.addr == addr))
+    }
+
+    /// Procedure that contains `addr`, when `addr` sits in a known function.
+    fn procedure_of(&self, addr: u64) -> Option<u64> {
+        let start = self.function_start(addr);
+        if !self.is_proc_start(start) || addr < start || addr >= self.function_end(start) {
+            return None;
+        }
+        Some(start)
+    }
+
+    /// Live address of `ARG.n`, `LOCAL.n`, or `RETADDR` in the procedure that
+    /// contains the current listing when the stop is in that same procedure,
+    /// otherwise the procedure that contains the stop. The name is the slot
+    /// address. A name outside a procedure stays unknown.
+    fn stack_var_addr(&self, name: &str) -> Option<u64> {
+        let slot = crate::predict::stack_slot(name)?;
+        let regs = self.regs.as_ref()?;
+        let listed = self.last_listed.unwrap_or(regs.rip);
+        let stop_proc = self.procedure_of(regs.rip);
+        let proc = match (self.procedure_of(listed), stop_proc) {
+            (Some(listed_proc), Some(stop)) if listed_proc == stop => listed_proc,
+            (_, Some(stop)) => stop,
+            _ => return None,
+        };
+        if stop_proc != Some(proc) {
+            return None;
+        }
+        let site = self.preds.get(&regs.rip)?;
+        let entry = if let Some(off) = site.rsp {
+            add_offset(regs.rsp, -off)
+        } else if let Some(off) = site.rbp {
+            add_offset(regs.rbp, -off)
+        } else {
+            return None;
+        };
+        Some(add_offset(entry, slot))
     }
 
     fn ensure_preds_at(&mut self, addr: u64) {
@@ -9604,6 +9668,14 @@ fn walk_fields(fields: &[SField], mem: &[u8], base: usize, prefix: &str, out: &m
         }
     }
     Ok(())
+}
+
+fn add_offset(addr: u64, off: i64) -> u64 {
+    if off >= 0 {
+        addr.wrapping_add(off as u64)
+    } else {
+        addr.wrapping_sub(off.unsigned_abs())
+    }
 }
 
 /// Next start strictly after `addr`, or the previous start strictly before it.
