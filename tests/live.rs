@@ -7707,6 +7707,163 @@ fn mnemonic_classes_match_jcc_setcc_and_cmovcc() {
     assert!(help.contains("CMOVCC"), "{help}");
 }
 
+fn is_xmm_reg(name: &str) -> bool {
+    matches!(
+        name,
+        "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" | "xmm8" | "xmm9" | "xmm10"
+            | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15"
+    )
+}
+
+fn is_fpu_reg(name: &str) -> bool {
+    matches!(name, "st" | "st(0)" | "st(1)" | "st(2)" | "st(3)" | "st(4)" | "st(5)" | "st(6)" | "st(7)")
+}
+
+fn findasm_src(line: &str) -> String {
+    let insn = findasm_insn(line);
+    let rest = insn.split_once(char::is_whitespace).map(|(_, rest)| rest).unwrap_or("");
+    rest.split(',').nth(1).unwrap_or("").trim().to_ascii_lowercase()
+}
+
+#[test]
+fn operand_classes_match_sse_fpu_and_seg() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp main");
+    let stop = dbg.command("g").expect("run to main");
+    assert!(stop.contains("breakpoint"), "{stop}");
+
+    let sse = dbg.command("findasm movq SSEREG").expect("findasm movq SSEREG");
+    assert!(!sse.starts_with("no instruction"), "{sse}");
+    assert!(
+        sse.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("movq xmm0,rax")),
+        "findasm movq SSEREG missed the fixture movq:\n{sse}"
+    );
+    for line in sse.lines().filter(|line| !line.is_empty()) {
+        let dest = findasm_dest(line);
+        assert!(is_xmm_reg(&dest), "findasm movq SSEREG listed a destination that is not XMM: {line}");
+        assert!(!dest.starts_with("ymm"), "findasm movq SSEREG listed YMM: {line}");
+    }
+
+    let sse_r64 = dbg.command("findasm movq SSEREG,R64").expect("findasm movq SSEREG,R64");
+    assert!(
+        sse_r64.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("movq xmm0,rax")),
+        "findasm movq SSEREG,R64 missed movq xmm0,rax:\n{sse_r64}"
+    );
+
+    let pinsrq = dbg.command("findasm pinsrq SSEREG").expect("findasm pinsrq SSEREG");
+    assert!(!pinsrq.starts_with("no instruction"), "{pinsrq}");
+    assert!(
+        pinsrq.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("pinsrq xmm0,rax,1")),
+        "findasm pinsrq SSEREG missed the fixture pinsrq:\n{pinsrq}"
+    );
+    for line in pinsrq.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            is_xmm_reg(&findasm_dest(line)),
+            "findasm pinsrq SSEREG listed a destination that is not XMM: {line}"
+        );
+    }
+
+    let exact = dbg.command("findasm movq xmm0,rax").expect("findasm movq xmm0,rax");
+    assert!(!exact.starts_with("no instruction"), "{exact}");
+    assert!(
+        exact.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("movq xmm0,rax")),
+        "findasm movq xmm0,rax missed that form:\n{exact}"
+    );
+    for line in exact.lines().filter(|line| !line.is_empty()) {
+        let insn = findasm_insn(line).to_ascii_lowercase();
+        assert!(
+            insn.starts_with("movq xmm0,"),
+            "findasm movq xmm0,rax listed another destination: {line}"
+        );
+        assert!(
+            insn.contains("rax"),
+            "findasm movq xmm0,rax listed a form that does not name rax: {line}"
+        );
+        assert!(
+            !insn.starts_with("movq xmm1,") && !insn.starts_with("movq xmm2,"),
+            "findasm movq xmm0,rax listed another XMM register: {line}"
+        );
+    }
+    assert!(
+        sse.lines().any(|line| {
+            let dest = findasm_dest(line);
+            is_xmm_reg(&dest) && dest != "xmm0"
+        }),
+        "findasm movq SSEREG listed only xmm0, so the class did not widen the exact search:\n{sse}"
+    );
+
+    let seg = dbg.command("findasm mov SEG").expect("findasm mov SEG");
+    assert!(!seg.starts_with("no instruction"), "{seg}");
+    assert!(
+        seg.lines().any(|line| findasm_insn(line).to_ascii_lowercase().contains("fs:[28h]")),
+        "findasm mov SEG missed the fixture fs canary:\n{seg}"
+    );
+    for line in seg.lines().filter(|line| !line.is_empty()) {
+        let dest = findasm_dest(line);
+        let src = findasm_src(line);
+        let insn = findasm_insn(line).to_ascii_lowercase();
+        let seg_dest = matches!(dest.as_str(), "es" | "cs" | "ss" | "ds" | "fs" | "gs");
+        let seg_src = matches!(src.as_str(), "es" | "cs" | "ss" | "ds" | "fs" | "gs")
+            || src.contains("es:[")
+            || src.contains("cs:[")
+            || src.contains("ss:[")
+            || src.contains("ds:[")
+            || src.contains("fs:[")
+            || src.contains("gs:[")
+            || insn.contains("es:[")
+            || insn.contains("cs:[")
+            || insn.contains("ss:[")
+            || insn.contains("ds:[")
+            || insn.contains("fs:[")
+            || insn.contains("gs:[");
+        assert!(seg_dest || seg_src, "findasm mov SEG listed a form with no segment: {line}");
+    }
+
+    let fld = dbg.command("findasm fld FPUREG").expect("findasm fld FPUREG");
+    assert!(!fld.starts_with("no instruction"), "{fld}");
+    for line in fld.lines().filter(|line| !line.is_empty()) {
+        assert_eq!(insn_mnem(line), "fld", "findasm fld FPUREG listed {line}");
+        assert!(
+            is_fpu_reg(&findasm_dest(line)),
+            "findasm fld FPUREG listed a destination that is not an FPU register: {line}"
+        );
+    }
+
+    let fstp = dbg.command("findasm fstp FPUREG").expect("findasm fstp FPUREG");
+    assert!(!fstp.starts_with("no instruction"), "{fstp}");
+    for line in fstp.lines().filter(|line| !line.is_empty()) {
+        assert_eq!(insn_mnem(line), "fstp", "findasm fstp FPUREG listed {line}");
+        assert!(
+            is_fpu_reg(&findasm_dest(line)),
+            "findasm fstp FPUREG listed a destination that is not an FPU register: {line}"
+        );
+    }
+
+    let seq = dbg
+        .command("findseq ignore movq SSEREG,R64 ; pinsrq SSEREG")
+        .expect("findseq SSEREG");
+    assert!(!seq.starts_with("no sequence"), "{seq}");
+    assert!(
+        seq.to_ascii_lowercase().contains("movq") && seq.to_ascii_lowercase().contains("pinsrq"),
+        "findseq missed an SSE class pair:\n{seq}"
+    );
+    assert!(
+        seq.to_ascii_lowercase().contains("movq xmm0,rax") && seq.to_ascii_lowercase().contains("pinsrq xmm0,rax,1"),
+        "findseq ignore missed the fixture SSE pair:\n{seq}"
+    );
+
+    let hist = dbg.command("searchhist").expect("searchhist");
+    assert!(hist.contains("findasm movq SSEREG") || hist.to_ascii_lowercase().contains("findasm movq ssereg"), "{hist}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("SSEREG"), "{help}");
+    assert!(help.contains("FPUREG"), "{help}");
+    assert!(help.contains("MMXREG"), "{help}");
+    assert!(help.contains("SEG"), "{help}");
+    assert!(help.contains("CRREG"), "{help}");
+    assert!(help.contains("DRREG"), "{help}");
+}
+
 #[test]
 fn search_history_keeps_earlier_lists() {
     let (dbg, _bomb) = launched();

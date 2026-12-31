@@ -13,10 +13,10 @@ __attribute__((noinline)) void hit(void) { box += 1; }
 __attribute__((noinline)) void wide(void) {
     __asm__ volatile(
         "movabs $0x1122334455667788, %%rax\n\t"
-        "movq %%rax, %%xmm0\n\t"
+        "movq %%rax, %%xmm0\n\tmovq %%rax, %%xmm1\n\t"
         "movabs $0x99aabbccddeeff00, %%rax\n\t"
         "pinsrq $1, %%rax, %%xmm0\n\t"
-        ::: "rax", "xmm0");
+        ::: "rax", "xmm0", "xmm1");
 }
 
 __attribute__((noinline, optimize("O1"))) int sw(unsigned n) {
