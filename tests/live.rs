@@ -7396,6 +7396,148 @@ fn depending_findasm_registers_bind_ra_and_rb() {
     }
 }
 
+fn skipped_insns(line: &str) -> Vec<String> {
+    findasm_insn(line)
+        .split(" ; ")
+        .filter_map(|part| part.trim().strip_prefix("skip ").map(|rest| rest.to_ascii_lowercase()))
+        .filter(|rest| !rest.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn writes_bound_reg(skip: &str, bound: &str) -> bool {
+    let mnem = skip.split_whitespace().next().unwrap_or("");
+    if matches!(
+        mnem,
+        "cmp" | "test" | "push" | "nop" | "bt" | "jmp" | "call" | "ret" | "leave"
+    ) || mnem.starts_with('j')
+        || mnem.starts_with("set")
+        || mnem.starts_with("cmov")
+    {
+        return false;
+    }
+    let dest = skip
+        .split_once(char::is_whitespace)
+        .map(|(_, rest)| rest.split(',').next().unwrap_or("").trim())
+        .unwrap_or("");
+    if dest.starts_with('[') {
+        return false;
+    }
+    same_gpr(dest, bound)
+}
+
+fn same_gpr(left: &str, right: &str) -> bool {
+    fn family(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "al" | "ah" | "ax" | "eax" | "rax" => "a",
+            "cl" | "ch" | "cx" | "ecx" | "rcx" => "c",
+            "dl" | "dh" | "dx" | "edx" | "rdx" => "d",
+            "bl" | "bh" | "bx" | "ebx" | "rbx" => "b",
+            "spl" | "sp" | "esp" | "rsp" => "sp",
+            "bpl" | "bp" | "ebp" | "rbp" => "bp",
+            "sil" | "si" | "esi" | "rsi" => "si",
+            "dil" | "di" | "edi" | "rdi" => "di",
+            "r8b" | "r8w" | "r8d" | "r8" => "r8",
+            "r9b" | "r9w" | "r9d" | "r9" => "r9",
+            "r10b" | "r10w" | "r10d" | "r10" => "r10",
+            "r11b" | "r11w" | "r11d" | "r11" => "r11",
+            "r12b" | "r12w" | "r12d" | "r12" => "r12",
+            "r13b" | "r13w" | "r13d" | "r13" => "r13",
+            "r14b" | "r14w" | "r14d" | "r14" => "r14",
+            "r15b" | "r15w" | "r15d" | "r15" => "r15",
+            _ => return None,
+        })
+    }
+    family(left).is_some() && family(left) == family(right)
+}
+
+#[test]
+fn findseq_ignore_skips_intervening_instructions() {
+    let (dbg, _bomb) = launched();
+    reach_hit(&dbg);
+
+    let adjacent = dbg
+        .command("findseq mov RA,[CONST] ; cmp RA,[CONST]")
+        .expect("default findseq");
+    assert!(!adjacent.starts_with("no sequence"), "{adjacent}");
+    for line in adjacent.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            skipped_insns(line).is_empty(),
+            "default findseq skipped a whole instruction: {line}"
+        );
+        let parts = seq_insns(line);
+        assert_eq!(parts.len(), 2, "{line}");
+        assert_eq!(first_reg(&parts[0]), first_reg(&parts[1]), "{line}");
+    }
+
+    let ignored = dbg
+        .command("findseq ignore mov RA,[CONST] ; cmp RA,[CONST]")
+        .expect("findseq ignore");
+    assert!(!ignored.starts_with("no sequence"), "{ignored}");
+    let ignored_lines: Vec<&str> = ignored.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        ignored_lines.iter().any(|line| !skipped_insns(line).is_empty()),
+        "findseq ignore missed a pair with an intervening instruction:\n{ignored}"
+    );
+    assert!(
+        ignored_lines.iter().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("mov eax,[rbx+68h]") && lower.contains("mov esi,[rbx+6ch]") && lower.contains("cmp eax,[rbp-98h]")
+        }),
+        "findseq ignore missed the libc load, intervening mov, and compare:\n{ignored}"
+    );
+    for line in &ignored_lines {
+        let parts = seq_insns(line);
+        assert_eq!(parts.len(), 2, "{line}");
+        let load = first_reg(&parts[0]);
+        let cmp = first_reg(&parts[1]);
+        assert_eq!(load, cmp, "findseq ignore used two registers: {line}");
+        assert!(is_reg_width(&load, 32), "findseq ignore register is not 32-bit: {line}");
+        for skip in skipped_insns(line) {
+            assert!(
+                !writes_bound_reg(&skip, &load),
+                "findseq ignore skipped an instruction that overwrites {load}: {line}"
+            );
+        }
+    }
+
+    let prologue = dbg
+        .command("findseq push rbp ; sub rsp,CONST")
+        .expect("default prologue");
+    for line in prologue.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            skipped_insns(line).is_empty(),
+            "default findseq skipped a whole prologue instruction: {line}"
+        );
+    }
+    let ignored_prologue = dbg
+        .command("findseq ignore push rbp ; sub rsp,CONST")
+        .expect("ignore prologue");
+    assert!(!ignored_prologue.starts_with("no sequence"), "{ignored_prologue}");
+    assert!(
+        ignored_prologue.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("push rbp") && lower.contains("skip mov rbp,rsp") && lower.contains("sub rsp,")
+        }),
+        "findseq ignore missed push rbp ; mov rbp,rsp ; sub rsp:\n{ignored_prologue}"
+    );
+
+    let last = dbg
+        .command("findseq last ignore push rbp ; sub rsp,CONST")
+        .expect("last ignore");
+    assert_eq!(last.lines().count(), 1, "{last}");
+    let last_addr = row_addr_live(last.lines().next().unwrap()).unwrap();
+    let up = dbg
+        .command(&format!("findseq ignore up {last_addr:x} push rbp ; sub rsp,CONST"))
+        .expect("up ignore");
+    let up_addr = row_addr_live(up.lines().next().unwrap()).unwrap();
+    assert_eq!(up_addr, last_addr, "{up}");
+
+    let hist = dbg.command("searchhist").expect("searchhist");
+    assert!(hist.contains("findseq ignore mov RA,[CONST] ; cmp RA,[CONST]"), "{hist}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("findseq [ignore]"), "{help}");
+}
+
 #[test]
 fn search_history_keeps_earlier_lists() {
     let (dbg, _bomb) = launched();

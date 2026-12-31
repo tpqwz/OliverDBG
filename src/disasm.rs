@@ -1,6 +1,6 @@
 use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind,
-    Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, InstructionInfoFactory, IntelFormatter,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -1957,6 +1957,60 @@ pub fn disassemble(bytes: &[u8], ip: u64, count: usize, bitness: u32) -> Vec<Dec
     out
 }
 
+/// GPR families 0..15 that this instruction writes, and whether it changes flags.
+/// `None` when the bytes are not one valid instruction.
+pub fn insn_side_effects(bytes: &[u8], ip: u64) -> Option<(u16, bool)> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let mut instr = Instruction::default();
+    decoder.decode_out(&mut instr);
+    if instr.is_invalid() || instr.len() == 0 {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let info = factory.info(&instr);
+    let mut written = 0u16;
+    for used in info.used_registers() {
+        if !matches!(
+            used.access(),
+            OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        ) {
+            continue;
+        }
+        if let Some(index) = gpr_family(used.register()) {
+            written |= 1 << index;
+        }
+    }
+    Some((written, instr.rflags_modified() != 0))
+}
+
+fn gpr_family(reg: Register) -> Option<u8> {
+    if !reg.is_gpr() {
+        return None;
+    }
+    Some(match reg.full_register32() {
+        Register::EAX => 0,
+        Register::ECX => 1,
+        Register::EDX => 2,
+        Register::EBX => 3,
+        Register::ESP => 4,
+        Register::EBP => 5,
+        Register::ESI => 6,
+        Register::EDI => 7,
+        Register::R8D => 8,
+        Register::R9D => 9,
+        Register::R10D => 10,
+        Register::R11D => 11,
+        Register::R12D => 12,
+        Register::R13D => 13,
+        Register::R14D => 14,
+        Register::R15D => 15,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2173,6 +2227,30 @@ mod tests {
         assert_eq!(d[0].text.to_ascii_lowercase(), "nop");
         assert_eq!(d[1].flow, Flow::Return);
         assert_eq!(d[0].next, 0x1001);
+    }
+
+    #[test]
+    fn insn_side_effects_report_written_registers_and_flags() {
+        // mov esi,[rbx+6Ch] writes esi and leaves eax alone.
+        let (written, flags) = insn_side_effects(&[0x8b, 0x73, 0x6c], 0x1000).expect("mov esi");
+        assert_eq!(written, 1 << 6, "{written:#x}");
+        assert!(!flags);
+        // mov eax,1 writes eax.
+        let (written, flags) = insn_side_effects(&[0xb8, 0x01, 0x00, 0x00, 0x00], 0x1000).expect("mov eax");
+        assert_eq!(written, 1 << 0, "{written:#x}");
+        assert!(!flags);
+        // mov rbp,rsp writes rbp and leaves rsp alone.
+        let (written, flags) = insn_side_effects(&[0x48, 0x89, 0xe5], 0x1000).expect("mov rbp,rsp");
+        assert_eq!(written, 1 << 5, "{written:#x}");
+        assert!(!flags);
+        // add eax,1 writes eax and flags.
+        let (written, flags) = insn_side_effects(&[0x83, 0xc0, 0x01], 0x1000).expect("add eax");
+        assert_eq!(written, 1 << 0, "{written:#x}");
+        assert!(flags);
+        // cmp eax,1 writes flags and leaves eax alone.
+        let (written, flags) = insn_side_effects(&[0x83, 0xf8, 0x01], 0x1000).expect("cmp eax");
+        assert_eq!(written, 0, "{written:#x}");
+        assert!(flags);
     }
 
     #[test]
