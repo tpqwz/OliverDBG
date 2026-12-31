@@ -6514,6 +6514,16 @@ fn log_called_args(dbg: &Debugger, caller: &str, callee: &str) -> String {
     added
 }
 
+fn log_entered_args(dbg: &Debugger, caller: &str, callee: &str) -> String {
+    let addr = dbg.symbol(callee).unwrap_or_else(|_| panic!("{callee}"));
+    dbg.command(&format!("bplog {addr:x} args")).unwrap_or_else(|err| panic!("bplog {callee}: {err}"));
+    let before = dbg.log().len();
+    dbg.command(&format!("call {caller}")).unwrap_or_else(|err| panic!("call {caller}: {err}"));
+    let added = dbg.log()[before..].join("\n");
+    dbg.command(&format!("bc {addr:x}")).unwrap_or_else(|err| panic!("clear {callee}: {err}"));
+    added
+}
+
 #[test]
 fn guessed_call_arguments_are_logged() {
     let (dbg, _bomb) = launched();
@@ -6929,5 +6939,164 @@ fn call_stack_decodes_frame_arguments() {
     nested_strip.command("predict").expect("stripped nested predict");
     continue_to_symbol(&nested_strip, "leaf");
     assert_parent_argument(&nested_strip, "leaf");
+    let _ = std::fs::remove_file(&stripped);
+}
+
+fn assert_take7_entry_log(logged: &str) {
+    for piece in [
+        "take7(",
+        "rdi=0x1",
+        "rsi=0x2",
+        "rdx=0x3",
+        "rcx=0x4",
+        "r8=0x5",
+        "r9=0x6",
+        "ARG.1=0x7",
+    ] {
+        assert!(logged.contains(piece), "take7 entry log missing {piece}: {logged}");
+    }
+    assert!(!logged.contains("[rsp]="), "take7 entry log used the call-site stack slot: {logged}");
+}
+
+fn assert_show_text_entry_log(logged: &str, named: bool) {
+    assert!(
+        logged.contains("oliverdbg-guess-string"),
+        "show_text entry log missing the guessed string: {logged}"
+    );
+    if named {
+        assert!(logged.contains("show_text(s="), "described show_text entry log did not use s: {logged}");
+        assert!(!logged.contains("show_text(rdi="), "described show_text entry log still guessed: {logged}");
+    } else {
+        assert!(logged.contains("show_text("), "guessed show_text entry log missing: {logged}");
+        assert!(!logged.contains("show_text(s="), "undescribed show_text entry log used a name: {logged}");
+    }
+}
+
+#[test]
+fn function_entry_arguments_are_logged() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let shown = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(
+        shown.contains("show_text(") && shown.contains("oliverdbg-guess-string"),
+        "guessed show_text call log failed before the entry log: {shown}"
+    );
+
+    let seven = log_entered_args(&dbg, "pass7", "take7");
+    assert_take7_entry_log(&seven);
+
+    let guessed = log_entered_args(&dbg, "pass_string", "show_text");
+    assert_show_text_entry_log(&guessed, false);
+
+    assert_eq!(dbg.command("prototype show_text(s)").expect("prototype"), "show_text(s)");
+    let described = log_entered_args(&dbg, "pass_string", "show_text");
+    assert_show_text_entry_log(&described, true);
+    dbg.command("prototype show_text -").expect("clear prototype");
+
+    let puts_log = log_entered_args(&dbg, "say", "puts");
+    assert!(puts_log.contains("puts(s="), "puts entry log lost the known name: {puts_log}");
+    assert!(
+        puts_log.contains("oliverdbg-guess-string"),
+        "puts entry log lost the known string: {puts_log}"
+    );
+    assert!(
+        !puts_log.contains("_IO_puts rdi="),
+        "puts entry log used the alias register line: {puts_log}"
+    );
+
+    let logged = log_entered_args(&dbg, "pass_log", "log_like");
+    assert!(logged.contains("log_like("), "log_like entry log did not log the guess: {logged}");
+    assert!(logged.contains("count %d"), "log_like entry log lost the format: {logged}");
+    assert!(
+        logged.contains("rsi=0x3") && logged.contains(" 3"),
+        "log_like entry log lost the converted argument: {logged}"
+    );
+
+    let hit = dbg.symbol("hit").expect("hit");
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let usleep_stop = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    dbg.command(&format!("bplog {hit:x} args")).expect("hit entry bplog");
+    dbg.command(&format!("bp {:x}", usleep_stop.addr)).expect("stop at usleep");
+    let before_hit = dbg.log().len();
+    dbg.command("g").expect("run through hit entry");
+    let hit_log = dbg.log()[before_hit..].join("\n");
+    dbg.command(&format!("bc {hit:x}")).expect("clear hit entry");
+    dbg.command(&format!("bc {:x}", usleep_stop.addr)).expect("clear usleep stop");
+    assert!(
+        hit_log.contains("hit rdi="),
+        "a function with no guess should still log the registers: {hit_log}"
+    );
+    assert!(!hit_log.contains("hit("), "a function with no guess used a guessed log: {hit_log}");
+
+    let hit_call = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("hit"))
+        .expect("hit call");
+    dbg.command(&format!("bplog {:x} args", hit_call.addr)).expect("hit call bplog");
+    dbg.command(&format!("bp {:x}", usleep_stop.addr)).expect("stop at usleep again");
+    let before_call = dbg.log().len();
+    dbg.command("g").expect("run through hit call");
+    let unguessed_call = dbg.log()[before_call..].join("\n");
+    dbg.command(&format!("bc {:x}", hit_call.addr)).expect("clear hit call");
+    dbg.command(&format!("bc {:x}", usleep_stop.addr)).expect("clear usleep stop again");
+    assert!(
+        unguessed_call.contains("hit rdi="),
+        "a call with no guess should still log the registers: {unguessed_call}"
+    );
+    assert!(
+        !unguessed_call.contains("hit("),
+        "a call with no guess used a guessed log: {unguessed_call}"
+    );
+
+    assert_take7_stack_decode(&dbg);
+    assert_take7_callstack(&dbg);
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_call = call_comment_named(&dbg, clock, "clock_gettime");
+    assert!(clock_call.contains("CLOCK_MONOTONIC"), "{clock_call}");
+    assert!(clock_call.contains("LOCAL.4"), "{clock_call}");
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-entry-log-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    assert_take7_entry_log(&log_entered_args(&stripped_dbg, "pass7", "take7"));
+    assert_show_text_entry_log(&log_entered_args(&stripped_dbg, "pass_string", "show_text"), false);
+    let stripped_puts = log_entered_args(&stripped_dbg, "say", "puts");
+    assert!(
+        stripped_puts.contains("puts(s=") && stripped_puts.contains("oliverdbg-guess-string"),
+        "stripped puts entry log lost the known string: {stripped_puts}"
+    );
+    let stripped_like = log_entered_args(&stripped_dbg, "pass_log", "log_like");
+    assert!(
+        stripped_like.contains("log_like(") && stripped_like.contains("count %d") && stripped_like.contains(" 3"),
+        "stripped log_like entry log lost the format: {stripped_like}"
+    );
     let _ = std::fs::remove_file(&stripped);
 }

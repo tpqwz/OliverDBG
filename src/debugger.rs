@@ -3790,6 +3790,14 @@ impl Inner {
         } else {
             self.name_of(rip)
         };
+        // A function-entry log prints the same paused decode as stack and k:
+        // every name at the procedure start, then the guessed SysV registers
+        // and ARG.n slots. A call keeps the call-site log below.
+        if !at_call {
+            if let Some(decode) = self.paused_arg_decode() {
+                return decode;
+            }
+        }
         let proto = if at_call {
             insn.as_ref().and_then(|insn| self.call_prototype(insn, &name))
         } else {
