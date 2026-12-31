@@ -5603,3 +5603,38 @@ fn next_and_previous_reference_walk_xref_sites() {
     let from_hit = dbg.command(&format!("nref {hit:x}")).expect("nref from hit");
     assert!(hit_sites.contains(&proc_addr(&from_hit)), "{from_hit} not in {callers}");
 }
+
+#[test]
+fn comments_lists_every_user_comment() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let hit = dbg.symbol("hit").expect("hit");
+    run_until(&dbg, main);
+    assert_eq!(dbg.command("comments").expect("empty comments"), "no comments");
+    dbg.command(&format!("comment {hit:x} increments box")).expect("comment hit");
+    dbg.command(&format!("comment {main:x} entry of the loop")).expect("comment main");
+    let listed = dbg.command("comments").expect("comments");
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{listed}");
+    let first = u64::from_str_radix(lines[0].split_whitespace().next().unwrap().trim_start_matches("0x"), 16).expect("first addr");
+    let second = u64::from_str_radix(lines[1].split_whitespace().next().unwrap().trim_start_matches("0x"), 16).expect("second addr");
+    assert!(first < second, "{listed}");
+    assert!(listed.contains("increments box"), "{listed}");
+    assert!(listed.contains("entry of the loop"), "{listed}");
+    assert!(listed.contains(&format!("{hit:#x}")), "{listed}");
+    assert!(listed.contains(&format!("{main:#x}")), "{listed}");
+    assert!(
+        dbg.listed_rows().iter().any(|row| row.addr == hit) && dbg.listed_rows().iter().any(|row| row.addr == main),
+        "comment rows missed a follow address: {:?}",
+        dbg.listed_rows()
+    );
+    let filtered = dbg.command("comments increments").expect("filter");
+    assert!(filtered.contains("increments box"), "{filtered}");
+    assert!(!filtered.contains("entry of the loop"), "{filtered}");
+    let row = dbg.disasm(hit, 1).expect("disasm hit").remove(0);
+    assert!(row.comment.contains("increments box"), "{:?}", row.comment);
+    let rows = dbg.comment_rows();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|row| row.addr == hit && row.text == "increments box"), "{rows:?}");
+}

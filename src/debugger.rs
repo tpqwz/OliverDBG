@@ -451,6 +451,14 @@ pub struct ResultRow {
     pub text: String,
 }
 
+/// One user comment. The comments list and the comments tab both use this.
+#[derive(Clone, Debug)]
+pub struct CommentRow {
+    pub addr: u64,
+    pub name: String,
+    pub text: String,
+}
+
 struct LastFind {
     pattern: Pattern,
     last: Option<u64>,
@@ -1269,6 +1277,12 @@ impl Debugger {
     }
     pub fn set_comment(&self, addr: u64, text: &str) {
         self.inner.borrow_mut().comments.insert(addr, text.to_string());
+    }
+    pub fn comments_text(&self, filter: &str) -> String {
+        self.inner.borrow().comments_text(filter)
+    }
+    pub fn comment_rows(&self) -> Vec<CommentRow> {
+        self.inner.borrow().comment_rows("")
     }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
         self.inner
@@ -7455,6 +7469,47 @@ impl Inner {
         } else {
             Err(err(format!("no bookmark at {addr:#x}")))
         }
+    }
+
+    fn comment_rows(&self, filter: &str) -> Vec<CommentRow> {
+        let needle = filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<CommentRow> = self
+            .comments
+            .iter()
+            .map(|(addr, text)| CommentRow {
+                addr: *addr,
+                name: self.name_of(*addr),
+                text: text.clone(),
+            })
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let addr = format!("{:#x}", row.addr);
+                row.name.to_ascii_lowercase().contains(&needle)
+                    || row.text.to_ascii_lowercase().contains(&needle)
+                    || addr.contains(&needle)
+            })
+            .collect();
+        rows.sort_by_key(|row| row.addr);
+        rows
+    }
+
+    fn comments_text(&self, filter: &str) -> String {
+        let rows = self.comment_rows(filter);
+        if rows.is_empty() {
+            return "no comments".into();
+        }
+        rows.into_iter()
+            .map(|row| {
+                if row.name.is_empty() {
+                    format!("{:#x}  {}", row.addr, row.text)
+                } else {
+                    format!("{:#x}  {}  {}", row.addr, row.name, row.text)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn bookmark_text(&self) -> String {

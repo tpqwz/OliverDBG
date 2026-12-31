@@ -21,6 +21,6 @@ pub mod session;
 pub mod symbols;
 pub mod windowset;
 
-pub use debugger::{Debugger, Resume, StopInfo, StopReason};
+pub use debugger::{CommentRow, Debugger, Resume, StopInfo, StopReason};
 pub use error::{Error, Result};
 pub use scan::{ScanMode, ValueType};

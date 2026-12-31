@@ -333,6 +333,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             dbg.set_comment(addr, text.trim());
             Ok(format!("comment at {addr:#x}"))
         }
+        "comments" => Ok(dbg.comments_text(&after_words(line, 1))),
         "watch" => {
             let expr = after_words(line, 1);
             dbg.add_watch(expr.trim())?;
@@ -607,6 +608,7 @@ fn listed_command(cmd: &str, args: &[String]) -> bool {
         "find" | "findnext" | "findasm" | "findseq" | "findconst" | "findinter" | "xref" | "refs" | "scanlist"
             | "nproc" | "nextproc" | "pproc" | "prevproc"
             | "nref" | "nextref" | "pref" | "prevref"
+            | "comments"
     )
 }
 
@@ -734,7 +736,7 @@ const COMMANDS: &[&str] = &[
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "source", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
+    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment", "comments",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -759,6 +761,9 @@ pub fn complete(prefix: &str) -> String {
     let mut hits: Vec<&str> = COMMANDS.iter().copied().filter(|name| name.starts_with(prefix)).collect();
     hits.sort_unstable();
     hits.dedup();
+    if hits.iter().any(|name| *name == prefix) {
+        return prefix.to_string();
+    }
     match hits.as_slice() {
         [] => format!("no command {prefix}"),
         [one] => (*one).to_string(),
@@ -1884,6 +1889,7 @@ threadstart <addr>         start a thread at that address
 findwrite <expr> [cap]     log the writer and continue, then stop at the cap
 findaccess <expr> [cap]    log the access and continue, then stop at the cap
 sym <name> | label <expr> <name> | comment <expr> <text>
+comments [text]            list every user comment. text keeps a name or comment that contains it. a click follows that address
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
@@ -1950,6 +1956,7 @@ mod tests {
         assert!(help.contains("source [files|file|file:line]"));
         assert!(help.contains("nproc [expr] | pproc [expr]"));
         assert!(help.contains("nref [expr] | pref [expr]"));
+        assert!(help.contains("comments [text]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -1962,7 +1969,9 @@ mod tests {
     #[test]
     fn complete_returns_one_name_or_lists_matches() {
         assert_eq!(complete("profi"), "profile");
+        assert_eq!(complete("comment"), "comment");
         assert_eq!(complete_field("profi").as_deref(), Some("profile"));
+        assert_eq!(complete_field("comment").as_deref(), Some("comment"));
         assert!(complete_field("b").is_none());
         let many = complete("b");
         assert!(many.split_whitespace().any(|name| name == "bp"), "{many}");
@@ -2014,5 +2023,26 @@ mod tests {
         assert_eq!(proc[0].addr, 0x401100);
         let refer = result_rows("0x401030  box");
         assert_eq!(refer[0].addr, 0x401030);
+        let comments = result_rows("0x401100  hit  increments box\n0x401200  loop");
+        assert_eq!(comments.iter().map(|row| row.addr).collect::<Vec<_>>(), vec![0x401100, 0x401200]);
+        assert!(result_rows("no comments").is_empty());
+    }
+
+    #[test]
+    fn comments_lists_user_comments_in_address_order() {
+        let dbg = Debugger::new();
+        assert_eq!(execute(&dbg, "comments").unwrap(), "no comments");
+        dbg.set_comment(0x401200, "later");
+        dbg.set_comment(0x401100, "increments box");
+        let listed = execute(&dbg, "comments").unwrap();
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(lines.len(), 2, "{listed}");
+        assert!(lines[0].starts_with("0x401100"), "{listed}");
+        assert!(lines[0].contains("increments box"), "{listed}");
+        assert!(lines[1].starts_with("0x401200"), "{listed}");
+        assert!(lines[1].contains("later"), "{listed}");
+        assert_eq!(execute(&dbg, "comments later").unwrap(), "0x401200  later");
+        assert!(dbg.listed_rows().iter().any(|row| row.addr == 0x401200));
+        assert_eq!(execute(&dbg, "comments missing").unwrap(), "no comments");
     }
 }
