@@ -824,6 +824,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
         }
         "hex" => {
             horizontal(api, hex_bar);
+            horizontal(api, hex_int_bar);
             scroll(api, "hex", false, 0.0, hex_lines);
         }
         "stack" => scroll(api, "stack", false, 0.0, stack_body),
@@ -1143,7 +1144,7 @@ extern "C" fn hex_lines(api: *const ViewApi) {
                 let units: Vec<u16> = chunk.chunks(2).map(|c| if c.len() == 2 { u16::from_le_bytes([c[0], c[1]]) } else { 0 }).collect();
                 String::from_utf16_lossy(&units)
             }
-            _ => chunk.iter().map(|b| format!("{b:02x} ")).collect(),
+            other => format_hex_ints(other, chunk).unwrap_or_else(|| chunk.iter().map(|b| format!("{b:02x} ")).collect()),
         };
         let ascii: String = if mode == "ascii" {
             chunk.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }).collect()
@@ -1163,6 +1164,45 @@ extern "C" fn hex_lines(api: *const ViewApi) {
     }
 }
 
+fn format_hex_ints(mode: &str, chunk: &[u8]) -> Option<String> {
+    let view = mode.chars().next()?;
+    if view != 'u' && view != 'i' && view != 'x' {
+        return None;
+    }
+    let width = match &mode[1..] {
+        "8" => 1usize,
+        "16" => 2,
+        "32" => 4,
+        "64" => 8,
+        _ => return None,
+    };
+    let mut out = String::new();
+    for word in chunk.chunks(width) {
+        if word.len() < width {
+            for b in word {
+                out.push_str(&format!("{b:02x} "));
+            }
+            break;
+        }
+        let mut buf = [0u8; 8];
+        buf[..width].copy_from_slice(word);
+        let value = u64::from_le_bytes(buf);
+        let text = match view {
+            'i' => match width {
+                1 => format!("{}", value as i8),
+                2 => format!("{}", value as i16),
+                4 => format!("{}", value as i32),
+                _ => format!("{}", value as i64),
+            },
+            'x' => format!("{:0width$x}", value, width = width * 2),
+            _ => format!("{value}"),
+        };
+        out.push_str(&text);
+        out.push(' ');
+    }
+    Some(out)
+}
+
 extern "C" fn hex_bar(api: *const ViewApi) {
     label(api, "at", 0);
     text_edit(api, "hex_at", "hex", 150.0);
@@ -1177,6 +1217,17 @@ extern "C" fn hex_bar(api: *const ViewApi) {
         let addr = text_of(api, "hex_at");
         let bytes = text_of(api, "hex_write");
         command(api, &format!("eb {} {}", addr.trim(), bytes.trim()));
+    }
+}
+
+extern "C" fn hex_int_bar(api: *const ViewApi) {
+    label(api, "int", 0);
+    for mode in [
+        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "x8", "x16", "x32", "x64",
+    ] {
+        if button(api, mode) {
+            text_set(api, "hex_mode", mode);
+        }
     }
 }
 
@@ -1989,6 +2040,7 @@ mod tests {
         labels: Vec<String>,
         hex_mode: String,
         dump_dis: String,
+        mem: String,
         texts: std::collections::HashMap<String, String>,
         nums: std::collections::HashMap<String, u64>,
         key: String,
@@ -2019,6 +2071,7 @@ mod tests {
             labels: Vec::new(),
             hex_mode: String::new(),
             dump_dis: String::new(),
+            mem: String::new(),
             texts: std::collections::HashMap::new(),
             nums: std::collections::HashMap::new(),
             key: String::new(),
@@ -2128,7 +2181,12 @@ mod tests {
                 )
             })
         } else if what.starts_with("mem") {
-            r#"{"base":0,"bytes":[]}"#.into()
+            let custom = FIELD.with(|field| field.borrow().mem.clone());
+            if custom.is_empty() {
+                r#"{"base":0,"bytes":[]}"#.into()
+            } else {
+                custom
+            }
         } else if what.starts_with("hits") {
             let custom = FIELD.with(|field| field.borrow().hits.clone());
             if custom.is_empty() {
@@ -2397,6 +2455,38 @@ mod tests {
             assert!(sim.labels.iter().all(|line| !line.contains("90 90")), "{:?}", sim.labels);
         });
         FIELD.with(|field| field.borrow_mut().hex_mode.clear());
+    }
+
+    #[test]
+    fn hex_u32_mode_shows_the_dword() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode = "u32".into();
+            sim.mem = r#"{"base":4198400,"bytes":[68,51,34,17,0,0,0,0,0,0,0,0,0,0,0,0]}"#.into();
+            sim.labels.clear();
+            sim.ran.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("hex").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(
+                sim.labels.iter().any(|line| line.contains("287454020")),
+                "{:?}",
+                sim.labels
+            );
+            assert!(
+                sim.labels.iter().all(|line| !line.contains("44 33 22 11")),
+                "{:?}",
+                sim.labels
+            );
+        });
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode.clear();
+            sim.mem.clear();
+        });
     }
 
     fn sample_listing() -> String {

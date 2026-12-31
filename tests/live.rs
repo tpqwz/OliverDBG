@@ -247,6 +247,73 @@ fn dumps_show_floats_utf16_disassembly_and_elf() {
 }
 
 #[test]
+fn dumps_show_integer_widths() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp");
+    dbg.command("g").expect("run");
+    let boxed = dbg.symbol("box").expect("box");
+    let marker = dbg.symbol("marker").expect("marker");
+    let page = dbg.map_alloc(0x1000).expect("alloc");
+    dbg.write_mem(page, &0x11223344u32.to_le_bytes(), false).expect("u32");
+    dbg.write_mem(page + 8, &0x1122334455667788u64.to_le_bytes(), false).expect("u64");
+    dbg.write_mem(page + 16, &[0xff, 0xff, 0xff, 0xff], false).expect("neg");
+
+    let live_u32 = dbg.command(&format!("dump u32 {boxed:x}")).expect("dump u32 box");
+    assert!(live_u32.contains("287454020"), "{live_u32}");
+    let live_u16 = dbg.command(&format!("dump u16 {boxed:x} 2")).expect("dump u16 box");
+    assert!(live_u16.contains("13124"), "{live_u16}");
+    assert!(live_u16.contains("4386"), "{live_u16}");
+    let live_u8 = dbg.command(&format!("dump u8 {boxed:x} 4")).expect("dump u8 box");
+    assert!(live_u8.lines().any(|line| line.ends_with("  68")), "{live_u8}");
+    let live_u64 = dbg.command(&format!("dump u64 {marker:x}")).expect("dump u64 marker");
+    assert!(live_u64.contains("1234605616436508552"), "{live_u64}");
+    let live_x32 = dbg.command(&format!("dump x32 {boxed:x}")).expect("dump x32");
+    assert!(live_x32.contains("11223344"), "{live_x32}");
+    let live_i32 = dbg.command(&format!("dump i32 {boxed:x}")).expect("dump i32");
+    assert!(live_i32.contains("287454020"), "{live_i32}");
+    let bytes = dbg.command(&format!("db {boxed:x} 8")).expect("db");
+    assert!(bytes.contains("44 33 22 11"), "{bytes}");
+
+    let u32s = dbg.command(&format!("dump u32 {page:x}")).expect("dump u32");
+    assert!(u32s.contains("287454020"), "{u32s}");
+    let u16s = dbg.command(&format!("dump u16 {page:x} 2")).expect("dump u16");
+    assert!(u16s.contains("13124") && u16s.contains("4386"), "{u16s}");
+    let u8s = dbg.command(&format!("dump u8 {page:x} 4")).expect("dump u8");
+    for value in ["68", "51", "34", "17"] {
+        assert!(
+            u8s.lines().any(|line| line.ends_with(&format!("  {value}"))),
+            "{u8s}"
+        );
+    }
+    let u64s = dbg.command(&format!("dump u64 {:x}", page + 8)).expect("dump u64");
+    assert!(u64s.contains("1234605616436508552"), "{u64s}");
+    let i8s = dbg.command(&format!("dump i8 {:x}", page + 16)).expect("dump i8");
+    assert!(i8s.contains("-1"), "{i8s}");
+    let i16s = dbg.command(&format!("dump i16 {:x}", page + 16)).expect("dump i16");
+    assert!(i16s.contains("-1"), "{i16s}");
+    let i32s = dbg.command(&format!("dump i32 {:x}", page + 16)).expect("dump i32");
+    assert!(i32s.contains("-1"), "{i32s}");
+    dbg.write_mem(page + 24, &u64::MAX.to_le_bytes(), false).expect("neg64");
+    let i64s = dbg.command(&format!("dump i64 {:x}", page + 24)).expect("dump i64");
+    assert!(i64s.contains("-1"), "{i64s}");
+    let x8s = dbg.command(&format!("dump x8 {page:x}")).expect("dump x8");
+    assert!(x8s.lines().any(|line| line.ends_with("  44")), "{x8s}");
+    let x16s = dbg.command(&format!("dump x16 {page:x}")).expect("dump x16");
+    assert!(x16s.contains("3344"), "{x16s}");
+    let x32s = dbg.command(&format!("dump x32 {page:x}")).expect("dump x32");
+    assert!(x32s.contains("11223344"), "{x32s}");
+    let x64s = dbg.command(&format!("dump x64 {:x}", page + 8)).expect("dump x64");
+    assert!(x64s.contains("1122334455667788"), "{x64s}");
+
+    let missing = dbg.command("dump nope box").expect_err("unknown dump kind");
+    assert!(missing.to_string().contains("u32"), "{missing}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("dump u8|u16|u32|u64"), "{help}");
+    assert!(help.contains("ascii|addr"), "{help}");
+}
+
+#[test]
 fn elf_lists_headers_named_modules_and_a_file_with_no_relocations() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);
