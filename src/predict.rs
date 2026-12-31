@@ -28,6 +28,10 @@ pub struct Site {
     /// SysV integer arguments. A constant, a known address, or a stack slot.
     /// `None` when that register is unknown.
     pub args: [Option<Value>; 6],
+    /// Tracked `rsp` offset from procedure entry, when that offset is known.
+    pub rsp: Option<i64>,
+    /// Tracked `rbp` offset from procedure entry, when that offset is known.
+    pub rbp: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,12 +276,87 @@ fn site_of(state: State, insn: &Instruction) -> Site {
         addr: insn.ip(),
         note,
         args,
+        rsp: match state.gpr[4] {
+            Slot::Known(Value::Stack(off)) => Some(off),
+            _ => None,
+        },
+        rbp: match state.gpr[5] {
+            Slot::Known(Value::Stack(off)) => Some(off),
+            _ => None,
+        },
+    }
+}
+
+/// 8-byte slot that contains `at`, measured from `rsp` at procedure entry.
+fn slot_base(at: i64) -> i64 {
+    at.div_euclid(8) * 8
+}
+
+fn raw_stack(off: i64) -> String {
+    if off == 0 {
+        "rsp".into()
+    } else if off > 0 {
+        format!("rsp+{off:#x}")
+    } else {
+        format!("rsp-{:#x}", -off)
+    }
+}
+
+/// `RETADDR`, `LOCAL.n`, or `ARG.n` for an offset from procedure-entry `rsp`.
+/// The return address sits at entry `rsp`. `LOCAL.0` is the slot below that,
+/// which is the saved `rbp` in a standard frame. Local data continues downward.
+/// `ARG.1` is the first stack argument, above the return address. A SysV
+/// register argument is not `ARG.n`. The index is decimal.
+pub fn stack_name(at: i64) -> Option<String> {
+    let base = slot_base(at);
+    if base == 0 {
+        Some("RETADDR".into())
+    } else if base > 0 {
+        Some(format!("ARG.{}", base / 8))
+    } else {
+        let n = ((-base) / 8) - 1;
+        Some(format!("LOCAL.{n}"))
+    }
+}
+
+/// Byte offset from procedure-entry `rsp` for `RETADDR`, `LOCAL.n`, or `ARG.n`.
+pub fn stack_slot(name: &str) -> Option<i64> {
+    if name.eq_ignore_ascii_case("RETADDR") {
+        return Some(0);
+    }
+    let (kind, index) = name.split_once('.')?;
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = index.parse().ok()?;
+    if kind.eq_ignore_ascii_case("ARG") {
+        if n == 0 {
+            return None;
+        }
+        Some(i64::from(n) * 8)
+    } else if kind.eq_ignore_ascii_case("LOCAL") {
+        Some(-8 * (i64::from(n) + 1))
+    } else {
+        None
+    }
+}
+
+/// Raw `rsp` offset, with the stack-variable name beside it.
+pub fn show_stack(off: i64) -> String {
+    let raw = raw_stack(off);
+    match stack_name(off) {
+        Some(name) => format!("{raw} {name}"),
+        None => raw,
     }
 }
 
 /// Listing text for a predicted argument or register value.
+/// A stack slot keeps the raw `rsp` offset and adds the variable name.
 pub fn show_value(value: Value) -> String {
-    show(value, "rax")
+    match value {
+        Value::Stack(off) => show_stack(off),
+        other => show(other, "rax"),
+    }
 }
 
 /// GPR index 0..15 when this instruction writes that register.
@@ -426,13 +505,7 @@ fn stack_access(state: State, insn: &Instruction) -> Option<String> {
         };
         let disp = insn.memory_displacement64() as i64;
         let at = off.wrapping_add(disp);
-        let text = if at == 0 {
-            "stack rsp".into()
-        } else if at > 0 {
-            format!("stack rsp+{at:#x}")
-        } else {
-            format!("stack rsp-{:#x}", -at)
-        };
+        let text = format!("stack {}", show_stack(at));
         return Some(text);
     }
     None
@@ -898,5 +971,81 @@ mod tests {
         let found = predict(&code, 0x1000, &[]);
         let lea = found.get(&0x1008).expect("lea");
         assert!(lea.note.contains("rax=rsp-0x18") || lea.note.contains("stack rsp-0x18"), "{}", lea.note);
+        assert!(lea.note.contains("LOCAL.2"), "{}", lea.note);
+    }
+
+    #[test]
+    fn stack_names_use_eight_byte_slots() {
+        assert_eq!(stack_slot("RETADDR"), Some(0));
+        assert_eq!(stack_slot("LOCAL.0"), Some(-8));
+        assert_eq!(stack_slot("LOCAL.1"), Some(-16));
+        assert_eq!(stack_slot("ARG.1"), Some(8));
+        assert_eq!(stack_slot("ARG.0"), None);
+        assert_eq!(stack_name(0).as_deref(), Some("RETADDR"));
+        assert_eq!(stack_name(-8).as_deref(), Some("LOCAL.0"));
+        assert_eq!(stack_name(-16).as_deref(), Some("LOCAL.1"));
+        assert_eq!(stack_name(-0x28).as_deref(), Some("LOCAL.4"));
+        assert_eq!(stack_name(8).as_deref(), Some("ARG.1"));
+        assert_eq!(stack_name(-0x1c).as_deref(), Some("LOCAL.3"));
+        assert_eq!(show_stack(-0x28), "rsp-0x28 LOCAL.4");
+    }
+
+    #[test]
+    fn frame_pointer_names_a_local_and_the_return_slot() {
+        // push rbp; mov rbp, rsp; sub rsp, 0x20; mov [rbp-8], rax; lea rax, [rbp-0x20]; mov rax, [rbp+8]; ret
+        let code = [
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x8d, 0x45, 0xe0,
+            0x48, 0x8b, 0x45, 0x08, 0xc3,
+        ];
+        let found = predict(&code, 0x1000, &[]);
+        let store = found.get(&0x1008).expect("canary store");
+        assert!(store.note.contains("LOCAL.1"), "{}", store.note);
+        assert!(store.note.contains("stack rsp-0x10"), "{}", store.note);
+        let lea = found.get(&0x100c).expect("lea");
+        assert!(lea.note.contains("LOCAL.4"), "{}", lea.note);
+        let ret = found.get(&0x1010).expect("retaddr load");
+        assert!(ret.note.contains("RETADDR"), "{}", ret.note);
+        assert_eq!(found[&0x1000].rsp, Some(0));
+    }
+
+    #[test]
+    fn spilled_register_home_is_local_and_stack_arg_is_arg() {
+        // push rbp; mov rbp, rsp; mov [rbp-8], rdi; mov rax, [rbp+0x10]; ret
+        let code = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45, 0x10, 0xc3];
+        let found = predict(&code, 0x1000, &[]);
+        let spill = found.get(&0x1004).expect("spill");
+        assert!(spill.note.contains("LOCAL.1"), "{}", spill.note);
+        assert!(!spill.note.contains("ARG."), "{}", spill.note);
+        let arg = found.get(&0x1008).expect("stack arg");
+        assert!(arg.note.contains("ARG.1"), "{}", arg.note);
+        assert!(arg.note.contains("stack rsp+0x8"), "{}", arg.note);
+    }
+
+    #[test]
+    fn omitted_frame_pointer_names_a_local_from_rsp() {
+        // sub rsp, 0xe8; mov [rsp+0xd8], rax; mov eax, [rsp+0x10]; add rsp, 0xe8; ret
+        let code = [
+            0x48, 0x81, 0xec, 0xe8, 0x00, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0xd8, 0x00, 0x00, 0x00, 0x8b,
+            0x44, 0x24, 0x10, 0x48, 0x81, 0xc4, 0xe8, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        let found = predict(&code, 0x1000, &[]);
+        let canary = found.get(&0x1007).expect("canary");
+        assert!(canary.note.contains("LOCAL.1"), "{}", canary.note);
+        assert!(canary.note.contains("stack rsp-0x10"), "{}", canary.note);
+        let cell = found.get(&0x100f).expect("cells[0]");
+        assert!(cell.note.contains("LOCAL.26"), "{}", cell.note);
+        assert!(cell.note.contains("stack rsp-0xd8"), "{}", cell.note);
+    }
+
+    #[test]
+    fn predicted_stack_pointer_keeps_the_offset_and_the_name() {
+        // sub rsp, 0x28; lea rdi, [rsp]; call helper; ret; helper: ret
+        let code = [
+            0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x3c, 0x24, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3,
+        ];
+        let found = predict(&code, 0x1000, &[]);
+        let call = found.get(&0x1008).expect("call");
+        assert_eq!(call.args[0], Some(Value::Stack(-0x28)));
+        assert_eq!(show_value(Value::Stack(-0x28)), "rsp-0x28 LOCAL.4");
     }
 }
