@@ -1315,7 +1315,11 @@ impl Debugger {
         inner.paused_arg_decode().unwrap_or_default()
     }
     pub fn callstack(&self) -> Result<Vec<Frame>> {
-        self.inner.borrow().callstack()
+        let mut inner = self.inner.borrow_mut();
+        if inner.regs.is_some() {
+            inner.ensure_stack_preds();
+        }
+        inner.callstack()
     }
     pub fn basic_block(&self, addr: u64) -> Result<BlockView> {
         self.inner.borrow().basic_block(addr)
@@ -7135,8 +7139,8 @@ impl Inner {
         }
     }
 
-    fn callstack(&self) -> Result<Vec<Frame>> {
-        let regs = self.regs.as_ref().ok_or_else(|| err("no registers"))?;
+    fn callstack(&mut self) -> Result<Vec<Frame>> {
+        let regs = self.regs.as_ref().ok_or_else(|| err("no registers"))?.clone();
         let mut frames = vec![Frame {
             addr: regs.rip,
             symbol: self.frame_name(regs.rip),
@@ -7163,16 +7167,189 @@ impl Inner {
             rbp = next.2;
             dwarf = true;
         }
+        if !dwarf {
+            self.frame_walk(&mut frames, regs.rsp, regs.rbp);
+        }
+        self.decode_callstack_args(&mut frames);
         if let Ok(text) = self.locals_text() {
             if !text.is_empty() {
                 frames[0].symbol.push_str("  ");
                 frames[0].symbol.push_str(&text.replace('\n', "  "));
             }
         }
-        if !dwarf {
-            self.frame_walk(&mut frames, regs.rsp, regs.rbp);
-        }
         Ok(frames)
+    }
+
+    /// Append each frame's decoded arguments. Frame 0 uses the paused decode.
+    /// A parent frame recovers arguments from the call its return address
+    /// follows, using the prediction at that call. Paused registers are not
+    /// that parent frame's arguments. A frame with no prediction and no
+    /// prototype stays as it is. DWARF is not read.
+    fn decode_callstack_args(&mut self, frames: &mut [Frame]) {
+        for frame in frames.iter() {
+            self.ensure_preds_at(frame.addr);
+        }
+        if let Some(decode) = self.paused_arg_decode() {
+            Self::append_frame_decode(&mut frames[0], &decode);
+        }
+        for index in 1..frames.len() {
+            let Some(ret) = frames.get(index + 1).map(|frame| frame.addr) else {
+                break;
+            };
+            self.ensure_preds_at(ret);
+            if let Some(start) = self.prev_insn(ret).ok().flatten() {
+                self.ensure_preds_at(start);
+            }
+            let Some(decode) = self.parent_frame_decode(ret) else {
+                continue;
+            };
+            Self::append_frame_decode(&mut frames[index], &decode);
+        }
+    }
+
+    fn append_frame_decode(frame: &mut Frame, decode: &str) {
+        if decode.is_empty() {
+            return;
+        }
+        if !frame.symbol.is_empty() {
+            frame.symbol.push_str("  ");
+        }
+        frame.symbol.push_str(decode);
+    }
+
+    /// Arguments of the procedure entered by the call that `ret` follows.
+    /// The prediction at that call is the source. Live registers of the pause
+    /// are not used.
+    fn parent_frame_decode(&self, ret: u64) -> Option<String> {
+        let insn = self.call_before(ret)?;
+        let pred = self.preds.get(&insn.addr).cloned();
+        let names = self.call_site_names(&insn);
+        for name in &names {
+            if let Some(proto) = self.known_prototype(name) {
+                return self.predicted_frame_prototype(&proto, pred.as_ref());
+            }
+        }
+        let target = self.resolved_call_target(&insn)?;
+        if self.plt_symbol(target).is_some() {
+            return None;
+        }
+        let count = self.arities.get(&target).copied().unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        pred.as_ref()?;
+        let name = names
+            .into_iter()
+            .find(|name| !name.is_empty() && !name.contains('+'))
+            .unwrap_or_else(|| format!("{target:#x}"));
+        self.guessed_predicted_call(&name, target, count, pred.as_ref())
+    }
+
+    /// Instruction that ends at `ret`, when that instruction is a call.
+    fn call_before(&self, ret: u64) -> Option<disasm::Decoded> {
+        let start = self.prev_insn(ret).ok()??;
+        let insn = self.decode_one(start).ok()?;
+        (insn.flow == Flow::Call && insn.next == ret).then_some(insn)
+    }
+
+    /// Names of the callee at a call. A PLT stub and the real symbol are both kept.
+    fn call_site_names(&self, insn: &disasm::Decoded) -> Vec<String> {
+        let mut names = Vec::new();
+        let shown = self.call_symbol(insn);
+        if !shown.is_empty() {
+            names.push(shown);
+        }
+        if let Some(target) = self.resolved_call_target(insn) {
+            if let Some(plt) = self.plt_symbol(target) {
+                if !names.iter().any(|have| have == &plt) {
+                    names.push(plt);
+                }
+            }
+            for name in self.names_at(target) {
+                if !name.is_empty() && !names.iter().any(|have| have == &name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Known or user prototype filled from the prediction at a call.
+    /// A stack argument past the sixth uses the predicted `ARG.n` slot.
+    fn predicted_frame_prototype(
+        &self,
+        proto: &str,
+        pred: Option<&crate::predict::Site>,
+    ) -> Option<String> {
+        let (args, variadic) = crate::apilib::named_args(proto)?;
+        let api = proto.split('(').next().unwrap_or(proto);
+        if args.is_empty() {
+            return crate::apilib::format_call(proto, &[], variadic);
+        }
+        let mut parts = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            parts.push(match Self::predicted_sysv_arg(pred, index) {
+                Some(crate::predict::Value::Const(value)) => self.show_live_arg(api, arg, value),
+                Some(value) => format!("{arg}={}", crate::predict::show_value(value)),
+                None => arg.clone(),
+            });
+        }
+        crate::apilib::format_call(proto, &parts, variadic)
+    }
+
+    /// Guessed arguments of a parent frame, from the prediction at the call
+    /// that entered it. Registers keep the SysV names. A stack argument is `ARG.n`.
+    fn guessed_predicted_call(
+        &self,
+        name: &str,
+        proc: u64,
+        count: usize,
+        pred: Option<&crate::predict::Site>,
+    ) -> Option<String> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut args = Vec::new();
+        for index in 0..count.min(10) {
+            let label = if index < 6 {
+                NAMES[index].to_string()
+            } else {
+                format!("ARG.{}", index - 5)
+            };
+            let predicted = Self::predicted_sysv_arg(pred, index);
+            let shown = predicted.map(crate::predict::show_value);
+            let addr = match predicted {
+                Some(crate::predict::Value::Const(n)) => Some(n),
+                _ => None,
+            };
+            args.push((label, shown, addr));
+        }
+        let format_at = self.formats.get(&proc).copied();
+        let conversions = format_at.and_then(|slot| {
+            let addr = args.get(slot).and_then(|(_, _, addr)| *addr)?;
+            let text = self.preview_cstr(addr)?;
+            Some(crate::apilib::integer_conversions(&text))
+        });
+        let mut parts = Vec::new();
+        for (index, (label, shown, addr)) in args.into_iter().enumerate() {
+            let conv = conversions.as_ref().and_then(|list| {
+                let slot = format_at?;
+                if index <= slot {
+                    None
+                } else {
+                    list.get(index - slot - 1).copied()
+                }
+            });
+            parts.push(self.show_guessed_arg(&label, shown.as_deref(), addr, conv, format_at == Some(index)));
+        }
+        Some(format!("{name}({})", parts.join(", ")))
+    }
+
+    fn predicted_sysv_arg(pred: Option<&crate::predict::Site>, index: usize) -> Option<crate::predict::Value> {
+        let site = pred?;
+        if index < 6 {
+            site.args[index]
+        } else {
+            site.stack_args.get(index - 6).copied().flatten()
+        }
     }
 
     fn frame_walk(&self, frames: &mut Vec<Frame>, rsp: u64, mut rbp: u64) {

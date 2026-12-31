@@ -1872,7 +1872,7 @@ elf [module]               ELF header, segments, sections, and named relocations
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
 source [files|file|file:line]  list source files, or show one file. file:line is decimal. no argument follows the instruction pointer
 eb <expr> <hex bytes>
-stack [count] | k          when the stop is inside a procedure, the first line decodes that procedure's arguments from a known prototype, a user prototype, or the guessed SysV registers and ARG.n slots. stack words of the current procedure are RETADDR, LOCAL.n, or ARG.n. the value still shows a C string, symbol, or module name when it is one. k is the call stack
+stack [count] | k          when the stop is inside a procedure, the first line decodes that procedure's arguments from a known prototype, a user prototype, or the guessed SysV registers and ARG.n slots. stack words of the current procedure are RETADDR, LOCAL.n, or ARG.n. the value still shows a C string, symbol, or module name when it is one. k is the call stack. each frame also shows that frame's decoded arguments. frame 0 uses the paused decode. a parent frame recovers arguments from the call its return address follows
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 imports [module] | exports [module]  imported PLT and GOT names, and defined symbols of the executable or a module
