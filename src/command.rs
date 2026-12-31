@@ -1930,7 +1930,7 @@ dec <symbol|addr>          decompile that function with Ghidra
 findasm <mnemonic> [text]  every instruction with that mnemonic
 findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them
 findconst <expr>           instructions whose immediate is that number
-findinter [name]           calls from the program to an import, including a GOT slot
+findinter [name]           calls from the program to an import, including a GOT slot or a register loaded from a GOT slot
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
 findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
@@ -1981,6 +1981,7 @@ mod tests {
         assert!(help.contains("loops [text]"));
         assert!(help.contains("predict"));
         assert!(help.contains("prototype [name|name(args)]"));
+        assert!(help.contains("GOT slot or a register loaded from a GOT slot"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }

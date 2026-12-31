@@ -367,6 +367,10 @@ struct Inner {
     preds_ready: bool,
     /// Executable mapping starts already walked for listing predictions.
     pred_maps: HashSet<u64>,
+    /// Register calls whose target is an import loaded from a GOT slot.
+    got_calls: HashMap<u64, String>,
+    /// Executable mapping starts already walked for those register calls.
+    got_maps: HashSet<u64>,
     /// Last address passed to `disasm`. `eval` of `ARG`, `LOCAL`, and `RETADDR` uses that procedure when the stop is inside it.
     last_listed: Option<u64>,
     watches: Vec<String>,
@@ -1212,6 +1216,7 @@ impl Debugger {
     pub fn disasm(&self, addr: u64, count: usize) -> Result<Vec<InsnView>> {
         let mut inner = self.inner.borrow_mut();
         inner.ensure_preds_at(addr);
+        inner.ensure_got_calls_at(addr);
         inner.last_listed = Some(addr);
         inner.disasm(addr, count)
     }
@@ -1401,6 +1406,13 @@ impl Debugger {
         inner.formats = formats;
         inner.preds_ready = true;
         inner.pred_maps = inner.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
+        inner.got_calls = inner.scan_got_calls();
+        inner.got_maps = inner
+            .maps
+            .iter()
+            .filter(|r| r.executable && r.readable)
+            .map(|r| r.start)
+            .collect();
         Ok(inner.predict_text())
     }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
@@ -1638,7 +1650,9 @@ impl Debugger {
         inner.find_pattern(pattern, limit.min(64), true)
     }
     pub fn find_asm(&self, query: &str) -> Result<String> {
-        self.inner.borrow().find_asm(query)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_got_calls();
+        inner.find_asm(query)
     }
     pub fn find_seq(&self, query: &str) -> Result<String> {
         self.inner.borrow_mut().refresh()?;
@@ -1648,7 +1662,9 @@ impl Debugger {
         self.inner.borrow().find_const(query)
     }
     pub fn find_inter(&self, query: &str) -> Result<String> {
-        self.inner.borrow().find_inter(query)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_got_calls();
+        inner.find_inter(query)
     }
     pub fn apply_freezes(&self) -> Result<()> {
         self.inner.borrow_mut().apply_freezes()
@@ -1911,6 +1927,8 @@ impl Inner {
             formats: HashMap::new(),
             preds_ready: false,
             pred_maps: HashSet::new(),
+            got_calls: HashMap::new(),
+            got_maps: HashSet::new(),
             last_listed: None,
             watches: Vec::new(),
             hits: Vec::new(),
@@ -2166,6 +2184,8 @@ impl Inner {
         self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
+        self.got_calls.clear();
+        self.got_maps.clear();
         self.hits.clear();
         self.scan_ty = None;
         self.freezes.clear();
@@ -2313,6 +2333,8 @@ impl Inner {
         self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
+        self.got_calls.clear();
+        self.got_maps.clear();
         self.bookmarks.clear();
         self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
@@ -2352,6 +2374,8 @@ impl Inner {
         self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
+        self.got_calls.clear();
+        self.got_maps.clear();
         self.modules = symbols::modules_from_maps(&self.maps);
         if self.mod_break {
             let found: Vec<(String, String, u64)> = self
@@ -6443,14 +6467,21 @@ impl Inner {
         self.modules.iter().find_map(|module| module.imports.get(&addr).cloned())
     }
 
-    /// Import reached by this call: a PLT stub, or an indirect call through a GOT slot.
+    /// Import reached by this call: a PLT stub, an indirect call through a GOT
+    /// slot, or a register call whose target was loaded from a GOT slot.
     fn call_import(&self, insn: &disasm::Decoded) -> Option<String> {
         if let Some(target) = insn.target {
             if let Some(name) = self.plt_symbol(target) {
                 return Some(name);
             }
         }
-        insn.mem.and_then(|slot| self.got_name(slot))
+        if let Some(name) = insn.mem.and_then(|slot| self.got_name(slot)) {
+            return Some(name);
+        }
+        if insn.flow == Flow::Call {
+            return self.got_calls.get(&insn.addr).cloned();
+        }
+        None
     }
 
     fn call_name(&self, target: u64) -> String {
@@ -6658,6 +6689,15 @@ impl Inner {
     }
 
     fn call_symbol(&self, insn: &disasm::Decoded) -> String {
+        // At a register call the live register is the check. A predicted GOT
+        // name is used only while the instruction pointer is elsewhere.
+        let at_rip = self.regs.as_ref().is_some_and(|regs| regs.rip == insn.addr);
+        if at_rip && insn.flow == Flow::Call && disasm::register_target(&insn.bytes, insn.addr).is_some() {
+            return self
+                .resolved_call_target(insn)
+                .map(|target| self.call_name(target))
+                .unwrap_or_default();
+        }
         if let Some(name) = self.call_import(insn) {
             name
         } else if let Some(target) = self.resolved_call_target(insn) {
@@ -8574,6 +8614,83 @@ impl Inner {
         for (start, slot) in formats {
             self.formats.insert(start, slot);
         }
+        self.remember_got_calls(&region);
+    }
+
+    fn ensure_got_calls_at(&mut self, addr: u64) {
+        if self.target.is_none() {
+            return;
+        }
+        let Some(region) = self
+            .maps
+            .iter()
+            .find(|region| region.executable && region.readable && region.contains(addr))
+            .cloned()
+        else {
+            return;
+        };
+        self.remember_got_calls(&region);
+    }
+
+    fn ensure_got_calls(&mut self) {
+        if self.target.is_none() {
+            return;
+        }
+        let regions: Vec<Region> = self
+            .maps
+            .iter()
+            .filter(|r| r.executable && r.readable && program_code(r))
+            .cloned()
+            .collect();
+        for region in &regions {
+            self.remember_got_calls(region);
+        }
+    }
+
+    fn remember_got_calls(&mut self, region: &Region) {
+        if !self.got_maps.insert(region.start) {
+            return;
+        }
+        if !program_code(region) {
+            return;
+        }
+        for (addr, name) in self.scan_got_calls_in(region) {
+            self.got_calls.insert(addr, name);
+        }
+    }
+
+    fn scan_got_calls(&self) -> HashMap<u64, String> {
+        let regions: Vec<Region> = self
+            .maps
+            .iter()
+            .filter(|r| r.executable && r.readable && program_code(r))
+            .cloned()
+            .collect();
+        let mut found = HashMap::new();
+        for region in &regions {
+            for (addr, name) in self.scan_got_calls_in(region) {
+                found.insert(addr, name);
+            }
+        }
+        found
+    }
+
+    fn scan_got_calls_in(&self, region: &Region) -> HashMap<u64, String> {
+        let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+        let mut buf = self.read_mapping_bytes(region.start, len);
+        if buf.is_empty() {
+            return HashMap::new();
+        }
+        for bp in &self.bps {
+            if bp.kind == Kind::Soft && bp.armed && region.contains(bp.addr) {
+                let i = (bp.addr - region.start) as usize;
+                if i < buf.len() {
+                    buf[i] = bp.original;
+                }
+            }
+        }
+        let starts = self.procedure_starts_in(region);
+        crate::predict::got_register_calls(&buf, region.start, &starts, |addr| self.got_name(addr))
     }
 
     fn scan_preds(&self) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>, HashMap<u64, usize>) {
@@ -9031,6 +9148,8 @@ impl Inner {
         self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
+        self.got_calls.clear();
+        self.got_maps.clear();
         for region in &regions {
             if insns >= MAX_ANALYZE_INSNS {
                 break;
@@ -9115,6 +9234,13 @@ impl Inner {
         self.formats = formats;
         self.preds_ready = true;
         self.pred_maps = self.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
+        self.got_calls = self.scan_got_calls();
+        self.got_maps = self
+            .maps
+            .iter()
+            .filter(|r| r.executable && r.readable)
+            .map(|r| r.start)
+            .collect();
         let pred_count = self.preds.values().filter(|site| !site.note.is_empty()).count();
         for (target, froms) in saved_xrefs {
             for from in froms {
@@ -9560,6 +9686,8 @@ impl Inner {
         self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
+        self.got_calls.clear();
+        self.got_maps.clear();
         self.watches.clear();
         self.bookmarks.clear();
         self.pending_bps.clear();

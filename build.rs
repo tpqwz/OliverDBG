@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/largesym.c");
     println!("cargo:rerun-if-changed=fixtures/sigcopy.c");
     println!("cargo:rerun-if-changed=fixtures/gotcall.c");
+    println!("cargo:rerun-if-changed=fixtures/napreg.c");
     println!("cargo:rerun-if-changed=fixtures/heapblocks.c");
     println!("cargo:rerun-if-changed=fixtures/srcbrowse.c");
     println!("cargo:rerun-if-changed=fixtures/srcpeer.c");
@@ -320,6 +321,15 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/gotcall.c");
+    }
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "fixtures/napreg.c", "-o"])
+        .arg(out.join("napreg"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/napreg.c");
     }
 
     let status = Command::new("gcc")

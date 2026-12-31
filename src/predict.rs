@@ -1538,6 +1538,381 @@ fn zero_extend(value: u64, bits: u32) -> u64 {
     }
 }
 
+/// Register calls whose target is an import loaded from a GOT slot.
+/// The walk follows a register copy and a local store and reload of that
+/// same pointer. Any other memory load leaves the pointer unknown, so a
+/// spilled format string or a returned handle stays unnamed.
+pub fn got_register_calls(
+    bytes: &[u8],
+    base: u64,
+    starts: &[u64],
+    got_name: impl Fn(u64) -> Option<String>,
+) -> HashMap<u64, String> {
+    let map = decode_map(bytes, base);
+    if map.is_empty() {
+        return HashMap::new();
+    }
+    let end = base.saturating_add(bytes.len() as u64);
+    let procs = procedure_starts(&map, base, end, starts);
+    let mut out = HashMap::new();
+    for (index, start) in procs.iter().copied().enumerate() {
+        let limit = procs.get(index + 1).copied().unwrap_or(end);
+        for (addr, name) in got_calls_in_proc(&map, start, limit, &got_name) {
+            out.insert(addr, name);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImportState {
+    gpr: [Option<String>; GPR_COUNT],
+    rsp: Option<i64>,
+    rbp: Option<i64>,
+    slots: BTreeMap<i64, String>,
+}
+
+impl ImportState {
+    fn entry() -> Self {
+        Self {
+            gpr: Default::default(),
+            rsp: Some(0),
+            rbp: None,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        let mut out = self;
+        for index in 0..GPR_COUNT {
+            if out.gpr[index] != other.gpr[index] {
+                out.gpr[index] = None;
+            }
+        }
+        if out.rsp != other.rsp {
+            out.rsp = None;
+        }
+        if out.rbp != other.rbp {
+            out.rbp = None;
+        }
+        out.slots.retain(|off, name| other.slots.get(off) == Some(name));
+        out
+    }
+}
+
+fn got_calls_in_proc(
+    map: &BTreeMap<u64, Instruction>,
+    start: u64,
+    limit: u64,
+    got_name: &impl Fn(u64) -> Option<String>,
+) -> Vec<(u64, String)> {
+    let reach = reachable(map, start, limit);
+    if reach.is_empty() {
+        return Vec::new();
+    }
+    let mut incoming: HashMap<u64, ImportState> = HashMap::new();
+    incoming.insert(start, ImportState::entry());
+    let mut work = VecDeque::from([start]);
+    let mut visits: HashMap<u64, usize> = HashMap::new();
+    while let Some(addr) = work.pop_front() {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        let seen = visits.entry(addr).or_insert(0);
+        if *seen >= MAX_VISITS {
+            continue;
+        }
+        *seen += 1;
+        let Some(state) = incoming.get(&addr).cloned() else {
+            continue;
+        };
+        let next_state = apply_import(state, insn, got_name);
+        for succ in successors(insn) {
+            if !reach.contains(&succ) {
+                continue;
+            }
+            let merged = match incoming.get(&succ) {
+                Some(have) => have.clone().merge(next_state.clone()),
+                None => next_state.clone(),
+            };
+            if incoming.get(&succ) != Some(&merged) {
+                incoming.insert(succ, merged);
+                work.push_back(succ);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for addr in reach {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        if insn.flow_control() != FlowControl::IndirectCall {
+            continue;
+        }
+        if insn.op_count() == 0 || insn.op_kind(0) != OpKind::Register {
+            continue;
+        }
+        let Some(index) = gpr_index(insn.op_register(0)) else {
+            continue;
+        };
+        let Some(state) = incoming.get(&addr) else {
+            continue;
+        };
+        if let Some(name) = state.gpr[index].clone() {
+            found.push((addr, name));
+        }
+    }
+    found
+}
+
+fn apply_import(mut state: ImportState, insn: &Instruction, got_name: &impl Fn(u64) -> Option<String>) -> ImportState {
+    if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+        clobber_import_caller_saved(&mut state);
+        return state;
+    }
+    match insn.mnemonic() {
+        Mnemonic::Mov => apply_import_mov(&mut state, insn, got_name),
+        Mnemonic::Push => apply_import_push(&mut state, insn),
+        Mnemonic::Pop => apply_import_pop(&mut state, insn),
+        Mnemonic::Leave => {
+            state.rsp = state.rbp;
+            state.rbp = None;
+            if let Some(off) = state.rsp {
+                state.rsp = Some(off.wrapping_add(8));
+            }
+        }
+        Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec => {
+            apply_import_frame(&mut state, insn);
+            clear_import_writes(&mut state, insn);
+        }
+        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Pause => {}
+        Mnemonic::Cmp | Mnemonic::Test => {}
+        Mnemonic::Jmp | Mnemonic::Ret => {}
+        _ if matches!(insn.flow_control(), FlowControl::ConditionalBranch) => {}
+        Mnemonic::Lea => {
+            apply_import_frame(&mut state, insn);
+            clear_import_writes(&mut state, insn);
+        }
+        _ => {
+            apply_import_frame(&mut state, insn);
+            clear_import_writes(&mut state, insn);
+        }
+    }
+    state
+}
+
+fn apply_import_mov(state: &mut ImportState, insn: &Instruction, got_name: &impl Fn(u64) -> Option<String>) {
+    if insn.op_kind(0) == OpKind::Register {
+        let dest = insn.op_register(0);
+        let Some(index) = gpr_index(dest) else {
+            apply_import_frame(state, insn);
+            return;
+        };
+        let bits = dest.size() as u32 * 8;
+        let held = if bits < 64 {
+            None
+        } else if insn.op_kind(1) == OpKind::Register {
+            gpr_index(insn.op_register(1)).and_then(|src| {
+                if insn.op_register(1).size() as u32 * 8 >= 64 {
+                    state.gpr[src].clone()
+                } else {
+                    None
+                }
+            })
+        } else if insn.op_kind(1) == OpKind::Memory {
+            import_from_memory(state, insn, got_name)
+        } else {
+            None
+        };
+        if index == 4 {
+            state.rsp = copy_frame(state, insn);
+        } else if index == 5 {
+            state.rbp = copy_frame(state, insn);
+        }
+        state.gpr[index] = held;
+        return;
+    }
+    if insn.op_kind(0) == OpKind::Memory {
+        if let Some(off) = import_stack_offset(state, insn) {
+            let stored = if insn.op_kind(1) == OpKind::Register {
+                gpr_index(insn.op_register(1)).and_then(|src| {
+                    if insn.op_register(1).size() as u32 * 8 >= 64 {
+                        state.gpr[src].clone()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(name) = stored {
+                state.slots.insert(off, name);
+            } else {
+                state.slots.remove(&off);
+            }
+        }
+    }
+}
+
+fn import_from_memory(
+    state: &ImportState,
+    insn: &Instruction,
+    got_name: &impl Fn(u64) -> Option<String>,
+) -> Option<String> {
+    if insn.is_ip_rel_memory_operand() {
+        return got_name(insn.ip_rel_memory_address());
+    }
+    let off = import_stack_offset(state, insn)?;
+    state.slots.get(&off).cloned()
+}
+
+fn import_stack_offset(state: &ImportState, insn: &Instruction) -> Option<i64> {
+    if insn.is_ip_rel_memory_operand() || insn.memory_index() != Register::None {
+        return None;
+    }
+    let base = match insn.memory_base().full_register() {
+        Register::RSP => state.rsp?,
+        Register::RBP => state.rbp?,
+        _ => return None,
+    };
+    Some(base.wrapping_add(insn.memory_displacement64() as i64))
+}
+
+fn copy_frame(state: &ImportState, insn: &Instruction) -> Option<i64> {
+    if insn.op_kind(1) != OpKind::Register || insn.op_register(1).size() as u32 * 8 < 64 {
+        return None;
+    }
+    match insn.op_register(1).full_register() {
+        Register::RSP => state.rsp,
+        Register::RBP => state.rbp,
+        _ => None,
+    }
+}
+
+fn apply_import_push(state: &mut ImportState, insn: &Instruction) {
+    state.rsp = state.rsp.map(|off| off.wrapping_sub(8));
+    let Some(off) = state.rsp else {
+        return;
+    };
+    let held = if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
+        gpr_index(insn.op_register(0)).and_then(|index| state.gpr[index].clone())
+    } else {
+        None
+    };
+    if let Some(name) = held {
+        state.slots.insert(off, name);
+    } else {
+        state.slots.remove(&off);
+    }
+}
+
+fn apply_import_pop(state: &mut ImportState, insn: &Instruction) {
+    let held = state.rsp.and_then(|off| state.slots.get(&off).cloned());
+    if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
+        if let Some(index) = gpr_index(insn.op_register(0)) {
+            if index == 4 {
+                state.rsp = state.rsp.map(|off| off.wrapping_add(8));
+                state.gpr[4] = None;
+                return;
+            }
+            if index == 5 {
+                state.rbp = None;
+            }
+            state.gpr[index] = held;
+        }
+    }
+    state.rsp = state.rsp.map(|off| off.wrapping_add(8));
+}
+
+fn apply_import_frame(state: &mut ImportState, insn: &Instruction) {
+    match insn.mnemonic() {
+        Mnemonic::Push => {
+            state.rsp = state.rsp.map(|off| off.wrapping_sub(8));
+        }
+        Mnemonic::Pop => {
+            if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
+                if let Some(index) = gpr_index(insn.op_register(0)) {
+                    if index == 5 {
+                        state.rbp = None;
+                    }
+                }
+            }
+            state.rsp = state.rsp.map(|off| off.wrapping_add(8));
+        }
+        Mnemonic::Add | Mnemonic::Sub => {
+            if insn.op_kind(0) == OpKind::Register && is_immediate(insn.op_kind(1)) {
+                let dest = insn.op_register(0);
+                if dest.size() as u32 * 8 >= 64 {
+                    let imm = signed_imm(insn, 1);
+                    let delta = if insn.mnemonic() == Mnemonic::Sub {
+                        imm.wrapping_neg()
+                    } else {
+                        imm
+                    };
+                    match dest.full_register() {
+                        Register::RSP => {
+                            state.rsp = state.rsp.map(|off| off.wrapping_add(delta));
+                        }
+                        Register::RBP => {
+                            state.rbp = state.rbp.map(|off| off.wrapping_add(delta));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if insn.op_kind(0) == OpKind::Register {
+                match insn.op_register(0).full_register() {
+                    Register::RSP => state.rsp = None,
+                    Register::RBP => state.rbp = None,
+                    _ => {}
+                }
+            }
+        }
+        Mnemonic::Inc | Mnemonic::Dec => {
+            if insn.op_kind(0) == OpKind::Register && insn.op_register(0).size() as u32 * 8 >= 64 {
+                let delta = if insn.mnemonic() == Mnemonic::Dec { -1 } else { 1 };
+                match insn.op_register(0).full_register() {
+                    Register::RSP => {
+                        state.rsp = state.rsp.map(|off| off.wrapping_add(delta));
+                    }
+                    Register::RBP => {
+                        state.rbp = state.rbp.map(|off| off.wrapping_add(delta));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Mnemonic::Leave => {
+            state.rsp = state.rbp;
+            state.rbp = None;
+            if let Some(off) = state.rsp {
+                state.rsp = Some(off.wrapping_add(8));
+            }
+        }
+        _ => {
+            for (index, _) in write_names(insn) {
+                if index == 4 && insn.mnemonic() != Mnemonic::Mov {
+                    state.rsp = None;
+                }
+                if index == 5 && insn.mnemonic() != Mnemonic::Mov {
+                    state.rbp = None;
+                }
+            }
+        }
+    }
+}
+
+fn clear_import_writes(state: &mut ImportState, insn: &Instruction) {
+    for (index, _) in write_names(insn) {
+        state.gpr[index] = None;
+    }
+}
+
+fn clobber_import_caller_saved(state: &mut ImportState) {
+    for index in [0usize, 1, 2, 6, 7, 8, 9, 10, 11] {
+        state.gpr[index] = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1800,5 +2175,56 @@ mod tests {
             (addr == 0x100d).then(|| "printf".into())
         });
         assert_eq!(guessed.get(&0x1000).copied(), None);
+    }
+
+    fn named_slot(slot: u64) -> impl Fn(u64) -> Option<String> {
+        move |addr| (addr == slot).then(|| "usleep".into())
+    }
+
+    #[test]
+    fn a_got_load_names_the_following_register_call() {
+        // mov rax, [rip+0]; mov edi, 0x1234; call rax; ret
+        let code = [0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x34, 0x12, 0x00, 0x00, 0xff, 0xd0, 0xc3];
+        let found = got_register_calls(&code, 0x1000, &[], named_slot(0x1007));
+        assert_eq!(found.get(&0x100c).map(String::as_str), Some("usleep"));
+    }
+
+    #[test]
+    fn a_got_pointer_copied_to_another_register_still_names_the_call() {
+        // mov rax, [rip+0]; mov rbx, rax; call rbx; ret
+        let code = [0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xc3, 0xff, 0xd3, 0xc3];
+        let found = got_register_calls(&code, 0x1000, &[], named_slot(0x1007));
+        assert_eq!(found.get(&0x100a).map(String::as_str), Some("usleep"));
+    }
+
+    #[test]
+    fn a_got_pointer_spilled_to_a_local_and_reloaded_names_the_call() {
+        // push rbp; mov rbp, rsp; sub rsp, 0x10; mov rax, [rip+0];
+        // mov [rbp-8], rax; mov rax, [rbp-8]; mov edi, 0x1234; call rax; leave; ret
+        let code = [
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48,
+            0x89, 0x45, 0xf8, 0x48, 0x8b, 0x45, 0xf8, 0xbf, 0x34, 0x12, 0x00, 0x00, 0xff, 0xd0, 0xc9, 0xc3,
+        ];
+        let found = got_register_calls(&code, 0x1000, &[], named_slot(0x100f));
+        assert_eq!(found.get(&0x101c).map(String::as_str), Some("usleep"));
+    }
+
+    #[test]
+    fn a_got_pointer_spilled_on_rsp_and_reloaded_names_the_call() {
+        // sub rsp, 8; mov rax, [rip+0]; mov [rsp], rax; mov rax, [rsp]; call rax; add rsp, 8; ret
+        let code = [
+            0x48, 0x83, 0xec, 0x08, 0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x04, 0x24, 0x48,
+            0x8b, 0x04, 0x24, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+        ];
+        let found = got_register_calls(&code, 0x1000, &[], named_slot(0x100b));
+        assert_eq!(found.get(&0x1013).map(String::as_str), Some("usleep"));
+    }
+
+    #[test]
+    fn a_plain_stack_load_does_not_name_the_register_call() {
+        // mov rax, [rbp-8]; call rax; ret
+        let code = [0x48, 0x8b, 0x45, 0xf8, 0xff, 0xd0, 0xc3];
+        let found = got_register_calls(&code, 0x1000, &[], named_slot(0x2000));
+        assert!(found.is_empty(), "{found:?}");
     }
 }

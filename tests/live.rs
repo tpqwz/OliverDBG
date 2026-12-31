@@ -54,6 +54,10 @@ fn gotcall() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("gotcall")
 }
 
+fn napreg() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("napreg")
+}
+
 fn heapblocks() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("heapblocks")
 }
@@ -7099,4 +7103,119 @@ fn function_entry_arguments_are_logged() {
         "stripped log_like entry log lost the format: {stripped_like}"
     );
     let _ = std::fs::remove_file(&stripped);
+}
+
+fn first_call(dbg: &Debugger, start: u64, count: usize) -> oliverdbg::debugger::InsnView {
+    dbg.disasm(start, count)
+        .expect("listing")
+        .into_iter()
+        .find(|row| row.text.to_ascii_lowercase().starts_with("call"))
+        .unwrap_or_else(|| panic!("no call in listing at {start:#x}"))
+}
+
+#[test]
+fn predicted_register_calls_to_imports_are_named() {
+    let dbg = fresh();
+    let stop = dbg.launch(&napreg(), &[]).expect("launch napreg");
+    let _bomb = Bomb::arm(stop.pid);
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let at_main = run_until(&dbg, main);
+    assert_eq!(at_main.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let nap_reg = dbg.symbol("nap_reg").expect("nap_reg");
+    let reg_listing = dbg.command(&format!("u {nap_reg:#x} 12")).expect("nap_reg listing");
+    assert!(
+        reg_listing.contains("usleep(usec=0x1234)"),
+        "GOT register call was not named:\n{reg_listing}"
+    );
+    let reg_call = first_call(&dbg, nap_reg, 12);
+    assert!(
+        reg_call.comment.contains("usleep(usec=0x1234)"),
+        "nap_reg call comment: {}",
+        reg_call.comment
+    );
+
+    let nap_ptr = dbg.symbol("nap_ptr").expect("nap_ptr");
+    let ptr_listing = dbg.command(&format!("u {nap_ptr:#x} 16")).expect("nap_ptr listing");
+    assert!(
+        ptr_listing.contains("usleep(usec=0x1234)"),
+        "spilled GOT pointer was not named:\n{ptr_listing}"
+    );
+    let ptr_call = first_call(&dbg, nap_ptr, 16);
+    assert!(
+        ptr_call.comment.contains("usleep(usec=0x1234)"),
+        "nap_ptr call comment: {}",
+        ptr_call.comment
+    );
+
+    let other = dbg.symbol("call_other").expect("call_other");
+    let other_call = first_call(&dbg, other, 16);
+    assert!(
+        !other_call.comment.to_ascii_lowercase().contains("usleep"),
+        "a register call to a local function was named as an import: {}",
+        other_call.comment
+    );
+
+    let inter = dbg.command("findinter usleep").expect("findinter");
+    assert!(
+        inter.lines().any(|line| line.contains(&format!("{:#x}", reg_call.addr))),
+        "findinter missed the GOT register call:\n{inter}"
+    );
+    assert!(
+        inter.lines().any(|line| line.contains(&format!("{:#x}", ptr_call.addr))),
+        "findinter missed the spilled GOT register call:\n{inter}"
+    );
+    assert!(
+        !inter.lines().any(|line| line.contains(&format!("{:#x}", other_call.addr))),
+        "findinter listed a local register call:\n{inter}"
+    );
+    let main_rows = dbg.disasm(main, 16).expect("main listing");
+    let plt = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("PLT usleep in main");
+    assert!(
+        inter.lines().any(|line| line.contains(&format!("{:#x}", plt.addr))),
+        "findinter missed the PLT call:\n{inter}"
+    );
+
+    dbg.command(&format!("bp {nap_reg:x}")).expect("bp nap_reg");
+    dbg.command("g").expect("run to nap_reg");
+    dbg.command(&format!("bp {:x}", reg_call.addr)).expect("bp nap_reg call");
+    dbg.command("g").expect("run to nap_reg call");
+    let live = dbg.disasm(reg_call.addr, 1).expect("live nap_reg call").remove(0);
+    assert!(live.comment.contains("usleep(usec=0x1234)"), "{:?}", live.comment);
+    let explained = dbg.command("explain").expect("explain");
+    assert!(explained.contains("usleep(usec=0x1234)"), "{explained}");
+
+    let (loop_dbg, _loop_bomb) = launched();
+    loop_dbg.set_blocking(true);
+    let loop_main = loop_dbg.symbol("main").expect("loop main");
+    let loop_at = run_until(&loop_dbg, loop_main);
+    assert_eq!(loop_at.rip, loop_main);
+    loop_dbg.command("predict").expect("loop predict");
+    let clock = loop_dbg.symbol("take_clock").expect("take_clock");
+    let clock_listing = loop_dbg.command(&format!("u {clock:#x} 16")).expect("take_clock");
+    assert!(clock_listing.contains("clock_gettime"), "{clock_listing}");
+    let nap = loop_dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = loop_dbg.command(&format!("u {nap:#x} 12")).expect("predict_nap");
+    assert!(nap_listing.contains("usleep(usec=0x1234)"), "{nap_listing}");
+    let clock_inter = loop_dbg.command("findinter clock_gettime").expect("findinter clock");
+    assert!(
+        clock_inter.to_ascii_lowercase().contains("clock_gettime"),
+        "{clock_inter}"
+    );
+
+    let got = fresh();
+    let got_stop = got.launch(&gotcall(), &[]).expect("launch gotcall");
+    let _got_bomb = Bomb::arm(got_stop.pid);
+    got.set_blocking(true);
+    let got_main = got.symbol("main").expect("gotcall main");
+    let _ = run_until(&got, got_main);
+    let got_listing = got.command(&format!("u {got_main:#x} 8")).expect("gotcall listing");
+    assert!(got_listing.to_ascii_lowercase().contains("getpid"), "{got_listing}");
+    let got_inter = got.command("findinter getpid").expect("findinter getpid");
+    assert!(got_inter.to_ascii_lowercase().contains("getpid"), "{got_inter}");
 }
