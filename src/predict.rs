@@ -32,6 +32,8 @@ pub struct Site {
     pub rsp: Option<i64>,
     /// Tracked `rbp` offset from procedure entry, when that offset is known.
     pub rbp: Option<i64>,
+    /// Predicted stack arguments at a call. Index 0 is the seventh integer argument.
+    pub stack_args: [Option<Value>; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +274,7 @@ fn site_of(state: State, insn: &Instruction) -> Site {
             }
         }
     }
+    let stack_args = [None; 4];
     Site {
         addr: insn.ip(),
         note,
@@ -284,6 +287,7 @@ fn site_of(state: State, insn: &Instruction) -> Site {
             Slot::Known(Value::Stack(off)) => Some(off),
             _ => None,
         },
+        stack_args,
     }
 }
 
@@ -837,6 +841,403 @@ fn reg_name(reg: Register) -> &'static str {
     }
 }
 
+/// Guessed integer argument count for each procedure start.
+/// The count comes from SysV argument registers the callee reads or spills,
+/// and from `ARG.n` slots it reads. A register argument is not `ARG.n`.
+/// The first stack argument is the seventh integer argument.
+pub fn guess_arities(
+    bytes: &[u8],
+    base: u64,
+    starts: &[u64],
+    sites: &HashMap<u64, Site>,
+) -> HashMap<u64, usize> {
+    let map = decode_map(bytes, base);
+    if map.is_empty() {
+        return HashMap::new();
+    }
+    let end = base.saturating_add(bytes.len() as u64);
+    let procs = procedure_starts(&map, base, end, starts);
+    let mut out = HashMap::new();
+    for (index, start) in procs.iter().copied().enumerate() {
+        let limit = procs.get(index + 1).copied().unwrap_or(end);
+        out.insert(start, guess_proc(&map, start, limit, sites));
+    }
+    out
+}
+
+fn guess_proc(map: &BTreeMap<u64, Instruction>, start: u64, limit: u64, sites: &HashMap<u64, Site>) -> usize {
+    let reach = reachable(map, start, limit);
+    if reach.is_empty() {
+        return 0;
+    }
+    let mut incoming: HashMap<u64, [bool; 6]> = HashMap::new();
+    incoming.insert(start, [true; 6]);
+    let mut work = VecDeque::from([start]);
+    let mut visits: HashMap<u64, usize> = HashMap::new();
+    let mut used = [false; 6];
+    let mut max_stack = 0u32;
+    while let Some(addr) = work.pop_front() {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        let seen = visits.entry(addr).or_insert(0);
+        if *seen >= MAX_VISITS {
+            continue;
+        }
+        *seen += 1;
+        let Some(pristine) = incoming.get(&addr).copied() else {
+            continue;
+        };
+        for index in explicit_reads(insn) {
+            if let Some(slot) = sysv_slot(index) {
+                if pristine[slot] {
+                    used[slot] = true;
+                }
+            }
+        }
+        if let Some(n) = arg_slot_read(sites.get(&addr), insn) {
+            max_stack = max_stack.max(n);
+        }
+        let next = after_arg_write(pristine, insn);
+        for succ in successors(insn) {
+            if !reach.contains(&succ) {
+                continue;
+            }
+            let merged = match incoming.get(&succ) {
+                Some(have) => {
+                    let mut out = *have;
+                    for slot in 0..6 {
+                        out[slot] = have[slot] || next[slot];
+                    }
+                    out
+                }
+                None => next,
+            };
+            if incoming.get(&succ) != Some(&merged) {
+                incoming.insert(succ, merged);
+                work.push_back(succ);
+            }
+        }
+    }
+    let mut registers = 0usize;
+    for (slot, seen) in used.iter().copied().enumerate() {
+        if seen {
+            registers = slot + 1;
+        }
+    }
+    let stacked = if max_stack == 0 { 0 } else { 6 + max_stack as usize };
+    registers.max(stacked)
+}
+
+fn after_arg_write(mut pristine: [bool; 6], insn: &Instruction) -> [bool; 6] {
+    if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) || insn.mnemonic() == Mnemonic::Syscall {
+        return [false; 6];
+    }
+    for (index, _) in write_names(insn) {
+        if let Some(slot) = sysv_slot(index) {
+            pristine[slot] = false;
+        }
+    }
+    pristine
+}
+
+fn explicit_reads(insn: &Instruction) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen = [false; GPR_COUNT];
+    let mut push = |reg: Register, out: &mut Vec<usize>| {
+        if let Some(index) = gpr_index(reg) {
+            if !seen[index] {
+                seen[index] = true;
+                out.push(index);
+            }
+        }
+    };
+    for op in 0..insn.op_count() {
+        match insn.op_kind(op) {
+            OpKind::Register if op != 0 || reads_dest(insn) => push(insn.op_register(op), &mut out),
+            OpKind::Memory => {
+                push(insn.memory_base(), &mut out);
+                push(insn.memory_index(), &mut out);
+            }
+            _ => {}
+        }
+    }
+    if insn.is_stack_instruction() {
+        push(Register::RSP, &mut out);
+    }
+    out
+}
+
+/// Highest `ARG.n` this instruction reads, when the stack offset is known.
+fn arg_slot_read(site: Option<&Site>, insn: &Instruction) -> Option<u32> {
+    let site = site?;
+    if insn.mnemonic() == Mnemonic::Lea {
+        return None;
+    }
+    if !memory_is_read(insn) {
+        return None;
+    }
+    let at = site_stack_offset(site, insn)?;
+    let base = slot_base(at);
+    if base >= 8 {
+        Some((base / 8) as u32)
+    } else {
+        None
+    }
+}
+
+fn memory_is_read(insn: &Instruction) -> bool {
+    let mut saw = false;
+    for op in 0..insn.op_count() {
+        if insn.op_kind(op) != OpKind::Memory || insn.is_ip_rel_memory_operand() {
+            continue;
+        }
+        saw = true;
+        if op == 0
+            && matches!(
+                insn.mnemonic(),
+                Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd
+            )
+        {
+            return false;
+        }
+    }
+    saw
+}
+
+fn site_stack_offset(site: &Site, insn: &Instruction) -> Option<i64> {
+    for op in 0..insn.op_count() {
+        if insn.op_kind(op) != OpKind::Memory || insn.is_ip_rel_memory_operand() {
+            continue;
+        }
+        if insn.memory_index() != Register::None {
+            continue;
+        }
+        let base = insn.memory_base();
+        let off = if base == Register::RSP || base == Register::ESP {
+            site.rsp?
+        } else if base == Register::RBP || base == Register::EBP {
+            site.rbp?
+        } else {
+            continue;
+        };
+        let disp = insn.memory_displacement64() as i64;
+        return Some(off.wrapping_add(disp));
+    }
+    None
+}
+
+/// Record predicted stack arguments on calls whose callee takes more than six integers.
+/// Only those caller procedures are walked again, so the register prediction stays cheap.
+pub fn fill_stack_args(
+    bytes: &[u8],
+    base: u64,
+    starts: &[u64],
+    sites: &mut HashMap<u64, Site>,
+    arities: &HashMap<u64, usize>,
+) {
+    let map = decode_map(bytes, base);
+    if map.is_empty() {
+        return;
+    }
+    let end = base.saturating_add(bytes.len() as u64);
+    let procs = procedure_starts(&map, base, end, starts);
+    for (index, start) in procs.iter().copied().enumerate() {
+        let limit = procs.get(index + 1).copied().unwrap_or(end);
+        if !procedure_needs_stack_args(&map, start, limit, arities) {
+            continue;
+        }
+        for (addr, stack_args) in stack_args_in_proc(&map, start, limit) {
+            if let Some(site) = sites.get_mut(&addr) {
+                site.stack_args = stack_args;
+            }
+        }
+    }
+}
+
+fn procedure_needs_stack_args(
+    map: &BTreeMap<u64, Instruction>,
+    start: u64,
+    limit: u64,
+    arities: &HashMap<u64, usize>,
+) -> bool {
+    for addr in reachable(map, start, limit) {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        if !matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            continue;
+        }
+        let target = insn.near_branch_target();
+        if arities.get(&target).copied().unwrap_or(0) > 6 {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StackState {
+    regs: State,
+    stack: BTreeMap<i64, Slot>,
+}
+
+impl StackState {
+    fn entry() -> Self {
+        Self {
+            regs: State::entry(),
+            stack: BTreeMap::new(),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        let regs = self.regs.merge(other.regs);
+        let mut stack = self.stack;
+        let keys: BTreeSet<i64> = stack.keys().chain(other.stack.keys()).copied().collect();
+        for key in keys {
+            let left = stack.get(&key).copied().unwrap_or(Slot::Unknown);
+            let right = other.stack.get(&key).copied().unwrap_or(Slot::Unknown);
+            if left != right {
+                stack.insert(key, Slot::Unknown);
+            }
+        }
+        Self { regs, stack }
+    }
+}
+
+fn stack_args_in_proc(map: &BTreeMap<u64, Instruction>, start: u64, limit: u64) -> Vec<(u64, [Option<Value>; 4])> {
+    let reach = reachable(map, start, limit);
+    if reach.is_empty() {
+        return Vec::new();
+    }
+    let mut incoming: HashMap<u64, StackState> = HashMap::new();
+    incoming.insert(start, StackState::entry());
+    let mut work = VecDeque::from([start]);
+    let mut visits: HashMap<u64, usize> = HashMap::new();
+    while let Some(addr) = work.pop_front() {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        let seen = visits.entry(addr).or_insert(0);
+        if *seen >= MAX_VISITS {
+            continue;
+        }
+        *seen += 1;
+        let Some(state) = incoming.get(&addr).cloned() else {
+            continue;
+        };
+        let next_state = apply_stack(state, insn);
+        for succ in successors(insn) {
+            if !reach.contains(&succ) {
+                continue;
+            }
+            let merged = match incoming.get(&succ) {
+                Some(have) => have.clone().merge(next_state.clone()),
+                None => next_state.clone(),
+            };
+            if incoming.get(&succ) != Some(&merged) {
+                incoming.insert(succ, merged);
+                work.push_back(succ);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for addr in reach {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        if !matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            continue;
+        }
+        let Some(state) = incoming.get(&addr) else {
+            continue;
+        };
+        let mut stack_args = [None; 4];
+        if let Slot::Known(Value::Stack(rsp)) = state.regs.gpr[4] {
+            for (index, slot) in stack_args.iter_mut().enumerate() {
+                let at = slot_base(rsp.wrapping_add((index as i64).wrapping_mul(8)));
+                if let Some(Slot::Known(value)) = state.stack.get(&at).copied() {
+                    *slot = Some(value);
+                }
+            }
+        }
+        out.push((addr, stack_args));
+    }
+    out
+}
+
+fn apply_stack(mut state: StackState, insn: &Instruction) -> StackState {
+    let before = state.regs;
+    if insn.mnemonic() == Mnemonic::Push {
+        let value = pushed_slot(&before, insn);
+        state.regs = apply(before, insn);
+        if let Slot::Known(Value::Stack(off)) = state.regs.gpr[4] {
+            state.stack.insert(slot_base(off), value);
+        }
+        return state;
+    }
+    if insn.mnemonic() == Mnemonic::Pop {
+        if let Slot::Known(Value::Stack(off)) = before.gpr[4] {
+            state.stack.insert(slot_base(off), Slot::Unknown);
+        }
+        state.regs = apply(before, insn);
+        return state;
+    }
+    if insn.mnemonic() == Mnemonic::Mov && insn.op_kind(0) == OpKind::Memory {
+        if let Some(at) = stack_offset(&before, insn) {
+            let value = stored_slot(&before, insn);
+            state.stack.insert(slot_base(at), value);
+        }
+    }
+    state.regs = apply(before, insn);
+    state
+}
+
+fn pushed_slot(state: &State, insn: &Instruction) -> Slot {
+    if insn.op_count() == 0 {
+        return Slot::Unknown;
+    }
+    match insn.op_kind(0) {
+        kind if is_immediate(kind) => Slot::Known(Value::Const(signed_imm(insn, 0) as u64)),
+        OpKind::Register => gpr_index(insn.op_register(0))
+            .map(|index| state.gpr[index])
+            .unwrap_or(Slot::Unknown),
+        _ => Slot::Unknown,
+    }
+}
+
+fn stored_slot(state: &State, insn: &Instruction) -> Slot {
+    if insn.op_count() > 1 && is_immediate(insn.op_kind(1)) {
+        return Slot::Known(Value::Const(insn.immediate(1)));
+    }
+    if insn.op_count() > 1 && insn.op_kind(1) == OpKind::Register {
+        return gpr_index(insn.op_register(1))
+            .map(|index| state.gpr[index])
+            .unwrap_or(Slot::Unknown);
+    }
+    Slot::Unknown
+}
+
+fn stack_offset(state: &State, insn: &Instruction) -> Option<i64> {
+    for op in 0..insn.op_count() {
+        if insn.op_kind(op) != OpKind::Memory || insn.is_ip_rel_memory_operand() {
+            continue;
+        }
+        if insn.memory_index() != Register::None {
+            continue;
+        }
+        let Some(index) = gpr_index(insn.memory_base()) else {
+            continue;
+        };
+        let Slot::Known(Value::Stack(off)) = state.gpr[index] else {
+            continue;
+        };
+        let disp = insn.memory_displacement64() as i64;
+        return Some(off.wrapping_add(disp));
+    }
+    None
+}
+
 fn is_immediate(kind: OpKind) -> bool {
     matches!(
         kind,
@@ -1047,5 +1448,59 @@ mod tests {
         let call = found.get(&0x1008).expect("call");
         assert_eq!(call.args[0], Some(Value::Stack(-0x28)));
         assert_eq!(show_value(Value::Stack(-0x28)), "rsp-0x28 LOCAL.4");
+    }
+
+    #[test]
+    fn push_records_the_stack_argument_at_the_call() {
+        // push 7; mov edi, 1; call helper; ret; helper: ret
+        let code = [0x6a, 0x07, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3];
+        let mut found = predict(&code, 0x1000, &[]);
+        let mut guessed = guess_arities(&code, 0x1000, &[], &found);
+        guessed.insert(0x100d, 7);
+        fill_stack_args(&code, 0x1000, &[], &mut found, &guessed);
+        let call = found.get(&0x1007).expect("call");
+        assert_eq!(call.args[0], Some(Value::Const(1)));
+        assert_eq!(call.stack_args[0], Some(Value::Const(7)));
+    }
+
+    #[test]
+    fn spilled_registers_and_a_stack_read_guess_seven_arguments() {
+        // caller at 0x1000: call callee; ret
+        // callee at 0x1006: push rbp; mov rbp, rsp;
+        //   mov [rbp-8], rdi; mov [rbp-10], rsi; mov [rbp-18], rdx;
+        //   mov [rbp-20], rcx; mov [rbp-28], r8; mov [rbp-30], r9;
+        //   mov rax, [rbp+10]; ret
+        let mut code = vec![0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        code.extend_from_slice(&[
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x89, 0x75, 0xf0, 0x48, 0x89, 0x55, 0xe8,
+            0x48, 0x89, 0x4d, 0xe0, 0x4c, 0x89, 0x45, 0xd8, 0x4c, 0x89, 0x4d, 0xd0, 0x48, 0x8b, 0x45, 0x10,
+            0xc3,
+        ]);
+        let found = predict(&code, 0x1000, &[0x1006]);
+        let guessed = guess_arities(&code, 0x1000, &[0x1006], &found);
+        assert_eq!(guessed.get(&0x1006).copied(), Some(7));
+        let spill = found.get(&0x100a).expect("spill");
+        assert!(spill.note.contains("LOCAL.1"), "{}", spill.note);
+        assert!(!spill.note.contains("ARG."), "{}", spill.note);
+        let arg = found.get(&0x1022).expect("stack arg");
+        assert!(arg.note.contains("ARG.1"), "{}", arg.note);
+    }
+
+    #[test]
+    fn a_spilled_first_argument_guesses_one() {
+        // push rbp; mov rbp, rsp; mov [rbp-8], rdi; ret
+        let code = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0xc3];
+        let found = predict(&code, 0x1000, &[]);
+        let guessed = guess_arities(&code, 0x1000, &[], &found);
+        assert_eq!(guessed.get(&0x1000).copied(), Some(1));
+    }
+
+    #[test]
+    fn a_procedure_that_reads_no_argument_guesses_zero() {
+        // push rbp; mov rbp, rsp; xor eax, eax; pop rbp; ret
+        let code = [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+        let found = predict(&code, 0x1000, &[]);
+        let guessed = guess_arities(&code, 0x1000, &[], &found);
+        assert_eq!(guessed.get(&0x1000).copied(), Some(0));
     }
 }

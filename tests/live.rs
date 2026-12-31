@@ -6043,3 +6043,121 @@ fn stack_vars_name_locals_args_and_retaddr() {
     assert_eq!(dbg.eval("ARG.1").expect("ARG.1"), rsp7 + 8);
     assert_eq!(dbg.eval("LOCAL.1").expect("take7 LOCAL.1"), rsp7 - 0x10);
 }
+
+fn take7_call_comment(dbg: &Debugger, pass: u64) -> String {
+    let rows = dbg.disasm(pass, 24).expect("pass7 rows");
+    rows.into_iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("take7"))
+        .unwrap_or_else(|| panic!("take7 call missing"))
+        .comment
+}
+
+fn assert_seven_guessed_args(comment: &str) {
+    for piece in [
+        "take7(",
+        "rdi=0x1",
+        "rsi=0x2",
+        "rdx=0x3",
+        "rcx=0x4",
+        "r8=0x5",
+        "r9=0x6",
+        "[rsp]=0x7",
+    ] {
+        assert!(comment.contains(piece), "guessed take7 call missing {piece}: {comment}");
+    }
+}
+
+#[test]
+fn guessed_argument_counts_fill_unknown_calls() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let pass = dbg.symbol("pass7").expect("pass7");
+    assert_seven_guessed_args(&take7_call_comment(&dbg, pass));
+
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let parent = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("parent"))
+        .expect("parent call");
+    assert!(
+        parent.comment.contains("parent(rdi=0x1)") || parent.comment.contains("parent(rdi=1)"),
+        "one-register guess missing: {:?}",
+        parent.comment
+    );
+    assert!(
+        !parent.comment.contains("rsi="),
+        "parent guess showed a second argument: {:?}",
+        parent.comment
+    );
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_rows = dbg.disasm(clock, 20).expect("take_clock rows");
+    let clock_call = clock_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("clock_gettime"))
+        .expect("clock_gettime call");
+    assert!(
+        clock_call.comment.contains("CLOCK_MONOTONIC"),
+        "known clock id missing: {:?}",
+        clock_call.comment
+    );
+    assert!(
+        clock_call.comment.contains("rsp-0x28") && clock_call.comment.contains("LOCAL.4"),
+        "known stack name missing: {:?}",
+        clock_call.comment
+    );
+
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    let load_rows = dbg.disasm(load, 16).expect("load_extra rows");
+    let dlopen = load_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("dlopen"))
+        .expect("dlopen call");
+    assert!(dlopen.comment.contains("libm.so.6"), "{:?}", dlopen.comment);
+    assert!(dlopen.comment.contains("RTLD_NOW"), "{:?}", dlopen.comment);
+
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+
+    let usleep = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    dbg.command(&format!("bp {:x}", usleep.addr)).expect("bp usleep");
+    dbg.begin(Resume::Continue).expect("continue to usleep");
+    let at_usleep = dbg.wait().expect("usleep stop");
+    assert_eq!(at_usleep.rip, usleep.addr);
+    let live = dbg.disasm(usleep.addr, 1).expect("live usleep").remove(0);
+    assert!(live.comment.contains("usleep(usec=0x4e20)"), "{:?}", live.comment);
+    let explained = dbg.command("explain").expect("explain");
+    assert!(explained.contains("usleep(usec=0x4e20)"), "{explained}");
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-guess-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    let stripped_pass = stripped_dbg.symbol("pass7").expect("stripped pass7");
+    assert_seven_guessed_args(&take7_call_comment(&stripped_dbg, stripped_pass));
+    let _ = std::fs::remove_file(&stripped);
+}

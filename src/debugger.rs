@@ -356,6 +356,8 @@ struct Inner {
     loops: Vec<disasm::FoundLoop>,
     /// General-register predictions found by `analyze` or `predict`. Cleared when the process changes.
     preds: HashMap<u64, crate::predict::Site>,
+    /// Guessed integer argument counts for unknown callees, keyed by procedure start.
+    arities: HashMap<u64, usize>,
     /// Set after a full prediction scan, including a scan that found nothing.
     preds_ready: bool,
     /// Executable mapping starts already walked for listing predictions.
@@ -1368,7 +1370,9 @@ impl Debugger {
     pub fn predict_text(&self) -> Result<String> {
         let mut inner = self.inner.borrow_mut();
         inner.refresh()?;
-        inner.preds = inner.scan_preds();
+        let (preds, arities) = inner.scan_preds();
+        inner.preds = preds;
+        inner.arities = arities;
         inner.preds_ready = true;
         inner.pred_maps = inner.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
         Ok(inner.predict_text())
@@ -1876,6 +1880,7 @@ impl Inner {
             cascades: Vec::new(),
             loops: Vec::new(),
             preds: HashMap::new(),
+            arities: HashMap::new(),
             preds_ready: false,
             pred_maps: HashSet::new(),
             last_listed: None,
@@ -2127,6 +2132,7 @@ impl Inner {
         self.cascades.clear();
         self.loops.clear();
         self.preds.clear();
+        self.arities.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.hits.clear();
@@ -2271,6 +2277,7 @@ impl Inner {
         self.cascades.clear();
         self.loops.clear();
         self.preds.clear();
+        self.arities.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.bookmarks.clear();
@@ -2307,6 +2314,7 @@ impl Inner {
         }
         self.maps = maps;
         self.preds.clear();
+        self.arities.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.modules = symbols::modules_from_maps(&self.maps);
@@ -6433,6 +6441,7 @@ impl Inner {
     /// Comment for a call. At the stopped instruction a known prototype shows
     /// live argument values. Elsewhere a known prototype uses the predicted
     /// argument registers when every named argument is predicted.
+    /// A call with no known prototype shows a guessed argument count.
     fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool, pred: Option<&crate::predict::Site>) -> String {
         let sym = self.call_symbol(insn);
         if sym.is_empty() {
@@ -6445,7 +6454,67 @@ impl Inner {
         } else if let Some(text) = self.predicted_prototype(&sym, pred) {
             return text;
         }
-        crate::apilib::prototype(&sym).map(|p| p.to_string()).unwrap_or(sym)
+        if let Some(proto) = crate::apilib::prototype(&sym) {
+            return proto.to_string();
+        }
+        self.guessed_call(insn, &sym, pred, stopped_here).unwrap_or(sym)
+    }
+
+    /// Guessed call for a target with no known prototype.
+    /// Register arguments use the predicted SysV registers. A count past six
+    /// also shows the predicted stack argument. A SysV register is not `ARG.n`.
+    fn guessed_call(
+        &self,
+        insn: &disasm::Decoded,
+        name: &str,
+        pred: Option<&crate::predict::Site>,
+        stopped_here: bool,
+    ) -> Option<String> {
+        let target = self.resolved_call_target(insn)?;
+        if self.plt_symbol(target).is_some() {
+            return None;
+        }
+        let count = self.arities.get(&target).copied().unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut parts = Vec::new();
+        for index in 0..count.min(10) {
+            if index < 6 {
+                let reg = NAMES[index];
+                if let Some(value) = pred.and_then(|site| site.args[index]) {
+                    parts.push(format!("{reg}={}", crate::predict::show_value(value)));
+                } else if stopped_here {
+                    if let Some(value) = self.sysv_arg(index) {
+                        parts.push(format!("{reg}={value:#x}"));
+                    } else {
+                        parts.push(reg.to_string());
+                    }
+                } else {
+                    parts.push(reg.to_string());
+                }
+            } else {
+                let stack = index - 6;
+                let label = if stack == 0 {
+                    "[rsp]".to_string()
+                } else {
+                    format!("[rsp+{:#x}]", stack * 8)
+                };
+                if let Some(value) = pred.and_then(|site| site.stack_args[stack]) {
+                    parts.push(format!("{label}={}", crate::predict::show_value(value)));
+                } else if stopped_here {
+                    if let Some(value) = self.sysv_arg(index) {
+                        parts.push(format!("{label}={value:#x}"));
+                    } else {
+                        parts.push(label);
+                    }
+                } else {
+                    parts.push(label);
+                }
+            }
+        }
+        Some(format!("{name}({})", parts.join(", ")))
     }
 
     fn call_symbol(&self, insn: &disasm::Decoded) -> String {
@@ -6843,7 +6912,7 @@ impl Inner {
         // still shows its operands, and not the registers of a different stop.
         if ip == regs.rip {
             if let Some(insn) = insn.as_ref().filter(|insn| insn.flow == Flow::Call) {
-                let note = self.call_note(insn, true, None);
+                let note = self.call_note(insn, true, self.preds.get(&ip));
                 if !note.is_empty() {
                     let rest = text.split_once('\n').map(|(_, rest)| rest.to_string());
                     text = format!("calls {note}");
@@ -6856,7 +6925,7 @@ impl Inner {
                     .resolved_call_target(insn)
                     .map(|target| self.call_name(target))
                     .is_some_and(|name| crate::apilib::prototype(&name).is_some());
-                if !named {
+                if !named && !note.contains('(') {
                     if let Some(args) = self.call_arg_text() {
                         text = append_call_args(&text, &args);
                     }
@@ -6917,8 +6986,15 @@ impl Inner {
         }
         let pc = target.wrapping_sub(module.bias);
         let Ok(data) = std::fs::read(&module.name) else { return 0 };
-        let Ok(obj) = object::File::parse(&*data) else { return 0 };
-        dwarf_arity(&obj, pc)
+        let Ok(obj) = object::File::parse(&*data) else {
+            return self.arities.get(&target).copied().unwrap_or(0);
+        };
+        let dwarf = dwarf_arity(&obj, pc);
+        if dwarf > 0 {
+            dwarf
+        } else {
+            self.arities.get(&target).copied().unwrap_or(0)
+        }
     }
 
     fn has_location_list(&self, func: &str, var: &str) -> Result<bool> {
@@ -7953,27 +8029,36 @@ impl Inner {
         if !self.pred_maps.insert(region.start) {
             return;
         }
-        for (site_addr, site) in self.scan_preds_in(&region) {
+        let (sites, arities) = self.scan_preds_in(&region);
+        for (site_addr, site) in sites {
             self.preds.insert(site_addr, site);
         }
+        for (start, count) in arities {
+            self.arities.insert(start, count);
+        }
     }
 
-    fn scan_preds(&self) -> HashMap<u64, crate::predict::Site> {
+    fn scan_preds(&self) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>) {
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut found = HashMap::new();
+        let mut arities = HashMap::new();
         for region in &regions {
-            for (addr, site) in self.scan_preds_in(region) {
+            let (sites, guessed) = self.scan_preds_in(region);
+            for (addr, site) in sites {
                 found.insert(addr, site);
             }
+            for (start, count) in guessed {
+                arities.insert(start, count);
+            }
         }
-        found
+        (found, arities)
     }
 
-    fn scan_preds_in(&self, region: &Region) -> HashMap<u64, crate::predict::Site> {
+    fn scan_preds_in(&self, region: &Region) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>) {
         let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
         let mut buf = self.read_mapping_bytes(region.start, len);
         if buf.is_empty() {
-            return HashMap::new();
+            return (HashMap::new(), HashMap::new());
         }
         for bp in &self.bps {
             if bp.kind == Kind::Soft && bp.armed && region.contains(bp.addr) {
@@ -7984,7 +8069,13 @@ impl Inner {
             }
         }
         let starts = self.procedure_starts_in(region);
-        crate::predict::predict(&buf, region.start, &starts)
+        let mut sites = crate::predict::predict(&buf, region.start, &starts);
+        if !program_code(region) {
+            return (sites, HashMap::new());
+        }
+        let arities = crate::predict::guess_arities(&buf, region.start, &starts, &sites);
+        crate::predict::fill_stack_args(&buf, region.start, &starts, &mut sites, &arities);
+        (sites, arities)
     }
 
     fn predict_text(&self) -> String {
@@ -8315,6 +8406,7 @@ impl Inner {
         self.cascades.clear();
         self.loops.clear();
         self.preds.clear();
+        self.arities.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         for region in &regions {
@@ -8395,7 +8487,9 @@ impl Inner {
         self.loops.sort_by_key(|item| item.start);
         self.loops.dedup_by_key(|item| item.start);
         let loop_count = self.loops.len();
-        self.preds = self.scan_preds();
+        let (preds, arities) = self.scan_preds();
+        self.preds = preds;
+        self.arities = arities;
         self.preds_ready = true;
         self.pred_maps = self.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
         let pred_count = self.preds.values().filter(|site| !site.note.is_empty()).count();
@@ -8831,6 +8925,7 @@ impl Inner {
         self.cascades.clear();
         self.loops.clear();
         self.preds.clear();
+        self.arities.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.watches.clear();
@@ -10194,6 +10289,12 @@ fn live_reg(regs: &RegSet, name: &str) -> Option<u64> {
     } else {
         Some(value & mask)
     }
+}
+
+/// Guess argument counts in the program image. Shared libraries keep known prototypes.
+fn program_code(region: &Region) -> bool {
+    let path = region.path.as_str();
+    !path.is_empty() && !path.starts_with('[') && !path.contains(".so") && !path.contains("ld-linux")
 }
 
 fn append_call_args(text: &str, args: &str) -> String {
