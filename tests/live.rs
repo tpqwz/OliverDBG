@@ -7655,12 +7655,20 @@ fn mnemonic_classes_match_jcc_setcc_and_cmovcc() {
     for line in setcc.lines().filter(|line| !line.is_empty()) {
         assert!(is_setcc_mnem(&insn_mnem(line)), "findasm setcc listed {line}");
     }
+    assert!(
+        setcc.lines().any(|line| findasm_dest(line).contains('[')),
+        "findasm setcc missed a memory destination:\n{setcc}"
+    );
 
     let setcc_r8 = dbg.command("findasm setcc R8").expect("findasm setcc R8");
     assert!(!setcc_r8.starts_with("no instruction"), "{setcc_r8}");
     for line in setcc_r8.lines().filter(|line| !line.is_empty()) {
         assert!(is_setcc_mnem(&insn_mnem(line)), "findasm setcc R8 listed {line}");
         let dest = findasm_dest(line);
+        assert!(
+            !dest.contains('['),
+            "findasm setcc R8 listed a memory destination: {line}"
+        );
         assert!(
             matches!(
                 dest.as_str(),

@@ -10234,8 +10234,8 @@ fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
     // `mov R32` names the destination. A single class token matches that first operand.
     if imprecise && query_ops.len() == 1 && hay_ops.len() != 1 {
         let matched = operand_match(query_ops[0], hay_ops[0], binds);
-        // `r8` is also a register name. Keep the old substring hits for that spelling.
-        return matched || (query_ops[0] == "r8" && hay.contains("r8"));
+        // `r8` is also a register name. Match that destination spelling, not a later operand.
+        return matched || (query_ops[0] == "r8" && hay_ops[0] == "r8");
     }
     if query_ops.len() != hay_ops.len() {
         return false;
@@ -10330,7 +10330,9 @@ fn operand_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
         return is_const_operand(have);
     }
     if let Some(bits) = reg_class(want) {
-        return bare_reg_class(have, bits) || (want == "r8" && register_tokens(have).iter().any(|reg| reg == "r8"));
+        // `R8` is the 8-bit class. The register named `r8` still matches that spelling,
+        // but a memory operand that only uses `r8` in the address is not an 8-bit destination.
+        return bare_reg_class(have, bits) || (want == "r8" && have.trim() == "r8");
     }
     if let Some((which, bits)) = depending_reg(want) {
         return bind_bare_dep(binds, which, bits, have);
@@ -11914,7 +11916,12 @@ mod layout_tests {
         assert!(!asm_match("jne short 00001012h", "je"));
         assert!(asm_match("sete al", "setcc"));
         assert!(asm_match("setne al", "setcc r8"));
+        assert!(asm_match("sete r8b", "setcc r8"));
+        assert!(asm_match("sete [r8+rdx+1ch]", "setcc"));
+        assert!(!asm_match("sete [r8+rdx+1ch]", "setcc r8"));
         assert!(!asm_match("setne [rax]", "setcc r8"));
+        assert!(asm_match("mov r8,rax", "mov r8"));
+        assert!(!asm_match("mov rax,[r8+10h]", "mov r8"));
         assert!(asm_match("sete al", "sete"));
         assert!(!asm_match("setne al", "sete"));
         assert!(asm_match("cmove eax,ebx", "cmovcc"));
