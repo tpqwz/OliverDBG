@@ -334,6 +334,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             Ok(format!("comment at {addr:#x}"))
         }
         "comments" => Ok(dbg.comments_text(&after_words(line, 1))),
+        "prototype" => dbg.prototype_command(&after_words(line, 1)),
         "switches" => dbg.switches_text(&after_words(line, 1)),
         "cascades" => dbg.cascades_text(&after_words(line, 1)),
         "loops" => dbg.loops_text(&after_words(line, 1)),
@@ -743,7 +744,7 @@ const COMMANDS: &[&str] = &[
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "source", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
-    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment", "comments",
+    "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment", "comments", "prototype",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
@@ -1902,6 +1903,7 @@ switches [text]            list jump tables. text keeps a name, jump, or case th
 cascades [text]            list cascaded comparisons. text keeps a name, value, or case that contains it. a click follows the first compare
 loops [text]               list loops. text keeps a name, end, depth, or variable that contains it. a click follows the loop start
 predict                    walk procedures and store predicted general-register values. stack slots are RETADDR, LOCAL.n, and ARG.n. an unknown call shows a guessed argument count, a readable C string on a constant address, and a printf-like format with the later arguments decoded from it
+prototype [name|name(args)]  record a user prototype in the same form as a known call. that name then fills the named arguments. a name alone shows it. no argument lists them. name - removes one
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
@@ -1973,6 +1975,7 @@ mod tests {
         assert!(help.contains("cascades [text]"));
         assert!(help.contains("loops [text]"));
         assert!(help.contains("predict"));
+        assert!(help.contains("prototype [name|name(args)]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -1986,6 +1989,7 @@ mod tests {
     fn complete_returns_one_name_or_lists_matches() {
         assert_eq!(complete("profi"), "profile");
         assert_eq!(complete("comment"), "comment");
+        assert_eq!(complete("prototype"), "prototype");
         assert_eq!(complete_field("profi").as_deref(), Some("profile"));
         assert_eq!(complete_field("comment").as_deref(), Some("comment"));
         assert!(complete_field("b").is_none());
@@ -2097,5 +2101,19 @@ mod tests {
         let dbg = Debugger::new();
         let err = execute(&dbg, "predict").unwrap_err();
         assert!(err.to_string().contains("no process"), "{err}");
+    }
+
+    #[test]
+    fn prototype_records_a_user_description() {
+        let dbg = Debugger::new();
+        assert_eq!(execute(&dbg, "prototype").unwrap(), "no prototypes");
+        assert_eq!(execute(&dbg, "prototype show_text(s)").unwrap(), "show_text(s)");
+        assert_eq!(execute(&dbg, "prototype show_text").unwrap(), "show_text(s)");
+        assert_eq!(execute(&dbg, "prototype").unwrap(), "show_text(s)");
+        assert_eq!(execute(&dbg, "prototype puts").unwrap(), "puts(s)");
+        assert_eq!(execute(&dbg, "prototype show_text -").unwrap(), "removed prototype show_text");
+        assert_eq!(execute(&dbg, "prototype").unwrap(), "no prototypes");
+        let err = execute(&dbg, "prototype show_text").unwrap();
+        assert_eq!(err, "no prototype show_text");
     }
 }
