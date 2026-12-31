@@ -358,6 +358,8 @@ struct Inner {
     preds: HashMap<u64, crate::predict::Site>,
     /// Guessed integer argument counts for unknown callees, keyed by procedure start.
     arities: HashMap<u64, usize>,
+    /// Unknown callees that pass one argument as a printf-family format. The value is that argument index.
+    formats: HashMap<u64, usize>,
     /// Set after a full prediction scan, including a scan that found nothing.
     preds_ready: bool,
     /// Executable mapping starts already walked for listing predictions.
@@ -1370,9 +1372,10 @@ impl Debugger {
     pub fn predict_text(&self) -> Result<String> {
         let mut inner = self.inner.borrow_mut();
         inner.refresh()?;
-        let (preds, arities) = inner.scan_preds();
+        let (preds, arities, formats) = inner.scan_preds();
         inner.preds = preds;
         inner.arities = arities;
+        inner.formats = formats;
         inner.preds_ready = true;
         inner.pred_maps = inner.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
         Ok(inner.predict_text())
@@ -1881,6 +1884,7 @@ impl Inner {
             loops: Vec::new(),
             preds: HashMap::new(),
             arities: HashMap::new(),
+            formats: HashMap::new(),
             preds_ready: false,
             pred_maps: HashSet::new(),
             last_listed: None,
@@ -2133,6 +2137,7 @@ impl Inner {
         self.loops.clear();
         self.preds.clear();
         self.arities.clear();
+        self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.hits.clear();
@@ -2278,6 +2283,7 @@ impl Inner {
         self.loops.clear();
         self.preds.clear();
         self.arities.clear();
+        self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.bookmarks.clear();
@@ -2315,6 +2321,7 @@ impl Inner {
         self.maps = maps;
         self.preds.clear();
         self.arities.clear();
+        self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.modules = symbols::modules_from_maps(&self.maps);
@@ -6479,42 +6486,106 @@ impl Inner {
             return None;
         }
         const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
-        let mut parts = Vec::new();
+        let mut args = Vec::new();
         for index in 0..count.min(10) {
-            if index < 6 {
-                let reg = NAMES[index];
-                if let Some(value) = pred.and_then(|site| site.args[index]) {
-                    parts.push(format!("{reg}={}", crate::predict::show_value(value)));
-                } else if stopped_here {
-                    if let Some(value) = self.sysv_arg(index) {
-                        parts.push(format!("{reg}={value:#x}"));
-                    } else {
-                        parts.push(reg.to_string());
-                    }
-                } else {
-                    parts.push(reg.to_string());
-                }
+            let label = if index < 6 {
+                NAMES[index].to_string()
             } else {
                 let stack = index - 6;
-                let label = if stack == 0 {
+                if stack == 0 {
                     "[rsp]".to_string()
                 } else {
                     format!("[rsp+{:#x}]", stack * 8)
-                };
-                if let Some(value) = pred.and_then(|site| site.stack_args[stack]) {
-                    parts.push(format!("{label}={}", crate::predict::show_value(value)));
-                } else if stopped_here {
-                    if let Some(value) = self.sysv_arg(index) {
-                        parts.push(format!("{label}={value:#x}"));
-                    } else {
-                        parts.push(label);
-                    }
-                } else {
-                    parts.push(label);
                 }
-            }
+            };
+            let predicted = if index < 6 {
+                pred.and_then(|site| site.args[index])
+            } else {
+                pred.and_then(|site| site.stack_args[index - 6])
+            };
+            let live = if stopped_here { self.sysv_arg(index) } else { None };
+            let shown = if let Some(value) = predicted {
+                Some(crate::predict::show_value(value))
+            } else {
+                live.map(|value| format!("{value:#x}"))
+            };
+            let addr = match predicted {
+                Some(crate::predict::Value::Const(n)) => Some(n),
+                _ => live,
+            };
+            args.push((label, shown, addr));
+        }
+        let format_at = self.formats.get(&target).copied();
+        let conversions = format_at.and_then(|slot| {
+            let addr = args.get(slot).and_then(|(_, _, addr)| *addr)?;
+            let text = self.preview_cstr(addr)?;
+            Some(crate::apilib::integer_conversions(&text))
+        });
+        let mut parts = Vec::new();
+        for (index, (label, shown, addr)) in args.into_iter().enumerate() {
+            let conv = conversions.as_ref().and_then(|list| {
+                let slot = format_at?;
+                if index <= slot {
+                    None
+                } else {
+                    list.get(index - slot - 1).copied()
+                }
+            });
+            parts.push(self.show_guessed_arg(&label, shown.as_deref(), addr, conv, format_at == Some(index)));
         }
         Some(format!("{name}({})", parts.join(", ")))
+    }
+
+    /// One guessed argument. A constant address that reads as a C string is
+    /// previewed the same way a known string argument is. A printf-like callee
+    /// also decodes later arguments from the conversions in that format.
+    fn show_guessed_arg(
+        &self,
+        label: &str,
+        shown: Option<&str>,
+        addr: Option<u64>,
+        conv: Option<crate::apilib::Convert>,
+        format: bool,
+    ) -> String {
+        let mut part = match shown {
+            Some(value) => format!("{label}={value}"),
+            None => label.to_string(),
+        };
+        let Some(value) = addr else {
+            return part;
+        };
+        if format || conv == Some(crate::apilib::Convert::Str) || conv.is_none() {
+            if let Some(text) = self.preview_cstr(value) {
+                part.push_str(&format!(" \"{text}\""));
+            }
+        }
+        match conv {
+            Some(crate::apilib::Convert::Signed) => {
+                part.push_str(&format!(" {}", value as i64));
+            }
+            Some(crate::apilib::Convert::Unsigned) => {
+                part.push_str(&format!(" {value}"));
+            }
+            Some(crate::apilib::Convert::Octal) => {
+                part.push_str(&format!(" {value:o}"));
+            }
+            Some(crate::apilib::Convert::Char) => {
+                if let Some(ch) = char::from_u32(value as u32) {
+                    if !ch.is_control() {
+                        part.push_str(&format!(" '{ch}'"));
+                    }
+                }
+            }
+            Some(crate::apilib::Convert::Ptr | crate::apilib::Convert::Store) => {
+                let name = self.name_of(value);
+                if !name.is_empty() {
+                    part.push(' ');
+                    part.push_str(&name);
+                }
+            }
+            _ => {}
+        }
+        part
     }
 
     fn call_symbol(&self, insn: &disasm::Decoded) -> String {
@@ -8029,36 +8100,46 @@ impl Inner {
         if !self.pred_maps.insert(region.start) {
             return;
         }
-        let (sites, arities) = self.scan_preds_in(&region);
+        let (sites, arities, formats) = self.scan_preds_in(&region);
         for (site_addr, site) in sites {
             self.preds.insert(site_addr, site);
         }
         for (start, count) in arities {
             self.arities.insert(start, count);
         }
+        for (start, slot) in formats {
+            self.formats.insert(start, slot);
+        }
     }
 
-    fn scan_preds(&self) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>) {
+    fn scan_preds(&self) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>, HashMap<u64, usize>) {
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut found = HashMap::new();
         let mut arities = HashMap::new();
+        let mut formats = HashMap::new();
         for region in &regions {
-            let (sites, guessed) = self.scan_preds_in(region);
+            let (sites, guessed, named) = self.scan_preds_in(region);
             for (addr, site) in sites {
                 found.insert(addr, site);
             }
             for (start, count) in guessed {
                 arities.insert(start, count);
             }
+            for (start, slot) in named {
+                formats.insert(start, slot);
+            }
         }
-        (found, arities)
+        (found, arities, formats)
     }
 
-    fn scan_preds_in(&self, region: &Region) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>) {
+    fn scan_preds_in(
+        &self,
+        region: &Region,
+    ) -> (HashMap<u64, crate::predict::Site>, HashMap<u64, usize>, HashMap<u64, usize>) {
         let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
         let mut buf = self.read_mapping_bytes(region.start, len);
         if buf.is_empty() {
-            return (HashMap::new(), HashMap::new());
+            return (HashMap::new(), HashMap::new(), HashMap::new());
         }
         for bp in &self.bps {
             if bp.kind == Kind::Soft && bp.armed && region.contains(bp.addr) {
@@ -8071,11 +8152,17 @@ impl Inner {
         let starts = self.procedure_starts_in(region);
         let mut sites = crate::predict::predict(&buf, region.start, &starts);
         if !program_code(region) {
-            return (sites, HashMap::new());
+            return (sites, HashMap::new(), HashMap::new());
         }
         let arities = crate::predict::guess_arities(&buf, region.start, &starts, &sites);
         crate::predict::fill_stack_args(&buf, region.start, &starts, &mut sites, &arities);
-        (sites, arities)
+        let formats = crate::predict::guess_formats(&buf, region.start, &starts, &sites, |addr| {
+            self.plt_symbol(addr).or_else(|| {
+                let name = self.name_of(addr);
+                (!name.is_empty()).then_some(name)
+            })
+        });
+        (sites, arities, formats)
     }
 
     fn predict_text(&self) -> String {
@@ -8407,6 +8494,7 @@ impl Inner {
         self.loops.clear();
         self.preds.clear();
         self.arities.clear();
+        self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         for region in &regions {
@@ -8487,9 +8575,10 @@ impl Inner {
         self.loops.sort_by_key(|item| item.start);
         self.loops.dedup_by_key(|item| item.start);
         let loop_count = self.loops.len();
-        let (preds, arities) = self.scan_preds();
+        let (preds, arities, formats) = self.scan_preds();
         self.preds = preds;
         self.arities = arities;
+        self.formats = formats;
         self.preds_ready = true;
         self.pred_maps = self.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
         let pred_count = self.preds.values().filter(|site| !site.note.is_empty()).count();
@@ -8926,6 +9015,7 @@ impl Inner {
         self.loops.clear();
         self.preds.clear();
         self.arities.clear();
+        self.formats.clear();
         self.preds_ready = false;
         self.pred_maps.clear();
         self.watches.clear();

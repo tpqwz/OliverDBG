@@ -1901,7 +1901,7 @@ comments [text]            list every user comment. text keeps a name or comment
 switches [text]            list jump tables. text keeps a name, jump, or case that contains it. a click follows the jump
 cascades [text]            list cascaded comparisons. text keeps a name, value, or case that contains it. a click follows the first compare
 loops [text]               list loops. text keeps a name, end, depth, or variable that contains it. a click follows the loop start
-predict                    walk procedures and store predicted general-register values. stack slots are RETADDR, LOCAL.n, and ARG.n. an unknown call shows a guessed argument count
+predict                    walk procedures and store predicted general-register values. stack slots are RETADDR, LOCAL.n, and ARG.n. an unknown call shows a guessed argument count, a readable C string on a constant address, and a printf-like format with the later arguments decoded from it
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)

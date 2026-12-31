@@ -6161,3 +6161,78 @@ fn guessed_argument_counts_fill_unknown_calls() {
     assert_seven_guessed_args(&take7_call_comment(&stripped_dbg, stripped_pass));
     let _ = std::fs::remove_file(&stripped);
 }
+
+fn call_comment_named(dbg: &Debugger, start: u64, name: &str) -> String {
+    let rows = dbg.disasm(start, 24).expect("call rows");
+    rows.into_iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains(name))
+        .unwrap_or_else(|| panic!("{name} call missing"))
+        .comment
+}
+
+#[test]
+fn guessed_argument_meaning_previews_strings_and_formats() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let pass_string = dbg.symbol("pass_string").expect("pass_string");
+    let shown = call_comment_named(&dbg, pass_string, "show_text");
+    assert!(shown.contains("show_text("), "{shown}");
+    assert!(shown.contains("oliverdbg-guess-string"), "{shown}");
+
+    let pass_log = dbg.symbol("pass_log").expect("pass_log");
+    let logged = call_comment_named(&dbg, pass_log, "log_like");
+    assert!(logged.contains("log_like("), "{logged}");
+    assert!(logged.contains("count %d"), "{logged}");
+    assert!(
+        logged.contains("rsi=0x3") && logged.contains(" 3"),
+        "converted %d argument missing: {logged}"
+    );
+
+    let say = dbg.symbol("say").expect("say");
+    let puts = call_comment_named(&dbg, say, "puts");
+    assert!(puts.contains("oliverdbg-guess-string"), "{puts}");
+
+    let pass = dbg.symbol("pass7").expect("pass7");
+    assert_seven_guessed_args(&take7_call_comment(&dbg, pass));
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_call = call_comment_named(&dbg, clock, "clock_gettime");
+    assert!(clock_call.contains("CLOCK_MONOTONIC"), "{clock_call}");
+    assert!(clock_call.contains("LOCAL.4"), "{clock_call}");
+
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(nap_listing.contains("usleep(usec=0x1234)"), "{nap_listing}");
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-meaning-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    let stripped_pass = stripped_dbg.symbol("pass_string").expect("stripped pass_string");
+    let stripped_shown = call_comment_named(&stripped_dbg, stripped_pass, "show_text");
+    assert!(
+        stripped_shown.contains("oliverdbg-guess-string"),
+        "stripped guess missing the string: {stripped_shown}"
+    );
+    let stripped_say = stripped_dbg.symbol("say").expect("stripped say");
+    let stripped_puts = call_comment_named(&stripped_dbg, stripped_say, "puts");
+    assert!(stripped_puts.contains("oliverdbg-guess-string"), "{stripped_puts}");
+    let _ = std::fs::remove_file(&stripped);
+}
