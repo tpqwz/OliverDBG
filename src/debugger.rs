@@ -378,7 +378,7 @@ struct Inner {
     dec_cache: HashMap<String, (u64, String)>,
     last_dec: String,
     last_graph: String,
-    strings: Vec<(u64, String)>,
+    strings: Vec<FoundString>,
     funcs: HashSet<u64>,
     proven: HashMap<u64, u8>,
     exec_hits: HashMap<u64, u32>,
@@ -1072,7 +1072,12 @@ impl Debugger {
         caps
     }
     pub fn strings(&self) -> Vec<(u64, String)> {
-        self.inner.borrow().strings.clone()
+        self.inner
+            .borrow()
+            .strings
+            .iter()
+            .map(|item| (item.addr, item.text.clone()))
+            .collect()
     }
 
     pub fn names(&self, filter: &str) -> Vec<NameInfo> {
@@ -7489,19 +7494,25 @@ impl Inner {
     /// Strings that a recorded reference lands on. Program strings come first
     /// so a short listing still shows the launched binary.
     fn referenced_string_lines(&self) -> Vec<String> {
-        let mut rows: Vec<(bool, u64, &str)> = Vec::new();
-        for (addr, text) in &self.strings {
-            if !self.string_is_referenced(*addr, text.len()) {
+        let mut rows: Vec<(bool, u64, bool, &str)> = Vec::new();
+        for item in &self.strings {
+            if !self.string_is_referenced(item.addr, item.bytes) {
                 continue;
             }
-            rows.push((self.in_program(*addr), *addr, text.as_str()));
+            rows.push((self.in_program(item.addr), item.addr, item.wide, item.text.as_str()));
         }
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let extra = rows.len().saturating_sub(200);
         rows.truncate(200);
         let mut lines: Vec<String> = rows
             .into_iter()
-            .map(|(_, addr, text)| format!("{addr:#x}  {text}"))
+            .map(|(_, addr, wide, text)| {
+                if wide {
+                    format!("{addr:#x}  utf16 {text}")
+                } else {
+                    format!("{addr:#x}  {text}")
+                }
+            })
             .collect();
         if extra > 0 {
             lines.push(format!("... {extra} more referenced strings"));
@@ -8903,30 +8914,124 @@ mod recover_tests {
     }
 }
 
+/// One string found in a readable mapping. `bytes` is the in-memory length, so a
+/// UTF-16 run is longer than the decoded text.
+#[derive(Clone, Debug)]
+struct FoundString {
+    addr: u64,
+    bytes: usize,
+    wide: bool,
+    text: String,
+}
+
 /// Printable runs of at least 6 bytes. ASCII graphic and space match the old
 /// collector. A valid UTF-8 character that is not a control is kept too.
-fn collect_strings(buf: &[u8], base: u64, out: &mut Vec<(u64, String)>) {
+/// UTF-16LE runs of at least 6 Latin characters are kept when the same bytes
+/// are not already a UTF-8 string.
+fn collect_strings(buf: &[u8], base: u64, out: &mut Vec<FoundString>) {
     let mut i = 0usize;
     while i < buf.len() && out.len() < 4000 {
-        let Some(width) = text_char_len(buf, i) else {
-            i += 1;
+        if let Some((bytes, text)) = utf8_run(buf, i) {
+            out.push(FoundString {
+                addr: base + i as u64,
+                bytes,
+                wide: false,
+                text,
+            });
+            i += bytes;
             continue;
-        };
-        let start = i;
-        i += width;
-        while i < buf.len() {
-            let Some(next) = text_char_len(buf, i) else {
-                break;
-            };
-            i += next;
         }
-        let run = i - start;
-        if run >= 6 {
-            if let Ok(text) = std::str::from_utf8(&buf[start..start + run]) {
-                out.push((base + start as u64, text.to_string()));
+        if let Some((bytes, text)) = utf16_run(buf, i) {
+            out.push(FoundString {
+                addr: base + i as u64,
+                bytes,
+                wide: true,
+                text,
+            });
+            i += bytes;
+            if i + 1 < buf.len() && buf[i] == 0 && buf[i + 1] == 0 {
+                i += 2;
             }
+            continue;
         }
+        i += 1;
     }
+}
+
+/// UTF-8 or ASCII run of at least 6 bytes starting at `i`.
+fn utf8_run(buf: &[u8], start: usize) -> Option<(usize, String)> {
+    let mut i = start;
+    let width = text_char_len(buf, i)?;
+    i += width;
+    while i < buf.len() {
+        let Some(next) = text_char_len(buf, i) else {
+            break;
+        };
+        i += next;
+    }
+    let run = i - start;
+    if run < 6 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[start..start + run]).ok()?.to_string();
+    Some((run, text))
+}
+
+/// UTF-16LE run of at least 6 Latin characters, each below U+0100. That covers
+/// ASCII and Latin-1 wide strings, including a trailing NUL. A span that is
+/// already UTF-8, or that starts one byte before a UTF-8 string, stays UTF-8.
+fn utf16_run(buf: &[u8], start: usize) -> Option<(usize, String)> {
+    if utf8_run(buf, start).is_some() {
+        return None;
+    }
+    if start + 1 < buf.len() && utf8_run(buf, start + 1).is_some() {
+        return None;
+    }
+    let first = u16::from_le_bytes([*buf.get(start)?, *buf.get(start + 1)?]);
+    if first >= 0x100 {
+        return None;
+    }
+    let mut i = start;
+    let mut text = String::new();
+    let mut chars = 0usize;
+    let mut zero_high = 0usize;
+    while let Some((ch, width, high_zero)) = utf16_char(buf, i) {
+        text.push(ch);
+        chars += 1;
+        if high_zero {
+            zero_high += 1;
+        }
+        i += width;
+    }
+    if chars < 6 || zero_high * 2 < chars {
+        return None;
+    }
+    Some((i - start, text))
+}
+
+/// One UTF-16LE character at `i`. The terminator and a control character stop
+/// the run. A surrogate pair counts as one character and four bytes.
+fn utf16_char(buf: &[u8], i: usize) -> Option<(char, usize, bool)> {
+    let unit = u16::from_le_bytes([*buf.get(i)?, *buf.get(i + 1)?]);
+    if unit == 0 {
+        return None;
+    }
+    let (ch, width) = if (0xD800..=0xDBFF).contains(&unit) {
+        let low = u16::from_le_bytes([*buf.get(i + 2)?, *buf.get(i + 3)?]);
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return None;
+        }
+        let scalar = 0x10000 + (((unit as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
+        (char::from_u32(scalar)?, 4)
+    } else if (0xDC00..=0xDFFF).contains(&unit) {
+        return None;
+    } else {
+        (char::from_u32(unit as u32)?, 2)
+    };
+    if ch.is_control() {
+        return None;
+    }
+    Some((ch, width, unit < 0x100))
 }
 
 /// Live value of a register name from the disassembler, including the 32-bit,
@@ -9082,15 +9187,59 @@ mod layout_tests {
     fn collector_keeps_ascii_and_utf8_runs() {
         let mut out = Vec::new();
         collect_strings(b"xx oliverdbg-ascii yy", 0x1000, &mut out);
-        assert!(out.iter().any(|(_, text)| text.contains("oliverdbg-ascii")), "{out:?}");
+        assert!(
+            out.iter().any(|item| !item.wide && item.text.contains("oliverdbg-ascii")),
+            "{out:?}"
+        );
         let mut utf = b"zz ".to_vec();
         utf.extend_from_slice("oliverdbg-caf\u{e9}".as_bytes());
         utf.extend_from_slice(b" ww");
         let mut found = Vec::new();
         collect_strings(&utf, 0x2000, &mut found);
         assert!(
-            found.iter().any(|(_, text)| text.contains("oliverdbg-caf\u{e9}")),
+            found.iter().any(|item| !item.wide && item.text.contains("oliverdbg-caf\u{e9}")),
             "{found:?}"
+        );
+        assert!(
+            found.iter().all(|item| !item.wide),
+            "UTF-8 text was also collected as UTF-16: {found:?}"
+        );
+    }
+
+    #[test]
+    fn collector_keeps_utf16_runs() {
+        let mut buf = b"pad ".to_vec();
+        for unit in "oliverdbg-utf16-caf\u{e9}".encode_utf16() {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0, 0, b'z', b'z']);
+        let mut out = Vec::new();
+        collect_strings(&buf, 0x3000, &mut out);
+        let hit = out
+            .iter()
+            .find(|item| item.wide && item.text.contains("oliverdbg-utf16-caf\u{e9}"))
+            .unwrap_or_else(|| panic!("UTF-16 run missing: {out:?}"));
+        assert_eq!(hit.addr, 0x3004, "{out:?}");
+        assert_eq!(hit.text, "oliverdbg-utf16-caf\u{e9}");
+        assert_eq!(hit.bytes, "oliverdbg-utf16-caf\u{e9}".encode_utf16().count() * 2);
+        let mut ascii = Vec::new();
+        collect_strings(b"oliverdbg-ascii-only", 0x4000, &mut ascii);
+        assert!(
+            ascii.iter().all(|item| !item.wide),
+            "ASCII bytes were collected as UTF-16: {ascii:?}"
+        );
+        let mut padded = vec![0u8];
+        padded.extend_from_slice(b"oliverdbg-xref-ascii");
+        padded.push(0);
+        let mut shifted = Vec::new();
+        collect_strings(&padded, 0x5000, &mut shifted);
+        assert!(
+            shifted.iter().any(|item| !item.wide && item.text.contains("oliverdbg-xref-ascii")),
+            "{shifted:?}"
+        );
+        assert!(
+            shifted.iter().all(|item| !item.wide),
+            "a leading NUL made ASCII look like UTF-16: {shifted:?}"
         );
     }
 }
