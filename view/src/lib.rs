@@ -1140,6 +1140,22 @@ extern "C" fn hex_lines(api: *const ViewApi) {
                 buf[..word.len()].copy_from_slice(word);
                 format!("{} ", f32::from_bits(u32::from_le_bytes(buf)))
             }).collect(),
+            "f80" | "ld" | "tbyte" => {
+                let mut out = String::new();
+                for word in chunk.chunks(10) {
+                    if word.len() < 10 {
+                        for b in word {
+                            out.push_str(&format!("{b:02x} "));
+                        }
+                        break;
+                    }
+                    let mut buf = [0u8; 10];
+                    buf.copy_from_slice(word);
+                    out.push_str(&format_f80(buf));
+                    out.push(' ');
+                }
+                out
+            }
             "utf16" => {
                 let units: Vec<u16> = chunk.chunks(2).map(|c| if c.len() == 2 { u16::from_le_bytes([c[0], c[1]]) } else { 0 }).collect();
                 String::from_utf16_lossy(&units)
@@ -1162,6 +1178,75 @@ extern "C" fn hex_lines(api: *const ViewApi) {
         });
         horizontal(api, hex_row);
     }
+}
+
+fn format_f80(bytes: [u8; 10]) -> String {
+    format!("{}", f80_to_f64(bytes))
+}
+
+fn f80_to_f64(bytes: [u8; 10]) -> f64 {
+    let sig = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let se = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let sign = se & 0x8000 != 0;
+    let exp = (se & 0x7fff) as i32;
+    let signed = |bits: u64| f64::from_bits(bits | if sign { 1 << 63 } else { 0 });
+
+    if exp == 0x7fff {
+        if sig == 0x8000_0000_0000_0000 {
+            return signed(0x7ff0_0000_0000_0000);
+        }
+        return f64::NAN;
+    }
+    if sig == 0 {
+        return signed(0);
+    }
+
+    let mut mant = sig;
+    let mut unbiased = if exp == 0 { -16382 } else { exp - 16383 };
+    while mant & 0x8000_0000_0000_0000 == 0 {
+        mant <<= 1;
+        unbiased -= 1;
+        if unbiased < -16446 {
+            return signed(0);
+        }
+    }
+
+    let frac = mant & 0x7fff_ffff_ffff_ffff;
+    let mut fexp = unbiased + 1023;
+    if fexp >= 0x7ff {
+        return signed(0x7ff0_0000_0000_0000);
+    }
+    if fexp <= 0 {
+        let shift = (12 - fexp) as u32;
+        if shift >= 64 {
+            return signed(0);
+        }
+        let extra = if shift == 0 { 0 } else { mant & ((1u64 << shift) - 1) };
+        let kept = mant >> shift;
+        let halfway = if shift == 0 { 0 } else { 1u64 << (shift - 1) };
+        let mut rounded = kept;
+        if extra > halfway || (extra == halfway && kept & 1 == 1) {
+            rounded += 1;
+        }
+        if rounded >= 1 << 52 {
+            return signed(1 << 52);
+        }
+        return signed(rounded);
+    }
+
+    let discarded = frac & 0x7ff;
+    let mut frac52 = frac >> 11;
+    if discarded > 0x400 || (discarded == 0x400 && frac52 & 1 == 1) {
+        frac52 += 1;
+        if frac52 == 1 << 52 {
+            frac52 = 0;
+            fexp += 1;
+            if fexp >= 0x7ff {
+                return signed(0x7ff0_0000_0000_0000);
+            }
+        }
+    }
+    signed(((fexp as u64) << 52) | frac52)
 }
 
 fn format_hex_ints(mode: &str, chunk: &[u8]) -> Option<String> {
@@ -1206,7 +1291,7 @@ fn format_hex_ints(mode: &str, chunk: &[u8]) -> Option<String> {
 extern "C" fn hex_bar(api: *const ViewApi) {
     label(api, "at", 0);
     text_edit(api, "hex_at", "hex", 150.0);
-    for mode in ["hex", "addr", "ascii", "utf16", "f32", "dis"] {
+    for mode in ["hex", "addr", "ascii", "utf16", "f32", "f80", "dis"] {
         if button(api, mode) {
             text_set(api, "hex_mode", mode);
         }
@@ -2478,6 +2563,38 @@ mod tests {
             );
             assert!(
                 sim.labels.iter().all(|line| !line.contains("44 33 22 11")),
+                "{:?}",
+                sim.labels
+            );
+        });
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode.clear();
+            sim.mem.clear();
+        });
+    }
+
+    #[test]
+    fn hex_f80_mode_shows_the_long_double() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode = "f80".into();
+            sim.mem = r#"{"base":4198400,"bytes":[0,0,0,0,0,0,0,128,255,63,0,0,0,0,0,0]}"#.into();
+            sim.labels.clear();
+            sim.ran.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("hex").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(
+                sim.labels.iter().any(|line| line.split_whitespace().any(|word| word == "1")),
+                "{:?}",
+                sim.labels
+            );
+            assert!(
+                sim.labels.iter().all(|line| !line.contains("00 00 00 00 00 00 00 80")),
                 "{:?}",
                 sim.labels
             );
