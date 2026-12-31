@@ -1,6 +1,6 @@
 use crate::error::{err, Result};
 use crate::model::Region;
-use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, RelocationTarget, SymbolKind};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -11,6 +11,8 @@ pub struct Sym {
     /// ELF symbol name before demangling. Empty when it is the same as `name`.
     pub raw: String,
     pub size: u64,
+    /// ELF `STT_FUNC`. Next and previous procedure walk these starts.
+    pub func: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +189,7 @@ fn push_syms<'a>(syms: &mut Vec<Sym>, table: impl Iterator<Item = object::Symbol
             name: demangled,
             raw,
             size: sym.size(),
+            func: sym.kind() == SymbolKind::Text,
         });
     }
 }
@@ -1384,6 +1387,21 @@ mod tests {
             slots.keys().all(|addr| *addr >= 0x1000),
             "{slots:?}"
         );
+    }
+
+    #[test]
+    fn loop_symbols_mark_main_and_hit_as_functions() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
+        let data = std::fs::read(&path).expect("loop");
+        let obj = object::File::parse(&*data).expect("parse");
+        let syms = super::syms_of(&obj, 0);
+        let main = syms.iter().find(|sym| sym.name == "main").expect("main");
+        let hit = syms.iter().find(|sym| sym.name == "hit").expect("hit");
+        let tag = syms.iter().find(|sym| sym.name == "tag").expect("tag");
+        assert!(main.func, "main is not a function symbol");
+        assert!(hit.func, "hit is not a function symbol");
+        assert!(!tag.func, "tag was treated as a function");
+        assert!(hit.addr < main.addr, "hit {:#x} main {:#x}", hit.addr, main.addr);
     }
 
     #[test]

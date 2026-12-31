@@ -5494,3 +5494,59 @@ fn padded_ctor_over_64_mib_still_stops_on_the_constructor() {
     assert_eq!(dbg.stop().expect("stop").rip, ctor);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn proc_addr(text: &str) -> u64 {
+    u64::from_str_radix(
+        text.split_whitespace()
+            .next()
+            .unwrap_or(text)
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap_or_else(|_| panic!("procedure line {text}"))
+}
+
+#[test]
+fn next_and_previous_procedure_walk_function_starts() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    run_until(&dbg, main);
+    let next = dbg.command("nproc").expect("nproc");
+    let next_addr = proc_addr(&next);
+    assert!(next_addr > main, "next {next} is not after main {main:#x}");
+    assert!(
+        dbg.listed_rows().iter().any(|row| row.addr == next_addr),
+        "nproc row missed {next_addr:#x}"
+    );
+    let back = dbg.command(&format!("pproc {next_addr:x}")).expect("pproc from next");
+    assert_eq!(proc_addr(&back), main, "previous of {next} is {back}");
+    let inside = main + 4;
+    let from_inside = dbg.command(&format!("pproc {inside:x}")).expect("pproc inside main");
+    assert_eq!(proc_addr(&from_inside), main, "{from_inside}");
+    let next_inside = dbg.command(&format!("nproc {inside:x}")).expect("nproc inside main");
+    assert_eq!(proc_addr(&next_inside), next_addr, "{next_inside}");
+    let prev = dbg.command("pproc").expect("pproc");
+    assert!(proc_addr(&prev) < main, "previous {prev} is not before main {main:#x}");
+    let again = dbg.command("nextproc").expect("nextproc");
+    assert_eq!(proc_addr(&again), next_addr, "{again}");
+    let missing = dbg.command("nproc").is_ok();
+    assert!(missing);
+    let mut cursor = next_addr;
+    let mut steps = 0usize;
+    loop {
+        match dbg.command(&format!("nproc {cursor:x}")) {
+            Ok(line) => {
+                let addr = proc_addr(&line);
+                assert!(addr > cursor, "{line}");
+                cursor = addr;
+                steps += 1;
+                assert!(steps < 10_000, "procedure walk did not end");
+            }
+            Err(err) => {
+                assert!(err.to_string().contains("no next procedure"), "{err}");
+                break;
+            }
+        }
+    }
+}

@@ -1439,6 +1439,10 @@ impl Debugger {
         addrs.sort_unstable();
         addrs
     }
+    /// Next procedure start after `addr`, or the previous one before it.
+    pub fn neighbor_proc(&self, addr: u64, forward: bool) -> Result<(u64, String)> {
+        self.inner.borrow().neighbor_proc(addr, forward)
+    }
     pub fn reanalyze(&self, addr: u64, len: u64) -> Result<String> {
         self.inner.borrow_mut().reanalyze(addr, len)
     }
@@ -6936,6 +6940,35 @@ impl Inner {
         Ok(BlockView { start: addr, lines, successors: succ })
     }
 
+    /// Function symbols, analyzed starts, and marked procedures, in address order.
+    fn procedure_starts(&self) -> Vec<u64> {
+        let mut starts = BTreeSet::new();
+        for addr in &self.funcs {
+            starts.insert(*addr);
+        }
+        for module in &self.modules {
+            for sym in &module.symbols {
+                if sym.func {
+                    starts.insert(sym.addr);
+                }
+            }
+        }
+        starts.into_iter().collect()
+    }
+
+    fn neighbor_proc(&self, addr: u64, forward: bool) -> Result<(u64, String)> {
+        let starts = self.procedure_starts();
+        let found = neighbor_start(&starts, addr, forward).ok_or_else(|| {
+            err(if forward {
+                "no next procedure"
+            } else {
+                "no previous procedure"
+            })
+        })?;
+        let name = self.name_of(found);
+        Ok((found, name))
+    }
+
     fn function_start(&self, addr: u64) -> u64 {
         let mut best = None;
         let consider = |best: &mut Option<u64>, cand: u64| {
@@ -8906,6 +8939,15 @@ fn walk_fields(fields: &[SField], mem: &[u8], base: usize, prefix: &str, out: &m
     Ok(())
 }
 
+/// Next start strictly after `addr`, or the previous start strictly before it.
+fn neighbor_start(starts: &[u64], addr: u64, forward: bool) -> Option<u64> {
+    if forward {
+        starts.iter().copied().find(|start| *start > addr)
+    } else {
+        starts.iter().copied().rev().find(|start| *start < addr)
+    }
+}
+
 fn layout_blocks(blocks: &[(u64, Vec<u64>)]) -> HashMap<u64, (i32, i32)> {
     let mut column: HashMap<u64, i32> = HashMap::new();
     for (addr, succ) in blocks {
@@ -9449,6 +9491,17 @@ fn text_char_len(buf: &[u8], i: usize) -> Option<usize> {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn neighbor_start_walks_the_sorted_procedure_list() {
+        let starts = [0x1000, 0x1100, 0x1200];
+        assert_eq!(neighbor_start(&starts, 0x1000, true), Some(0x1100));
+        assert_eq!(neighbor_start(&starts, 0x1050, true), Some(0x1100));
+        assert_eq!(neighbor_start(&starts, 0x1050, false), Some(0x1000));
+        assert_eq!(neighbor_start(&starts, 0x1100, false), Some(0x1000));
+        assert_eq!(neighbor_start(&starts, 0x1200, true), None);
+        assert_eq!(neighbor_start(&starts, 0x1000, false), None);
+    }
 
     #[test]
     fn two_forward_successors_use_different_columns() {
