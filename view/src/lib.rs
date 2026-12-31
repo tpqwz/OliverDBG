@@ -1140,6 +1140,11 @@ extern "C" fn hex_lines(api: *const ViewApi) {
                 buf[..word.len()].copy_from_slice(word);
                 format!("{} ", f32::from_bits(u32::from_le_bytes(buf)))
             }).collect(),
+            "f64" => chunk.chunks(8).map(|word| {
+                let mut buf = [0u8; 8];
+                buf[..word.len()].copy_from_slice(word);
+                format!("{} ", f64::from_bits(u64::from_le_bytes(buf)))
+            }).collect(),
             "f80" | "ld" | "tbyte" => {
                 let mut out = String::new();
                 for word in chunk.chunks(10) {
@@ -1291,7 +1296,7 @@ fn format_hex_ints(mode: &str, chunk: &[u8]) -> Option<String> {
 extern "C" fn hex_bar(api: *const ViewApi) {
     label(api, "at", 0);
     text_edit(api, "hex_at", "hex", 150.0);
-    for mode in ["hex", "addr", "ascii", "utf16", "f32", "f80", "dis"] {
+    for mode in ["hex", "addr", "ascii", "utf16", "f32", "f64", "f80", "dis"] {
         if button(api, mode) {
             text_set(api, "hex_mode", mode);
         }
@@ -2563,6 +2568,38 @@ mod tests {
             );
             assert!(
                 sim.labels.iter().all(|line| !line.contains("44 33 22 11")),
+                "{:?}",
+                sim.labels
+            );
+        });
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode.clear();
+            sim.mem.clear();
+        });
+    }
+
+    #[test]
+    fn hex_f64_mode_shows_the_double() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.hex_mode = "f64".into();
+            sim.mem = r#"{"base":4198400,"bytes":[0,0,0,0,0,0,244,63,0,0,0,0,0,0,0,0]}"#.into();
+            sim.labels.clear();
+            sim.ran.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("hex").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let sim = field.borrow();
+            assert!(
+                sim.labels.iter().any(|line| line.split_whitespace().any(|word| word == "1.25")),
+                "{:?}",
+                sim.labels
+            );
+            assert!(
+                sim.labels.iter().all(|line| !line.contains("00 00 00 00 00 00 f4 3f")),
                 "{:?}",
                 sim.labels
             );
