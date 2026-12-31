@@ -1994,7 +1994,7 @@ asm <expr> <instruction>
 patches | filediff | patchfile <path> | restore [expr]
 session save|load <path>   a launch or attach also restores that program's automatic session
 plugin load <path> | plugins | caps | log [save <path>]
-eval <expr>                expression, hex by default, 0n for decimal
+eval <expr>                expression, hex by default, 0n for decimal. module!name is that symbol in that module. module.name may name it when the split is unambiguous
 signal <n> stop|pass|ignore   or signal swallow|pass for the one just raised
 help | quit
 ";
@@ -2035,6 +2035,7 @@ mod tests {
         assert!(help.contains("findseq [ignore] [nojumps]"));
         assert!(help.contains("a jump from outside may land between the parts unless nojumps is set"));
         assert!(help.contains("searchhist [n]"));
+        assert!(help.contains("module!name"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }

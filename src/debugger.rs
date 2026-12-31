@@ -6991,6 +6991,9 @@ impl Inner {
                 if let Some(v) = self.stack_var_addr(name) {
                     return Some(v);
                 }
+                if name.contains('!') {
+                    return symbols::find_bang(&self.modules, name);
+                }
                 symbols::find_name(&self.modules, name)
                     .or_else(|| symbols::source_addr(&self.modules, name))
                     .or_else(|| {
@@ -6999,6 +7002,7 @@ impl Inner {
                             .find(|m| !m.name.starts_with('[') && (m.short() == name || m.name == name))
                             .map(|m| m.base)
                     })
+                    .or_else(|| symbols::find_dotted(&self.modules, name))
             },
             mem: &|addr, n| {
                 let mut buf = vec![0u8; n];

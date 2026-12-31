@@ -443,9 +443,19 @@ impl<'a> Parser<'a> {
         }
         if self.src[self.i].is_ascii_alphabetic() || self.src[self.i] == b'_' {
             self.i += 1;
-            while matches!(self.src.get(self.i), Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+            while matches!(self.src.get(self.i), Some(b) if name_continue(*b)) {
+                self.i += 1;
+            }
+            // `module!name`. `!=` stays a comparison, and a lone `!` stays logical not.
+            if self.src.get(self.i) == Some(&b'!')
+                && self.src.get(self.i + 1) != Some(&b'=')
+                && matches!(self.src.get(self.i + 1), Some(b) if name_start(*b))
             {
                 self.i += 1;
+                self.i += 1;
+                while matches!(self.src.get(self.i), Some(b) if name_continue(*b)) {
+                    self.i += 1;
+                }
             }
             // `file:line` is a source location. The line number is decimal.
             if self.src.get(self.i) == Some(&b':') {
@@ -506,6 +516,14 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'.'
+}
+
+fn name_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
 fn div_bits(left: Val, right: Val, rem: bool) -> Result<u64> {
     if right.bits == 0 {
         return Err(err("division by zero"));
@@ -535,6 +553,9 @@ mod tests {
                 "rax" => Some(0x10),
                 "eax" => Some(0xffff_ffff),
                 "box" => Some(0x4000),
+                "loop!main" => Some(0x401000),
+                "libc.so.6!usleep" => Some(0x7f00),
+                "loop.main" => Some(0x401000),
                 _ => None,
             },
             mem: &|addr, n| {
@@ -601,6 +622,17 @@ mod tests {
         assert_eq!(ev("sdword eax < 0"), 1);
         assert_eq!(ev("eax < 0"), 0);
         assert_eq!(shown("sbyte [box]"), "-0x1");
+    }
+
+    #[test]
+    fn module_bang_name_is_one_token() {
+        assert_eq!(ev("loop!main"), 0x401000);
+        assert_eq!(ev("libc.so.6!usleep"), 0x7f00);
+        assert_eq!(ev("loop.main"), 0x401000);
+        assert_eq!(ev("loop!main+1"), 0x401001);
+        assert_eq!(ev("rax != 11"), 1);
+        assert_eq!(ev("rax != 10"), 0);
+        assert_eq!(ev("!(rax == 0)"), 1);
     }
 
     #[test]
