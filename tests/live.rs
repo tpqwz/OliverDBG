@@ -2410,6 +2410,36 @@ fn main_instructions_reassemble_to_the_same_bytes() {
 }
 
 #[test]
+fn fpu_prints_the_decoded_80_bit_float() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    dbg.command(&format!("bp {main:x}")).expect("bp main");
+    dbg.command("g").expect("run to main");
+    let page = dbg.map_alloc(0x1000).expect("alloc");
+    let one = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f];
+    dbg.write_mem(page, &one, false).expect("f80");
+    // fld tbyte ptr [rax]
+    dbg.write_mem(page + 16, &[0xdb, 0x28], false).expect("fld");
+    dbg.map_prot(page, "rwx").expect("prot");
+    dbg.set_reg("rax", page).expect("rax");
+    dbg.set_reg("rip", page + 16).expect("rip");
+    dbg.command("step").expect("step");
+    let fpu = dbg.command("fpu").expect("fpu");
+    let line = fpu
+        .lines()
+        .find(|line| line.contains("80bit 0000000000000080ff3f"))
+        .unwrap_or_else(|| panic!("no ST slot held the 80-bit 1.0:\n{fpu}"));
+    assert!(
+        line.contains("80bit 0000000000000080ff3f  1  mm"),
+        "fpu did not print the float beside the bytes: {line}\n{fpu}"
+    );
+    assert!(fpu.contains("fcw ") && fpu.contains("fsw ") && fpu.contains("ftw "), "{fpu}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("decoded float"), "{help}");
+}
+
+#[test]
 fn st0_and_mm0_read_back_the_same_low_bytes() {
     let (dbg, _bomb) = launched();
     dbg.command("set st0 0x1122334455667788").expect("set");

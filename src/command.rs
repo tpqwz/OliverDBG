@@ -1424,7 +1424,7 @@ fn cmd_dump_int(dbg: &Debugger, addr: u64, args: &[String], width: usize, view: 
 }
 
 /// Decode a 10-byte x87 extended value and print it the way `dump f32` prints a float.
-fn format_f80(bytes: [u8; 10]) -> String {
+pub(crate) fn format_f80(bytes: [u8; 10]) -> String {
     format!("{}", f80_to_f64(bytes))
 }
 
@@ -2043,7 +2043,7 @@ bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    a general register that points at a C string or a module is annotated. set zf 0 clears that flag. any other value sets it
 flag <name>                toggle CF PF AF ZF SF TF IF DF OF
-fpu                        ST0–ST7 and the MMX view of those registers
+fpu                        ST0–ST7 as hex, 80-bit bytes, the decoded float, and the MMX view
 u [expr] [count]           disassemble. file:line when DWARF has it
 back | fwd                 earlier or later disassembly address. the window keeps 64
 bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
