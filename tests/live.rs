@@ -7219,3 +7219,100 @@ fn predicted_register_calls_to_imports_are_named() {
     let got_inter = got.command("findinter getpid").expect("findinter getpid");
     assert!(got_inter.to_ascii_lowercase().contains("getpid"), "{got_inter}");
 }
+
+fn findasm_insn(line: &str) -> &str {
+    line.split_once("  ").map(|(_, rest)| rest).unwrap_or(line).trim()
+}
+
+fn findasm_dest(line: &str) -> String {
+    let insn = findasm_insn(line);
+    let rest = insn.split_once(char::is_whitespace).map(|(_, rest)| rest).unwrap_or("");
+    rest.split(',').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn is_reg_width(name: &str, bits: u8) -> bool {
+    let r32 = [
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d",
+        "r14d", "r15d",
+    ];
+    let r64 = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+        "r15",
+    ];
+    match bits {
+        32 => r32.contains(&name),
+        64 => r64.contains(&name),
+        _ => false,
+    }
+}
+
+#[test]
+fn imprecise_findasm_tokens_match_register_classes() {
+    let (dbg, _bomb) = launched();
+    let r32 = dbg.command("findasm mov R32").expect("findasm mov R32");
+    assert!(!r32.starts_with("no instruction"), "{r32}");
+    let r32_lines: Vec<&str> = r32.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        r32_lines.iter().any(|line| {
+            let dest = findasm_dest(line);
+            dest == "edi" || dest == "eax" || dest == "ecx" || dest == "esi"
+        }),
+        "mov R32 missed a 32-bit destination:\n{r32}"
+    );
+    for line in &r32_lines {
+        let dest = findasm_dest(line);
+        assert!(
+            is_reg_width(&dest, 32),
+            "mov R32 listed a destination that is not 32-bit: {line}"
+        );
+    }
+
+    let any = dbg.command("findasm mov ANY").expect("findasm mov ANY");
+    assert!(!any.starts_with("no instruction"), "{any}");
+    assert!(
+        any.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("mov ")),
+        "{any}"
+    );
+
+    let r64 = dbg.command("findasm mov R64").expect("findasm mov R64");
+    assert!(!r64.starts_with("no instruction"), "{r64}");
+    let r64_lines: Vec<&str> = r64.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        r64_lines.iter().any(|line| {
+            let dest = findasm_dest(line);
+            dest == "rbp" || dest == "rax" || dest == "rsp" || dest == "rdi"
+        }),
+        "mov R64 missed a 64-bit destination:\n{r64}"
+    );
+    for line in &r64_lines {
+        let dest = findasm_dest(line);
+        assert!(
+            is_reg_width(&dest, 64),
+            "mov R64 listed a destination that is not 64-bit: {line}"
+        );
+    }
+
+    let wild = dbg.command("findasm mov ?").expect("findasm mov ?");
+    assert!(!wild.starts_with("no instruction"), "{wild}");
+    let masked = dbg.command("findasm mov rax,?").expect("findasm mov rax,?");
+    assert!(!masked.starts_with("no instruction"), "{masked}");
+    assert!(
+        masked.lines().any(|line| findasm_insn(line).to_ascii_lowercase().starts_with("mov rax,")),
+        "{masked}"
+    );
+
+    let mem = dbg.command("findasm lea rax,[R64+CONST]").expect("memory form");
+    assert!(!mem.starts_with("no instruction"), "{mem}");
+    assert!(
+        mem.lines().any(|line| {
+            let lower = findasm_insn(line).to_ascii_lowercase();
+            lower.starts_with("lea rax,[") && lower.contains("rbp")
+        }),
+        "memory form missed lea rax,[rbp-...]:\n{mem}"
+    );
+
+    let seq = dbg.command("findseq push R64 ; mov R64,rsp").expect("findseq");
+    assert!(!seq.starts_with("no sequence"), "{seq}");
+    assert!(seq.to_ascii_lowercase().contains("push"), "{seq}");
+    assert!(seq.to_ascii_lowercase().contains("mov"), "{seq}");
+}

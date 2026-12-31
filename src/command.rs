@@ -1927,8 +1927,8 @@ complete <prefix>          the command that prefix names, or the matches. does n
 struct define <name> ...   fields at an offset and a size, then struct <name> <addr>
 graph [expr]               procedure graph from here or the current instruction
 dec <symbol|addr>          decompile that function with Ghidra
-findasm <mnemonic> [text]  every instruction with that mnemonic
-findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them
+findasm <mnemonic> [text]  every instruction with that mnemonic. ? is any operand. ANY, CONST, R8, R16, R32, and R64 match that class, including [R64+CONST]
+findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them. the same imprecise tokens as findasm
 findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import, including a GOT slot or a register loaded from a GOT slot
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
@@ -1982,6 +1982,7 @@ mod tests {
         assert!(help.contains("predict"));
         assert!(help.contains("prototype [name|name(args)]"));
         assert!(help.contains("GOT slot or a register loaded from a GOT slot"));
+        assert!(help.contains("ANY, CONST, R8, R16, R32, and R64"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
