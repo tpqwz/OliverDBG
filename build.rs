@@ -27,6 +27,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/srcpeer.c");
     println!("cargo:rerun-if-changed=fixtures/libscan.c");
     println!("cargo:rerun-if-changed=fixtures/libscanfn.c");
+    println!("cargo:rerun-if-changed=fixtures/ctorhost.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -65,6 +66,23 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/ctor.c");
+    }
+
+    let ctorhost = out.join("ctorhost");
+    let status = Command::new("gcc")
+        .args([
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "fixtures/ctorhost.c",
+            "-ldl",
+            "-o",
+        ])
+        .arg(&ctorhost)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/ctorhost.c");
     }
 
     let after = out.join("after");
