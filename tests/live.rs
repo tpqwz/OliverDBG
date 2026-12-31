@@ -5836,3 +5836,86 @@ fn prediction_fills_a_call_that_is_not_the_stop() {
     let analyzed = dbg.command("analyze").expect("analyze");
     assert!(analyzed.contains("predictions"), "{analyzed}");
 }
+
+#[test]
+fn known_api_decode_names_constants_and_strings() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_rows = dbg.disasm(clock, 16).expect("take_clock rows");
+    let clock_call = clock_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("clock_gettime"))
+        .expect("clock_gettime call");
+    assert!(
+        clock_call.comment.contains("CLOCK_MONOTONIC"),
+        "predicted clock id was not named: {:?}",
+        clock_call.comment
+    );
+    assert!(
+        clock_call.comment.contains("rsp"),
+        "predicted stack pointer missing: {:?}",
+        clock_call.comment
+    );
+    let clock_load = clock_rows.iter().find(|row| row.comment.contains("CLOCK_MONOTONIC") && !row.text.starts_with("call"));
+    assert!(clock_load.is_some(), "load of CLOCK_MONOTONIC was not named: {clock_rows:?}");
+
+    let load = dbg.symbol("load_extra").expect("load_extra");
+    let load_rows = dbg.disasm(load, 16).expect("load_extra rows");
+    let dlopen = load_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("dlopen"))
+        .expect("dlopen call");
+    assert!(
+        dlopen.comment.contains("libm.so.6"),
+        "dlopen string missing: {:?}",
+        dlopen.comment
+    );
+    assert!(
+        dlopen.comment.contains("RTLD_NOW"),
+        "dlopen flag was not named: {:?}",
+        dlopen.comment
+    );
+    let flag_load = load_rows.iter().find(|row| row.comment.contains("RTLD_NOW") && !row.text.starts_with("call"));
+    assert!(flag_load.is_some(), "load of RTLD_NOW was not named: {load_rows:?}");
+
+    let mono = dbg.command("eval CLOCK_MONOTONIC").expect("eval CLOCK_MONOTONIC");
+    assert!(mono.contains("0x1") || mono == "1", "{mono}");
+    dbg.command("watch SIGTERM").expect("watch");
+    let watches = dbg.command("watches").expect("watches");
+    assert!(watches.contains("0xf") || watches.contains("SIGTERM"), "{watches}");
+
+    let call = dbg
+        .disasm(clock, 16)
+        .expect("clock rows")
+        .into_iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("clock_gettime"))
+        .expect("clock call addr");
+    dbg.command(&format!("bp {:x} if CLOCK_MONOTONIC==1", call.addr))
+        .expect("bp clock_gettime");
+    dbg.command(&format!("set rip {clock:x}")).expect("rip take_clock");
+    dbg.begin(Resume::Continue).expect("continue");
+    let at_call = dbg.wait().expect("clock_gettime stop");
+    assert_eq!(at_call.rip, call.addr);
+    let live = dbg.disasm(call.addr, 1).expect("live clock").remove(0);
+    assert!(live.comment.contains("CLOCK_MONOTONIC"), "{:?}", live.comment);
+    assert!(
+        live.comment.contains("clk=0x1") || live.comment.contains("clk=1"),
+        "live clock id missing: {:?}",
+        live.comment
+    );
+    let explained = dbg.command("explain").expect("explain");
+    assert!(explained.contains("CLOCK_MONOTONIC"), "{explained}");
+
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+}

@@ -1,5 +1,6 @@
 //! Prototypes for calls into well-known C library functions.
 //! The table is names only. A stopped call fills in live argument values elsewhere.
+//! Linux constants those prototypes take are named here for the listing and for eval.
 
 const APIS: &[(&str, &str)] = &[
     ("_exit", "_exit(status)"),
@@ -64,7 +65,10 @@ const APIS: &[(&str, &str)] = &[
     ("read", "read(fd, buf, count)"),
     ("realloc", "realloc(ptr, size)"),
     ("recv", "recv(fd, buf, len, flags)"),
-    ("select", "select(nfds, readfds, writefds, exceptfds, timeout)"),
+    (
+        "select",
+        "select(nfds, readfds, writefds, exceptfds, timeout)",
+    ),
     ("send", "send(fd, buf, len, flags)"),
     ("setenv", "setenv(name, value, overwrite)"),
     ("sigaction", "sigaction(sig, act, old)"),
@@ -89,12 +93,142 @@ const APIS: &[(&str, &str)] = &[
     ("write", "write(fd, buf, count)"),
 ];
 
+/// Kind of Linux constant a known prototype argument takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstKind {
+    Clock,
+    Dlopen,
+    Prot,
+    Map,
+    Open,
+    Signal,
+}
+
+const CLOCKS: &[(&str, u64)] = &[
+    ("CLOCK_REALTIME", 0),
+    ("CLOCK_MONOTONIC", 1),
+    ("CLOCK_PROCESS_CPUTIME_ID", 2),
+    ("CLOCK_THREAD_CPUTIME_ID", 3),
+    ("CLOCK_MONOTONIC_RAW", 4),
+    ("CLOCK_REALTIME_COARSE", 5),
+    ("CLOCK_MONOTONIC_COARSE", 6),
+    ("CLOCK_BOOTTIME", 7),
+    ("CLOCK_REALTIME_ALARM", 8),
+    ("CLOCK_BOOTTIME_ALARM", 9),
+    ("CLOCK_SGI_CYCLE", 10),
+    ("CLOCK_TAI", 11),
+];
+
+const DLOPEN: &[(&str, u64)] = &[
+    ("RTLD_LAZY", 0x00001),
+    ("RTLD_NOW", 0x00002),
+    ("RTLD_BINDING_MASK", 0x00003),
+    ("RTLD_NOLOAD", 0x00004),
+    ("RTLD_DEEPBIND", 0x00008),
+    ("RTLD_GLOBAL", 0x00100),
+    ("RTLD_LOCAL", 0),
+    ("RTLD_NODELETE", 0x01000),
+];
+
+const PROT: &[(&str, u64)] = &[
+    ("PROT_NONE", 0),
+    ("PROT_READ", 0x1),
+    ("PROT_WRITE", 0x2),
+    ("PROT_EXEC", 0x4),
+    ("PROT_GROWSDOWN", 0x0100_0000),
+    ("PROT_GROWSUP", 0x0200_0000),
+];
+
+const MAP: &[(&str, u64)] = &[
+    ("MAP_SHARED", 0x01),
+    ("MAP_PRIVATE", 0x02),
+    ("MAP_SHARED_VALIDATE", 0x03),
+    ("MAP_TYPE", 0x0f),
+    ("MAP_FIXED", 0x10),
+    ("MAP_ANONYMOUS", 0x20),
+    ("MAP_ANON", 0x20),
+    ("MAP_GROWSDOWN", 0x00100),
+    ("MAP_DENYWRITE", 0x00800),
+    ("MAP_EXECUTABLE", 0x01000),
+    ("MAP_LOCKED", 0x02000),
+    ("MAP_NORESERVE", 0x04000),
+    ("MAP_POPULATE", 0x08000),
+    ("MAP_NONBLOCK", 0x10000),
+    ("MAP_STACK", 0x20000),
+    ("MAP_HUGETLB", 0x40000),
+    ("MAP_SYNC", 0x80000),
+    ("MAP_FIXED_NOREPLACE", 0x10_0000),
+];
+
+const OPEN: &[(&str, u64)] = &[
+    ("O_RDONLY", 0),
+    ("O_WRONLY", 0x1),
+    ("O_RDWR", 0x2),
+    ("O_ACCMODE", 0x3),
+    ("O_CREAT", 0x40),
+    ("O_EXCL", 0x80),
+    ("O_NOCTTY", 0x100),
+    ("O_TRUNC", 0x200),
+    ("O_APPEND", 0x400),
+    ("O_NONBLOCK", 0x800),
+    ("O_NDELAY", 0x800),
+    ("O_DSYNC", 0x1000),
+    ("O_ASYNC", 0x2000),
+    ("O_DIRECT", 0x4000),
+    ("O_LARGEFILE", 0x8000),
+    ("O_DIRECTORY", 0x1_0000),
+    ("O_NOFOLLOW", 0x2_0000),
+    ("O_NOATIME", 0x4_0000),
+    ("O_CLOEXEC", 0x8_0000),
+    ("O_SYNC", 0x10_1000),
+    ("O_PATH", 0x20_0000),
+    ("O_TMPFILE", 0x41_0000),
+];
+
+const SIGNALS: &[(&str, u64)] = &[
+    ("SIGHUP", 1),
+    ("SIGINT", 2),
+    ("SIGQUIT", 3),
+    ("SIGILL", 4),
+    ("SIGTRAP", 5),
+    ("SIGABRT", 6),
+    ("SIGIOT", 6),
+    ("SIGBUS", 7),
+    ("SIGFPE", 8),
+    ("SIGKILL", 9),
+    ("SIGUSR1", 10),
+    ("SIGSEGV", 11),
+    ("SIGUSR2", 12),
+    ("SIGPIPE", 13),
+    ("SIGALRM", 14),
+    ("SIGTERM", 15),
+    ("SIGSTKFLT", 16),
+    ("SIGCHLD", 17),
+    ("SIGCONT", 18),
+    ("SIGSTOP", 19),
+    ("SIGTSTP", 20),
+    ("SIGTTIN", 21),
+    ("SIGTTOU", 22),
+    ("SIGURG", 23),
+    ("SIGXCPU", 24),
+    ("SIGXFSZ", 25),
+    ("SIGVTALRM", 26),
+    ("SIGPROF", 27),
+    ("SIGWINCH", 28),
+    ("SIGIO", 29),
+    ("SIGPOLL", 29),
+    ("SIGPWR", 30),
+    ("SIGSYS", 31),
+];
+
 pub fn prototype(name: &str) -> Option<&'static str> {
     if name.contains('+') {
         return None;
     }
     let base = api_base(name);
-    APIS.binary_search_by_key(&base, |row| row.0).ok().map(|i| APIS[i].1)
+    APIS.binary_search_by_key(&base, |row| row.0)
+        .ok()
+        .map(|i| APIS[i].1)
 }
 
 /// Named arguments of a known prototype, and whether the list ends in `...`.
@@ -140,12 +274,252 @@ pub fn decoded(name: &str, values: &[u64]) -> Option<String> {
     Some(format!("{base}({})", parts.join(", ")))
 }
 
+/// `name(arg=part, ...)` from already formatted argument texts.
+pub fn decoded_parts(name: &str, parts: &[String], variadic: bool) -> Option<String> {
+    let proto = prototype(name)?;
+    let base = proto.split('(').next()?;
+    let mut shown = parts.to_vec();
+    if variadic {
+        shown.push("...".into());
+    }
+    if shown.is_empty() {
+        return Some(format!("{base}()"));
+    }
+    Some(format!("{base}({})", shown.join(", ")))
+}
+
 /// Argument names that are pointers to a C string in the known prototypes.
 pub fn string_argument(name: &str) -> bool {
     matches!(
         name,
         "s" | "s1" | "s2" | "path" | "name" | "fmt" | "file" | "dest" | "src" | "mode"
     )
+}
+
+/// Constant type of one named argument of a known prototype.
+pub fn arg_kind(api: &str, arg: &str) -> Option<ConstKind> {
+    let base = api_base(api);
+    match (base, arg) {
+        ("clock_gettime", "clk") => Some(ConstKind::Clock),
+        ("dlopen", "flags") => Some(ConstKind::Dlopen),
+        ("mmap" | "mprotect", "prot") => Some(ConstKind::Prot),
+        ("mmap", "flags") => Some(ConstKind::Map),
+        ("open", "flags") => Some(ConstKind::Open),
+        ("kill" | "raise" | "signal" | "sigaction", "sig") => Some(ConstKind::Signal),
+        _ => None,
+    }
+}
+
+/// Linux constant by name. Used by eval, breakpoint conditions, and watches.
+pub fn constant_value(name: &str) -> Option<u64> {
+    lookup_name(CLOCKS, name)
+        .or_else(|| lookup_name(DLOPEN, name))
+        .or_else(|| lookup_name(PROT, name))
+        .or_else(|| lookup_name(MAP, name))
+        .or_else(|| lookup_name(OPEN, name))
+        .or_else(|| lookup_name(SIGNALS, name))
+}
+
+/// Name of a matching constant, or a flag word written as a sum of names.
+pub fn named_const(kind: ConstKind, value: u64) -> Option<String> {
+    match kind {
+        ConstKind::Clock => exact_name(CLOCKS, value).map(str::to_string),
+        ConstKind::Signal => exact_name(SIGNALS, value).map(str::to_string),
+        ConstKind::Dlopen => decode_dlopen(value),
+        ConstKind::Prot => decode_prot(value),
+        ConstKind::Map => decode_map(value),
+        ConstKind::Open => decode_open(value),
+    }
+}
+
+fn lookup_name(table: &[(&str, u64)], name: &str) -> Option<u64> {
+    table
+        .iter()
+        .find(|(have, _)| have.eq_ignore_ascii_case(name))
+        .map(|(_, value)| *value)
+}
+
+fn exact_name(table: &'static [(&'static str, u64)], value: u64) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(_, have)| *have == value)
+        .map(|(name, _)| *name)
+}
+
+fn decode_dlopen(value: u64) -> Option<String> {
+    if value == 0 {
+        return Some("RTLD_LOCAL".into());
+    }
+    if let Some(name) = exact_name(DLOPEN, value) {
+        if name != "RTLD_BINDING_MASK" {
+            return Some(name.to_string());
+        }
+    }
+    let mut parts = Vec::new();
+    let mut rest = value;
+    match rest & 0x3 {
+        1 => {
+            parts.push("RTLD_LAZY");
+            rest &= !0x3;
+        }
+        2 => {
+            parts.push("RTLD_NOW");
+            rest &= !0x3;
+        }
+        _ => {}
+    }
+    take_bits(
+        &mut rest,
+        &mut parts,
+        &[
+            ("RTLD_NOLOAD", 0x00004),
+            ("RTLD_DEEPBIND", 0x00008),
+            ("RTLD_GLOBAL", 0x00100),
+            ("RTLD_NODELETE", 0x01000),
+        ],
+    );
+    finish_flags(parts, rest)
+}
+
+fn decode_prot(value: u64) -> Option<String> {
+    if value == 0 {
+        return Some("PROT_NONE".into());
+    }
+    if let Some(name) = exact_name(PROT, value) {
+        return Some(name.to_string());
+    }
+    let mut parts = Vec::new();
+    let mut rest = value;
+    take_bits(
+        &mut rest,
+        &mut parts,
+        &[
+            ("PROT_READ", 0x1),
+            ("PROT_WRITE", 0x2),
+            ("PROT_EXEC", 0x4),
+            ("PROT_GROWSDOWN", 0x0100_0000),
+            ("PROT_GROWSUP", 0x0200_0000),
+        ],
+    );
+    finish_flags(parts, rest)
+}
+
+fn decode_map(value: u64) -> Option<String> {
+    if let Some(name) = exact_name(MAP, value) {
+        if name != "MAP_TYPE" && name != "MAP_ANON" {
+            return Some(name.to_string());
+        }
+    }
+    let mut parts = Vec::new();
+    let mut rest = value;
+    match rest & 0x0f {
+        0x01 => {
+            parts.push("MAP_SHARED");
+            rest &= !0x0f;
+        }
+        0x02 => {
+            parts.push("MAP_PRIVATE");
+            rest &= !0x0f;
+        }
+        0x03 => {
+            parts.push("MAP_SHARED_VALIDATE");
+            rest &= !0x0f;
+        }
+        _ => {}
+    }
+    take_bits(
+        &mut rest,
+        &mut parts,
+        &[
+            ("MAP_FIXED", 0x10),
+            ("MAP_ANONYMOUS", 0x20),
+            ("MAP_GROWSDOWN", 0x00100),
+            ("MAP_DENYWRITE", 0x00800),
+            ("MAP_EXECUTABLE", 0x01000),
+            ("MAP_LOCKED", 0x02000),
+            ("MAP_NORESERVE", 0x04000),
+            ("MAP_POPULATE", 0x08000),
+            ("MAP_NONBLOCK", 0x10000),
+            ("MAP_STACK", 0x20000),
+            ("MAP_HUGETLB", 0x40000),
+            ("MAP_SYNC", 0x80000),
+            ("MAP_FIXED_NOREPLACE", 0x10_0000),
+        ],
+    );
+    finish_flags(parts, rest)
+}
+
+fn decode_open(value: u64) -> Option<String> {
+    if value == 0 {
+        return Some("O_RDONLY".into());
+    }
+    if let Some(name) = exact_name(OPEN, value) {
+        if name != "O_ACCMODE" && name != "O_NDELAY" {
+            return Some(name.to_string());
+        }
+    }
+    let mut parts = Vec::new();
+    let mut rest = value;
+    if rest & 0x41_0000 == 0x41_0000 {
+        parts.push("O_TMPFILE");
+        rest &= !0x41_0000;
+    } else if rest & 0x10_1000 == 0x10_1000 {
+        parts.push("O_SYNC");
+        rest &= !0x10_1000;
+    }
+    match rest & 0x3 {
+        1 => {
+            parts.push("O_WRONLY");
+            rest &= !0x3;
+        }
+        2 => {
+            parts.push("O_RDWR");
+            rest &= !0x3;
+        }
+        _ => {}
+    }
+    take_bits(
+        &mut rest,
+        &mut parts,
+        &[
+            ("O_CREAT", 0x40),
+            ("O_EXCL", 0x80),
+            ("O_NOCTTY", 0x100),
+            ("O_TRUNC", 0x200),
+            ("O_APPEND", 0x400),
+            ("O_NONBLOCK", 0x800),
+            ("O_DSYNC", 0x1000),
+            ("O_ASYNC", 0x2000),
+            ("O_DIRECT", 0x4000),
+            ("O_LARGEFILE", 0x8000),
+            ("O_DIRECTORY", 0x1_0000),
+            ("O_NOFOLLOW", 0x2_0000),
+            ("O_NOATIME", 0x4_0000),
+            ("O_CLOEXEC", 0x8_0000),
+            ("O_PATH", 0x20_0000),
+        ],
+    );
+    finish_flags(parts, rest)
+}
+
+fn take_bits(rest: &mut u64, parts: &mut Vec<&'static str>, flags: &[(&'static str, u64)]) {
+    for (name, bit) in flags {
+        if *bit != 0 && *rest & *bit == *bit {
+            parts.push(*name);
+            *rest &= !*bit;
+        }
+    }
+}
+
+fn finish_flags(parts: Vec<&str>, rest: u64) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut text = parts.join("|");
+    if rest != 0 {
+        text.push_str(&format!("|{rest:#x}"));
+    }
+    Some(text)
 }
 
 fn api_base(name: &str) -> &str {
@@ -201,5 +575,52 @@ mod tests {
         for pair in APIS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "{} then {}", pair[0].0, pair[1].0);
         }
+    }
+
+    #[test]
+    fn linux_constants_have_the_header_values() {
+        assert_eq!(constant_value("CLOCK_MONOTONIC"), Some(1));
+        assert_eq!(constant_value("RTLD_NOW"), Some(2));
+        assert_eq!(constant_value("SIGTERM"), Some(15));
+        assert_eq!(constant_value("PROT_READ"), Some(1));
+        assert_eq!(constant_value("MAP_PRIVATE"), Some(2));
+        assert_eq!(constant_value("O_RDWR"), Some(2));
+        assert_eq!(constant_value("WM_PAINT"), None);
+        assert_eq!(arg_kind("clock_gettime@plt", "clk"), Some(ConstKind::Clock));
+        assert_eq!(arg_kind("dlopen", "flags"), Some(ConstKind::Dlopen));
+        assert_eq!(arg_kind("usleep", "usec"), None);
+    }
+
+    #[test]
+    fn flag_words_decode_as_a_sum_of_names() {
+        assert_eq!(
+            named_const(ConstKind::Clock, 1).as_deref(),
+            Some("CLOCK_MONOTONIC")
+        );
+        assert_eq!(
+            named_const(ConstKind::Dlopen, 2).as_deref(),
+            Some("RTLD_NOW")
+        );
+        assert_eq!(
+            named_const(ConstKind::Dlopen, 0x102).as_deref(),
+            Some("RTLD_NOW|RTLD_GLOBAL")
+        );
+        assert_eq!(
+            named_const(ConstKind::Prot, 3).as_deref(),
+            Some("PROT_READ|PROT_WRITE")
+        );
+        assert_eq!(
+            named_const(ConstKind::Map, 0x22).as_deref(),
+            Some("MAP_PRIVATE|MAP_ANONYMOUS")
+        );
+        assert_eq!(
+            named_const(ConstKind::Open, 0x42).as_deref(),
+            Some("O_RDWR|O_CREAT")
+        );
+        assert_eq!(
+            named_const(ConstKind::Signal, 15).as_deref(),
+            Some("SIGTERM")
+        );
+        assert_eq!(named_const(ConstKind::Clock, 99), None);
     }
 }

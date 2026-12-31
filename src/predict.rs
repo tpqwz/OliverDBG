@@ -25,8 +25,9 @@ pub struct Site {
     pub addr: u64,
     /// Listing text, already marked with `=>`. Empty when nothing is known.
     pub note: String,
-    /// SysV integer arguments that are constants. `None` when that register is unknown.
-    pub args: [Option<u64>; 6],
+    /// SysV integer arguments. A constant, a known address, or a stack slot.
+    /// `None` when that register is unknown.
+    pub args: [Option<Value>; 6],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,7 +263,7 @@ fn site_of(state: State, insn: &Instruction) -> Site {
     if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
         const ARG: [usize; 6] = [7, 6, 2, 1, 8, 9];
         for (slot, index) in ARG.iter().copied().enumerate() {
-            if let Slot::Known(Value::Const(value)) = state.gpr[index] {
+            if let Slot::Known(value) = state.gpr[index] {
                 args[slot] = Some(value);
             }
         }
@@ -272,6 +273,28 @@ fn site_of(state: State, insn: &Instruction) -> Site {
         note,
         args,
     }
+}
+
+/// Listing text for a predicted argument or register value.
+pub fn show_value(value: Value) -> String {
+    show(value, "rax")
+}
+
+/// GPR index 0..15 when this instruction writes that register.
+pub fn written_gpr(bytes: &[u8], ip: u64) -> Option<usize> {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+    if insn.is_invalid() || insn.len() == 0 {
+        return None;
+    }
+    write_names(&insn).into_iter().next().map(|(index, _)| index)
+}
+
+/// SysV argument slot 0..5 for a GPR index, if that register is an argument.
+pub fn sysv_slot(gpr: usize) -> Option<usize> {
+    const ARG: [usize; 6] = [7, 6, 2, 1, 8, 9];
+    ARG.iter().position(|&index| index == gpr)
 }
 
 fn show(value: Value, name: &str) -> String {
@@ -832,8 +855,27 @@ mod tests {
         let code = [0xbf, 0x34, 0x12, 0x00, 0x00, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3];
         let found = predict(&code, 0x1000, &[]);
         let call = found.get(&0x1005).expect("call");
-        assert_eq!(call.args[0], Some(0x1234));
+        assert_eq!(call.args[0], Some(Value::Const(0x1234)));
         assert!(call.note.contains("rdi=0x1234") || call.note.contains("edi=0x1234"), "{}", call.note);
+    }
+
+    #[test]
+    fn call_records_a_stack_slot_argument() {
+        // lea rdi, [rsp-0x10]; call helper; ret; helper: ret
+        let code = [0x48, 0x8d, 0x7c, 0x24, 0xf0, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3];
+        let found = predict(&code, 0x1000, &[]);
+        let call = found.get(&0x1005).expect("call");
+        assert_eq!(call.args[0], Some(Value::Stack(-0x10)));
+        assert!(call.note.contains("rdi=rsp-0x10"), "{}", call.note);
+    }
+
+    #[test]
+    fn call_records_a_known_address_argument() {
+        // lea rdi, [rip+0]; call helper; ret; helper: ret
+        let code = [0x48, 0x8d, 0x3d, 0x00, 0x00, 0x00, 0x00, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3];
+        let found = predict(&code, 0x1000, &[]);
+        let call = found.get(&0x1007).expect("call");
+        assert_eq!(call.args[0], Some(Value::Const(0x1007)));
     }
 
     #[test]
