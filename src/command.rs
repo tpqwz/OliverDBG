@@ -1294,9 +1294,14 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
     Ok(out)
 }
 
+const DUMP_USAGE: &str = "dump f32|f64|utf16|dis|ascii|addr|u8|u16|u32|u64|i8|i16|i32|i64|x8|x16|x32|x64 <addr>";
+
 fn cmd_dump(dbg: &Debugger, args: &[String]) -> Result<String> {
-    let kind = args.first().map(|s| s.to_ascii_lowercase()).ok_or_else(|| err("dump f32|f64|utf16|dis <addr>"))?;
-    let addr = dbg.eval(args.get(1).ok_or_else(|| err("dump f32|f64|utf16|dis <addr>"))?)?;
+    let kind = args.first().map(|s| s.to_ascii_lowercase()).ok_or_else(|| err(DUMP_USAGE))?;
+    let addr = dbg.eval(args.get(1).ok_or_else(|| err(DUMP_USAGE))?)?;
+    if let Some((width, view)) = int_dump_kind(&kind) {
+        return cmd_dump_int(dbg, addr, args, width, view);
+    }
     match kind.as_str() {
         "f32" => {
             let n = opt_usize(args, 2, 1)?.clamp(1, 64);
@@ -1352,8 +1357,59 @@ fn cmd_dump(dbg: &Debugger, args: &[String]) -> Result<String> {
             }
             Ok(out)
         }
-        _ => Err(err("dump f32|f64|utf16|dis|ascii|addr <addr>")),
+        _ => Err(err(DUMP_USAGE)),
     }
+}
+
+fn int_dump_kind(kind: &str) -> Option<(usize, char)> {
+    let view = kind.chars().next()?;
+    if view != 'u' && view != 'i' && view != 'x' {
+        return None;
+    }
+    let width = match &kind[1..] {
+        "8" => 1,
+        "16" => 2,
+        "32" => 4,
+        "64" => 8,
+        _ => return None,
+    };
+    Some((width, view))
+}
+
+fn le_int(chunk: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..chunk.len()].copy_from_slice(chunk);
+    u64::from_le_bytes(buf)
+}
+
+fn fmt_int(value: u64, width: usize, view: char) -> String {
+    match view {
+        'i' => match width {
+            1 => format!("{}", value as i8),
+            2 => format!("{}", value as i16),
+            4 => format!("{}", value as i32),
+            _ => format!("{}", value as i64),
+        },
+        'x' => format!("{:0width$x}", value, width = width * 2),
+        _ => format!("{value}"),
+    }
+}
+
+fn cmd_dump_int(dbg: &Debugger, addr: u64, args: &[String], width: usize, view: char) -> Result<String> {
+    let n = opt_usize(args, 2, 1)?.clamp(1, 64);
+    let bytes = dbg.read_mem(addr, n * width)?;
+    let mut out = String::new();
+    for (i, chunk) in bytes.chunks(width).enumerate() {
+        if chunk.len() < width {
+            break;
+        }
+        out.push_str(&format!(
+            "{:016x}  {}\n",
+            addr + i as u64 * width as u64,
+            fmt_int(le_int(chunk), width, view)
+        ));
+    }
+    Ok(out)
 }
 
 fn cmd_db(dbg: &Debugger, args: &[String]) -> Result<String> {
@@ -1911,7 +1967,8 @@ back | fwd                 earlier or later disassembly address. the window keep
 bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
 explain [expr]             selected instruction: operands, jump, incoming
 db <expr> [len]            hex dump
-dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
+dump f32|f64|utf16|dis|ascii|addr <expr>   float, UTF-16, disassembly, ASCII, or address
+dump u8|u16|u32|u64 <expr> [count]   unsigned integers. i8|i16|i32|i64 signed. x8|x16|x32|x64 hexadecimal. db stays the byte hex dump
 elf [module]               ELF header, segments, sections, and named relocations of the program or a module
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
 source [files|file|file:line]  list source files, or show one file. file:line is decimal. no argument follows the instruction pointer
@@ -2036,6 +2093,10 @@ mod tests {
         assert!(help.contains("a jump from outside may land between the parts unless nojumps is set"));
         assert!(help.contains("searchhist [n]"));
         assert!(help.contains("module!name"));
+        assert!(help.contains("dump u8|u16|u32|u64"));
+        assert!(help.contains("i8|i16|i32|i64"));
+        assert!(help.contains("x8|x16|x32|x64"));
+        assert!(help.contains("ascii|addr"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
