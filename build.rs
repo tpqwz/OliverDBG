@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/cxx.cpp");
     println!("cargo:rerun-if-changed=fixtures/buildid.c");
     println!("cargo:rerun-if-changed=fixtures/largesym.c");
+    println!("cargo:rerun-if-changed=fixtures/sigcopy.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -123,6 +124,31 @@ fn main() {
         .expect("objcopy");
     if !status.success() {
         panic!("objcopy --add-gnu-debuglink failed");
+    }
+
+    let sigcopy = out.join("sigcopy");
+    let status = Command::new("gcc")
+        .args([
+            "-nostdlib",
+            "-static",
+            "-fcf-protection=none",
+            "-fno-asynchronous-unwind-tables",
+            "fixtures/sigcopy.c",
+            "-o",
+        ])
+        .arg(&sigcopy)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/sigcopy.c");
+    }
+    let status = Command::new("strip")
+        .args(["--strip-all"])
+        .arg(&sigcopy)
+        .status()
+        .expect("strip");
+    if !status.success() {
+        panic!("strip failed for fixtures/sigcopy.c");
     }
 
     let stripped = out.join("stripped");

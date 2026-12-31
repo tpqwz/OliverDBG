@@ -8,6 +8,7 @@ pub mod decomp;
 pub mod disasm;
 pub mod error;
 pub mod history;
+pub mod libsig;
 pub mod lua;
 pub mod expr;
 pub mod model;

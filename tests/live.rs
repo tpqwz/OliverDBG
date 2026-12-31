@@ -18,6 +18,10 @@ fn xrefstr() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("xrefstr")
 }
 
+fn sigcopy() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("sigcopy")
+}
+
 fn wide() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("wide")
 }
@@ -2645,13 +2649,7 @@ fn analysis_covers_switches_limits_refs_and_a_signature() {
     let close = dbg.disasm(dbg.symbol("cycle_extra").unwrap(), 24).unwrap();
     assert!(close.iter().any(|row| row.comment.contains("dlclose(handle)")), "{close:?}");
     let sig = dbg.command("sig").unwrap();
-    assert!(sig.contains("dec_ecx"), "{sig}");
-    let spin = dbg.symbol("spin_back").unwrap();
-    let line = sig.lines().find(|line| line.starts_with("dec_ecx")).unwrap();
-    let addr = u64::from_str_radix(line.split_whitespace().nth(1).unwrap().trim_start_matches("0x"), 16).unwrap();
-    let bytes = dbg.read_mem(addr, 2).unwrap();
-    assert_eq!(bytes, vec![0xff, 0xc9], "{sig}");
-    let _ = spin;
+    assert!(!sig.contains("dec_ecx"), "{sig}");
 }
 
 #[test]
@@ -5089,4 +5087,67 @@ fn search_and_reference_results_keep_a_follow_address() {
         );
     }
     assert_eq!(dbg.command("find oliverdbg-unique-string").expect("find again"), found);
+}
+
+fn sig_addr(text: &str, name: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("{name} missing:\n{text}"));
+    u64::from_str_radix(line.split_whitespace().nth(1).unwrap().trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("bad sig line {line}"))
+}
+
+#[test]
+fn sig_names_library_wrappers_in_a_stripped_copy() {
+    let dbg = fresh();
+    let stop = dbg.launch(&sigcopy(), &[]).expect("launch sigcopy");
+    let _bomb = Bomb::arm(stop.pid);
+    assert!(dbg.symbol("getpid").is_err(), "stripped copy still has a getpid symbol");
+    let before = dbg.command("names getpid").unwrap_or_default();
+    assert!(!before.to_ascii_lowercase().contains("getpid"), "{before}");
+
+    let sig = dbg.command("sig").expect("sig");
+    assert!(!sig.contains("dec_ecx"), "{sig}");
+    let getpid = sig_addr(&sig, "getpid");
+    let gettid = sig_addr(&sig, "gettid");
+    let pause = sig_addr(&sig, "pause");
+    assert_ne!(getpid, gettid, "{sig}");
+    assert_eq!(dbg.read_mem(getpid, 4).unwrap(), vec![0xf3, 0x0f, 0x1e, 0xfa], "{sig}");
+    assert_eq!(dbg.read_mem(getpid + 4, 5).unwrap(), vec![0xb8, 0x27, 0x00, 0x00, 0x00], "{sig}");
+    assert_eq!(dbg.eval("getpid").expect("eval getpid"), getpid);
+    assert_eq!(dbg.eval("gettid").expect("eval gettid"), gettid);
+    assert_eq!(dbg.eval("pause").expect("eval pause"), pause);
+    let names = dbg.command("names getpid").expect("names");
+    assert!(names.contains(&format!("{getpid:#x}")) || names.to_ascii_lowercase().contains("getpid"), "{names}");
+    let only = dbg.command("sig getpid").expect("sig getpid");
+    assert!(only.lines().all(|line| line.starts_with("getpid ")), "{only}");
+    assert!(only.contains(&format!("{getpid:#x}")), "{only}");
+}
+
+#[test]
+fn sig_finds_libc_getpid_and_a_planted_wrapper() {
+    let (dbg, _bomb) = launched();
+    let main = dbg.symbol("main").expect("main");
+    run_until(&dbg, main);
+    let libc_getpid = dbg.eval("getpid").expect("libc getpid");
+    let sig = dbg.command("sig getpid").expect("sig getpid");
+    assert!(
+        sig.lines().any(|line| line.contains(&format!("{libc_getpid:#x}"))),
+        "libc getpid {libc_getpid:#x} missing:\n{sig}"
+    );
+
+    let text = dbg.command("mapalloc 1000").expect("alloc");
+    let page = u64::from_str_radix(text.trim_start_matches("0x"), 16).expect(&text);
+    let wrapper = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 0x6e, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
+    ];
+    dbg.write_mem(page, &wrapper, false).expect("plant getppid");
+    dbg.command(&format!("mapprot {page:x} rx")).expect("rx");
+    let planted = dbg.command("sig getppid").expect("sig getppid");
+    assert!(
+        planted.lines().any(|line| line.contains(&format!("{page:#x}"))),
+        "planted getppid {page:#x} missing:\n{planted}"
+    );
+    assert!(!planted.contains("dec_ecx"), "{planted}");
 }
