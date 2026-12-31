@@ -10235,7 +10235,11 @@ fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
     if imprecise && query_ops.len() == 1 && hay_ops.len() != 1 {
         let matched = operand_match(query_ops[0], hay_ops[0], binds);
         // `r8` is also a register name. Match that destination spelling, not a later operand.
-        return matched || (query_ops[0] == "r8" && hay_ops[0] == "r8");
+        if matched || (query_ops[0] == "r8" && hay_ops[0] == "r8") {
+            return true;
+        }
+        // Linux listings put the TLS canary prefix on the source, as in `mov rax,fs:[28h]`.
+        return query_ops[0] == "seg" && hay_ops.iter().skip(1).any(|have| operand_match("seg", have, binds));
     }
     if query_ops.len() != hay_ops.len() {
         return false;
@@ -10318,7 +10322,10 @@ fn is_fcmovcc_mnem(mnem: &str) -> bool {
 fn query_imprecise(rest: &str) -> bool {
     rest.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| {
-            matches!(token, "any" | "const" | "r8" | "r16" | "r32" | "r64") || depending_reg(token).is_some()
+            matches!(
+                token,
+                "any" | "const" | "r8" | "r16" | "r32" | "r64" | "ssereg" | "fpureg" | "mmxreg" | "seg" | "crreg" | "drreg"
+            ) || depending_reg(token).is_some()
         })
 }
 
@@ -10333,6 +10340,12 @@ fn operand_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
         // `R8` is the 8-bit class. The register named `r8` still matches that spelling,
         // but a memory operand that only uses `r8` in the address is not an 8-bit destination.
         return bare_reg_class(have, bits) || (want == "r8" && have.trim() == "r8");
+    }
+    if extra_reg_class(want).is_some() {
+        // A class token names a register of that class. A memory operand that only uses
+        // the class register in the address is not a bare destination. `SEG` also matches
+        // the prefixed form the listing prints, such as `fs:[28h]`.
+        return bare_extra_class(have, want);
     }
     if let Some((which, bits)) = depending_reg(want) {
         return bind_bare_dep(binds, which, bits, have);
@@ -10406,6 +10419,96 @@ fn reg_class(token: &str) -> Option<u8> {
         "r32" => Some(32),
         "r64" => Some(64),
         _ => None,
+    }
+}
+
+fn extra_reg_class(token: &str) -> Option<&'static str> {
+    match token {
+        "ssereg" => Some("ssereg"),
+        "fpureg" => Some("fpureg"),
+        "mmxreg" => Some("mmxreg"),
+        "seg" => Some("seg"),
+        "crreg" => Some("crreg"),
+        "drreg" => Some("drreg"),
+        _ => None,
+    }
+}
+
+fn bare_extra_class(have: &str, class: &str) -> bool {
+    match class {
+        "ssereg" => is_sse_reg(have.trim()),
+        "fpureg" => is_fpu_reg(have.trim()),
+        "mmxreg" => is_mmx_reg(have.trim()),
+        "seg" => is_seg_reg(have.trim()) || seg_prefixed_mem(have),
+        "crreg" => is_cr_reg(have.trim()),
+        "drreg" => is_dr_reg(have.trim()),
+        _ => false,
+    }
+}
+
+fn is_sse_reg(name: &str) -> bool {
+    matches!(
+        name,
+        "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5" | "xmm6" | "xmm7" | "xmm8" | "xmm9" | "xmm10"
+            | "xmm11" | "xmm12" | "xmm13" | "xmm14" | "xmm15"
+    )
+}
+
+fn is_fpu_reg(name: &str) -> bool {
+    matches!(name, "st" | "st(0)" | "st(1)" | "st(2)" | "st(3)" | "st(4)" | "st(5)" | "st(6)" | "st(7)")
+}
+
+fn is_mmx_reg(name: &str) -> bool {
+    matches!(name, "mm0" | "mm1" | "mm2" | "mm3" | "mm4" | "mm5" | "mm6" | "mm7")
+}
+
+fn is_seg_reg(name: &str) -> bool {
+    matches!(name, "es" | "cs" | "ss" | "ds" | "fs" | "gs")
+}
+
+fn is_cr_reg(name: &str) -> bool {
+    matches!(name, "cr0" | "cr1" | "cr2" | "cr3" | "cr4" | "cr5" | "cr6" | "cr7")
+}
+
+fn is_dr_reg(name: &str) -> bool {
+    matches!(name, "dr0" | "dr1" | "dr2" | "dr3" | "dr4" | "dr5" | "dr6" | "dr7")
+}
+
+fn seg_prefix_name(operand: &str) -> Option<&str> {
+    let text = operand.trim();
+    let bracket = text.find('[')?;
+    let prefix = text[..bracket].trim().strip_suffix(':')?.trim();
+    is_seg_reg(prefix).then_some(prefix)
+}
+
+fn seg_prefixed_mem(operand: &str) -> bool {
+    seg_prefix_name(operand).is_some() && memory_inner(operand).is_some()
+}
+
+fn want_seg_prefix(want: &str) -> Option<&str> {
+    let text = want.trim();
+    let bracket = text.find('[')?;
+    let prefix = text[..bracket].trim().strip_suffix(':')?.trim();
+    if prefix == "seg" || is_seg_reg(prefix) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn address_reg(token: &str) -> bool {
+    reg_width(token).is_some() || is_sse_reg(token) || is_mmx_reg(token) || is_seg_reg(token) || is_cr_reg(token) || is_dr_reg(token)
+}
+
+fn extra_class_in_address(class: &str, have_regs: &[String], have: &str) -> bool {
+    match class {
+        "ssereg" => have_regs.iter().any(|reg| is_sse_reg(reg)),
+        "fpureg" => have_regs.iter().any(|reg| is_fpu_reg(reg)),
+        "mmxreg" => have_regs.iter().any(|reg| is_mmx_reg(reg)),
+        "seg" => seg_prefixed_mem(have) || have_regs.iter().any(|reg| is_seg_reg(reg)),
+        "crreg" => have_regs.iter().any(|reg| is_cr_reg(reg)),
+        "drreg" => have_regs.iter().any(|reg| is_dr_reg(reg)),
+        _ => false,
     }
 }
 
@@ -10484,10 +10587,18 @@ fn memory_pattern_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
     let Some(have_inner) = memory_inner(have) else {
         return false;
     };
+    if let Some(prefix) = want_seg_prefix(want) {
+        let Some(have_prefix) = seg_prefix_name(have) else {
+            return false;
+        };
+        if prefix != "seg" && prefix != have_prefix {
+            return false;
+        }
+    }
     let have_regs = register_tokens(have_inner);
     let have_disp = memory_displacements(have_inner);
     let tokens = memory_tokens(want_inner);
-    memory_tokens_match(&tokens, 0, &have_regs, &have_disp, binds)
+    memory_tokens_match(&tokens, 0, &have_regs, &have_disp, have, binds)
 }
 
 fn memory_tokens_match(
@@ -10495,26 +10606,31 @@ fn memory_tokens_match(
     index: usize,
     have_regs: &[String],
     have_disp: &[String],
+    have: &str,
     binds: &mut DepBind,
 ) -> bool {
     let Some(token) = tokens.get(index) else {
         return true;
     };
     if token == "any" {
-        return memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+        return memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
     }
     if token == "const" {
-        return !have_disp.is_empty() && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+        return !have_disp.is_empty() && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
     }
     if let Some(bits) = reg_class(token) {
         let class_hit = have_regs.iter().any(|reg| reg_width(reg) == Some(bits));
         let named_r8 = token == "r8" && have_regs.iter().any(|reg| reg == "r8");
-        return (class_hit || named_r8) && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+        return (class_hit || named_r8) && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
+    }
+    if extra_reg_class(token).is_some() {
+        return extra_class_in_address(token, have_regs, have)
+            && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
     }
     if let Some((which, bits)) = depending_reg(token) {
         if let Some(bound) = binds.slot[which][width_slot(bits)].clone() {
             return have_regs.iter().any(|reg| reg == &bound)
-                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
         }
         for reg in have_regs {
             if reg_width(reg) != Some(bits) {
@@ -10522,7 +10638,7 @@ fn memory_tokens_match(
             }
             let mut next = binds.clone();
             if bind_dep_name(&mut next, which, bits, reg)
-                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, &mut next)
+                && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, &mut next)
             {
                 *binds = next;
                 return true;
@@ -10530,14 +10646,14 @@ fn memory_tokens_match(
         }
         return false;
     }
-    if reg_width(token).is_some() {
+    if address_reg(token) {
         return have_regs.iter().any(|reg| reg == token)
-            && memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds);
+            && memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds);
     }
     if is_const_text(token) && !have_disp.iter().any(|disp| disp == token) {
         return false;
     }
-    memory_tokens_match(tokens, index + 1, have_regs, have_disp, binds)
+    memory_tokens_match(tokens, index + 1, have_regs, have_disp, have, binds)
 }
 
 fn memory_tokens(inner: &str) -> Vec<String> {
@@ -10551,7 +10667,7 @@ fn memory_tokens(inner: &str) -> Vec<String> {
 fn register_tokens(text: &str) -> Vec<String> {
     memory_tokens(text)
         .into_iter()
-        .filter(|token| reg_width(token).is_some())
+        .filter(|token| address_reg(token))
         .collect()
 }
 
@@ -11933,6 +12049,48 @@ mod layout_tests {
         assert!(!asm_match("mov eax,ebx", "jcc"));
         assert!(!asm_match("mov eax,ebx", "setcc"));
         assert!(!asm_match("mov eax,ebx", "cmovcc"));
+    }
+
+    #[test]
+    fn operand_classes_match_sse_fpu_mmx_seg_cr_and_dr() {
+        assert!(asm_match("movq xmm0,rax", "movq ssereg"));
+        assert!(asm_match("movq xmm0,rax", "movq ssereg,r64"));
+        assert!(asm_match("movq xmm15,rax", "movq ssereg"));
+        assert!(asm_match("pinsrq xmm0,rax,1", "pinsrq ssereg"));
+        assert!(asm_match("movdqa xmm15,xmm0", "movdqa ssereg,ssereg"));
+        assert!(asm_match("vmovaps xmm0,xmm1", "vmovaps ssereg"));
+        assert!(!asm_match("vmovaps ymm0,ymm1", "vmovaps ssereg"));
+        assert!(!asm_match("movq rax,xmm0", "movq ssereg"));
+        assert!(!asm_match("movq [rax],xmm0", "movq ssereg"));
+        assert!(!asm_match("movq xmm0,rax", "movq xmm1,rax"));
+        assert!(asm_match("movq xmm0,rax", "movq xmm0,rax"));
+        assert!(asm_match("vpgatherdd xmm0,[rax+xmm1*4],xmm2", "vpgatherdd ssereg"));
+        assert!(asm_match("vpgatherdd xmm0,[rax+xmm1*4],xmm2", "vpgatherdd xmm0,[ssereg],ssereg"));
+        assert!(!asm_match("vpscatterdd [rax+xmm1*4],xmm0", "vpscatterdd ssereg"));
+        assert!(asm_match("fld st,st(1)", "fld fpureg"));
+        assert!(asm_match("fld st,qword ptr [rbp-8]", "fld fpureg"));
+        assert!(asm_match("fstp st(1),st", "fstp fpureg"));
+        assert!(!asm_match("fstp qword ptr [rbp-8],st", "fstp fpureg"));
+        assert!(asm_match("fadd st,st(1)", "fadd fpureg,fpureg"));
+        assert!(asm_match("movq mm0,mm1", "movq mmxreg"));
+        assert!(asm_match("movq mm7,[rax]", "movq mmxreg"));
+        assert!(!asm_match("movq xmm0,rax", "movq mmxreg"));
+        assert!(!asm_match("movq [rax],mm0", "movq mmxreg"));
+        assert!(asm_match("mov rax,fs:[28h]", "mov seg"));
+        assert!(asm_match("mov rax,fs:[28h]", "mov r64,seg"));
+        assert!(asm_match("mov rax,fs:[28h]", "mov rax,seg:[const]"));
+        assert!(asm_match("mov fs,ax", "mov seg"));
+        assert!(asm_match("push fs", "push seg"));
+        assert!(!asm_match("mov rax,[rbp-8]", "mov seg"));
+        assert!(asm_match("mov cr0,rax", "mov crreg"));
+        assert!(asm_match("mov cr7,rax", "mov crreg,r64"));
+        assert!(!asm_match("mov rax,cr0", "mov crreg"));
+        assert!(!asm_match("mov cr8,rax", "mov crreg"));
+        assert!(asm_match("mov dr0,rax", "mov drreg"));
+        assert!(asm_match("mov dr7,rax", "mov drreg,r64"));
+        assert!(!asm_match("mov rax,dr0", "mov drreg"));
+        assert!(!asm_match("mov eax,ebx", "mov ssereg"));
+        assert!(!asm_match("mov eax,ebx", "mov fpureg"));
     }
 
     #[test]
