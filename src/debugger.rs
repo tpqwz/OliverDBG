@@ -33,6 +33,8 @@ const TRAP_TRACE: i32 = 2;
 const SI_KERNEL: i32 = 0x80;
 /// Instructions `rtu` will step while the instruction pointer stays in system code.
 const TILL_USER_CAP: u32 = 2_000_000;
+/// Longest run of intervening instructions one `findseq ignore` gap may skip.
+const MAX_SEQ_SKIP: usize = 8;
 
 /// Where a launch stops before the user continues. The loader is the default.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4779,14 +4781,25 @@ impl Inner {
         let mut index = 0;
         let mut last_only = false;
         let mut upward: Option<u64> = None;
-        if tokens.get(index) == Some(&"last") {
-            last_only = true;
-            index += 1;
-        }
-        if tokens.get(index) == Some(&"up") {
-            let addr = tokens.get(index + 1).ok_or_else(|| err("findseq up <addr> <insn> ; <insn>"))?;
-            upward = Some(self.eval(addr)?);
-            index += 2;
+        let mut ignore = false;
+        loop {
+            if tokens.get(index) == Some(&"last") {
+                last_only = true;
+                index += 1;
+                continue;
+            }
+            if tokens.get(index) == Some(&"up") {
+                let addr = tokens.get(index + 1).ok_or_else(|| err("findseq up <addr> <insn> ; <insn>"))?;
+                upward = Some(self.eval(addr)?);
+                index += 2;
+                continue;
+            }
+            if tokens.get(index) == Some(&"ignore") {
+                ignore = true;
+                index += 1;
+                continue;
+            }
+            break;
         }
         let query = tokens.get(index..).unwrap_or(&[]).join(" ");
         let parts: Vec<String> = query
@@ -4823,7 +4836,7 @@ impl Inner {
                 if insn.text.starts_with("db ") {
                     continue;
                 }
-                if let Some(row) = self.match_seq(&buf, region.start, &insn, &parts) {
+                if let Some(row) = self.match_seq(&buf, region.start, &insn, &parts, ignore) {
                     if let Some(addr) = row_addr(&row) {
                         let take = if last_only {
                             chosen.as_ref().is_none_or(|(prev, _)| addr > *prev)
@@ -4869,7 +4882,16 @@ impl Inner {
 
     /// Match `parts` from `first`. Adjacent instructions match as before. If the
     /// next decode is not the next part, one byte is skipped and decoding tries again.
-    fn match_seq(&self, buf: &[u8], base: u64, first: &disasm::Decoded, parts: &[String]) -> Option<String> {
+    /// `ignore` also skips whole intervening instructions that leave the sequence's
+    /// bound or named registers and flags alone, up to `MAX_SEQ_SKIP` in one gap.
+    fn match_seq(
+        &self,
+        buf: &[u8],
+        base: u64,
+        first: &disasm::Decoded,
+        parts: &[String],
+        ignore: bool,
+    ) -> Option<String> {
         let (hay, extra) = self.insn_hay(first);
         let mut binds = DepBind::new();
         if !asm_match_bind(&hay, &parts[0], &mut binds) {
@@ -4878,30 +4900,40 @@ impl Inner {
         let mut pieces = vec![seq_text(&first.text, &extra)];
         let mut cursor = first.next;
         let mut skipped = false;
-        for part in &parts[1..] {
-            let insn = decode_at(buf, base, cursor)?;
-            let (hay, extra) = self.insn_hay(&insn);
-            let before = binds.clone();
-            if asm_match_bind(&hay, part, &mut binds) {
+        for (offset, part) in parts[1..].iter().enumerate() {
+            let mut gap = 0usize;
+            loop {
+                let insn = decode_at(buf, base, cursor)?;
+                let (hay, extra) = self.insn_hay(&insn);
+                let before = binds.clone();
+                if asm_match_bind(&hay, part, &mut binds) {
+                    pieces.push(seq_text(&insn.text, &extra));
+                    cursor = insn.next;
+                    break;
+                }
+                binds = before;
+                if ignore && gap < MAX_SEQ_SKIP && seq_can_skip(&insn, parts, offset + 1, &binds) {
+                    pieces.push(format!("skip {}", seq_text(&insn.text, &extra)));
+                    cursor = insn.next;
+                    gap += 1;
+                    continue;
+                }
+                if skipped {
+                    return None;
+                }
+                let off = (cursor - base) as usize;
+                let byte = *buf.get(off)?;
+                let insn = decode_at(buf, base, cursor.wrapping_add(1))?;
+                let (hay, extra) = self.insn_hay(&insn);
+                if !asm_match_bind(&hay, part, &mut binds) {
+                    return None;
+                }
+                skipped = true;
+                pieces.push(format!("skip {byte:02x}"));
                 pieces.push(seq_text(&insn.text, &extra));
                 cursor = insn.next;
-                continue;
+                break;
             }
-            binds = before;
-            if skipped {
-                return None;
-            }
-            let off = (cursor - base) as usize;
-            let byte = *buf.get(off)?;
-            let insn = decode_at(buf, base, cursor.wrapping_add(1))?;
-            let (hay, extra) = self.insn_hay(&insn);
-            if !asm_match_bind(&hay, part, &mut binds) {
-                return None;
-            }
-            skipped = true;
-            pieces.push(format!("skip {byte:02x}"));
-            pieces.push(seq_text(&insn.text, &extra));
-            cursor = insn.next;
         }
         Some(format!("{:#x}  {}", first.addr, pieces.join(" ; ")))
     }
@@ -9954,6 +9986,193 @@ fn seq_text(text: &str, extra: &str) -> String {
     }
 }
 
+/// Registers and flags the remaining sequence parts still need left alone.
+struct SeqKeep {
+    gpr: u16,
+    flags: bool,
+}
+
+/// True when `insn` may sit in an `ignore` gap before `parts[from..]`.
+fn seq_can_skip(insn: &disasm::Decoded, parts: &[String], from: usize, binds: &DepBind) -> bool {
+    if insn.text.starts_with("db ") {
+        return false;
+    }
+    if matches!(insn.flow, Flow::Call | Flow::Branch | Flow::Return) {
+        return false;
+    }
+    let keep = seq_keep(parts, from, binds);
+    let Some((written, flags)) = disasm::insn_side_effects(&insn.bytes, insn.addr) else {
+        return false;
+    };
+    if keep.flags && flags {
+        return false;
+    }
+    written & keep.gpr == 0
+}
+
+fn seq_keep(parts: &[String], from: usize, binds: &DepBind) -> SeqKeep {
+    let mut keep = SeqKeep { gpr: 0, flags: false };
+    for slot in &binds.slot {
+        for name in slot.iter().flatten() {
+            if let Some(index) = gpr_family_name(name) {
+                keep.gpr |= 1 << index;
+            }
+        }
+    }
+    for part in parts.get(from..).unwrap_or(&[]) {
+        let (mnem, rest) = part
+            .split_once(char::is_whitespace)
+            .map(|(word, rest)| (word, rest.trim()))
+            .unwrap_or((part.as_str(), ""));
+        if query_reads_flags(mnem) {
+            keep.flags = true;
+        }
+        for token in memory_tokens(rest) {
+            if let Some((which, bits)) = depending_reg(&token) {
+                if let Some(name) = binds.slot[which][width_slot(bits)].as_deref() {
+                    if let Some(index) = gpr_family_name(name) {
+                        keep.gpr |= 1 << index;
+                    }
+                }
+                continue;
+            }
+            if reg_class(&token).is_some() {
+                continue;
+            }
+            if let Some(index) = gpr_family_name(&token) {
+                keep.gpr |= 1 << index;
+            }
+        }
+    }
+    keep
+}
+
+fn query_reads_flags(mnem: &str) -> bool {
+    matches!(
+        mnem,
+        "ja" | "jae"
+            | "jb"
+            | "jbe"
+            | "jc"
+            | "je"
+            | "jg"
+            | "jge"
+            | "jl"
+            | "jle"
+            | "jna"
+            | "jnae"
+            | "jnb"
+            | "jnbe"
+            | "jnc"
+            | "jne"
+            | "jng"
+            | "jnge"
+            | "jnl"
+            | "jnle"
+            | "jno"
+            | "jnp"
+            | "jns"
+            | "jnz"
+            | "jo"
+            | "jp"
+            | "jpe"
+            | "jpo"
+            | "js"
+            | "jz"
+            | "seta"
+            | "setae"
+            | "setb"
+            | "setbe"
+            | "setc"
+            | "sete"
+            | "setg"
+            | "setge"
+            | "setl"
+            | "setle"
+            | "setna"
+            | "setnae"
+            | "setnb"
+            | "setnbe"
+            | "setnc"
+            | "setne"
+            | "setng"
+            | "setnge"
+            | "setnl"
+            | "setnle"
+            | "setno"
+            | "setnp"
+            | "setns"
+            | "setnz"
+            | "seto"
+            | "setp"
+            | "setpe"
+            | "setpo"
+            | "sets"
+            | "setz"
+            | "cmova"
+            | "cmovae"
+            | "cmovb"
+            | "cmovbe"
+            | "cmovc"
+            | "cmove"
+            | "cmovg"
+            | "cmovge"
+            | "cmovl"
+            | "cmovle"
+            | "cmovna"
+            | "cmovnae"
+            | "cmovnb"
+            | "cmovnbe"
+            | "cmovnc"
+            | "cmovne"
+            | "cmovng"
+            | "cmovnge"
+            | "cmovnl"
+            | "cmovnle"
+            | "cmovno"
+            | "cmovnp"
+            | "cmovns"
+            | "cmovnz"
+            | "cmovo"
+            | "cmovp"
+            | "cmovpe"
+            | "cmovpo"
+            | "cmovs"
+            | "cmovz"
+            | "adc"
+            | "sbb"
+            | "rcl"
+            | "rcr"
+            | "adcx"
+            | "adox"
+            | "lahf"
+            | "pushf"
+            | "pushfq"
+    )
+}
+
+fn gpr_family_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "al" | "ah" | "ax" | "eax" | "rax" => 0,
+        "cl" | "ch" | "cx" | "ecx" | "rcx" => 1,
+        "dl" | "dh" | "dx" | "edx" | "rdx" => 2,
+        "bl" | "bh" | "bx" | "ebx" | "rbx" => 3,
+        "spl" | "sp" | "esp" | "rsp" => 4,
+        "bpl" | "bp" | "ebp" | "rbp" => 5,
+        "sil" | "si" | "esi" | "rsi" => 6,
+        "dil" | "di" | "edi" | "rdi" => 7,
+        "r8b" | "r8w" | "r8d" | "r8" => 8,
+        "r9b" | "r9w" | "r9d" | "r9" => 9,
+        "r10b" | "r10w" | "r10d" | "r10" => 10,
+        "r11b" | "r11w" | "r11d" | "r11" => 11,
+        "r12b" | "r12w" | "r12d" | "r12" => 12,
+        "r13b" | "r13w" | "r13d" | "r13" => 13,
+        "r14b" | "r14w" | "r14d" | "r14" => 14,
+        "r15b" | "r15w" | "r15d" | "r15" => 15,
+        _ => return None,
+    })
+}
+
 fn code_region(region: &Region) -> bool {
     region.executable
         && region.readable
@@ -11641,5 +11860,46 @@ mod layout_tests {
         assert!(asm_match_bind("mov eax,edx", "mov ra,rb", &mut pair));
         assert!(asm_match_bind("add eax,edx", "add ra,rb", &mut pair));
         assert!(!asm_match_bind("add eax,ecx", "add ra,rb", &mut pair));
+    }
+
+    #[test]
+    fn findseq_ignore_skips_an_instruction_that_leaves_bound_registers_alone() {
+        let mut binds = DepBind::new();
+        assert!(asm_match_bind("mov eax,[rbx+68h]", "mov ra,[const]", &mut binds));
+        let parts = vec!["mov ra,[const]".into(), "cmp ra,[const]".into()];
+        let leave = disasm::disassemble(&[0x8b, 0x73, 0x6c], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("mov esi");
+        assert!(seq_can_skip(&leave, &parts, 1, &binds), "{}", leave.text);
+        let overwrite = disasm::disassemble(&[0xb8, 0x01, 0x00, 0x00, 0x00], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("mov eax");
+        assert!(!seq_can_skip(&overwrite, &parts, 1, &binds), "{}", overwrite.text);
+        let frame = disasm::disassemble(&[0x48, 0x89, 0xe5], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("mov rbp,rsp");
+        let prologue = vec!["push rbp".into(), "sub rsp,const".into()];
+        assert!(seq_can_skip(&frame, &prologue, 1, &DepBind::new()), "{}", frame.text);
+        let call = disasm::disassemble(&[0xe8, 0x00, 0x00, 0x00, 0x00], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("call");
+        assert!(!seq_can_skip(&call, &parts, 1, &binds), "{}", call.text);
+        let jump = disasm::disassemble(&[0xe9, 0x00, 0x00, 0x00, 0x00], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("jmp");
+        assert!(!seq_can_skip(&jump, &parts, 1, &binds), "{}", jump.text);
+        let add = disasm::disassemble(&[0x83, 0xc6, 0x01], 0x1000, 1, 64)
+            .into_iter()
+            .next()
+            .expect("add esi");
+        let flags = vec!["cmp ra,const".into(), "je const".into()];
+        assert!(!seq_can_skip(&add, &flags, 1, &binds), "{}", add.text);
+        let nop = disasm::disassemble(&[0x90], 0x1000, 1, 64).into_iter().next().expect("nop");
+        assert!(seq_can_skip(&nop, &flags, 1, &binds), "{}", nop.text);
     }
 }
