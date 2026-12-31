@@ -1867,7 +1867,7 @@ elf [module]               ELF header, segments, sections, and named relocations
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
 source [files|file|file:line]  list source files, or show one file. file:line is decimal. no argument follows the instruction pointer
 eb <expr> <hex bytes>
-stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
+stack [count] | k          stack words of the current procedure are RETADDR, LOCAL.n, or ARG.n. the value still shows a C string, symbol, or module name when it is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 imports [module] | exports [module]  imported PLT and GOT names, and defined symbols of the executable or a module

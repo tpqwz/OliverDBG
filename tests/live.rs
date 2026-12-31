@@ -6044,6 +6044,166 @@ fn stack_vars_name_locals_args_and_retaddr() {
     assert_eq!(dbg.eval("LOCAL.1").expect("take7 LOCAL.1"), rsp7 - 0x10);
 }
 
+fn stack_row_at(dbg: &Debugger, addr: u64) -> (u64, String) {
+    let row = dbg
+        .stack(64)
+        .expect("stack")
+        .into_iter()
+        .find(|row| row.addr == addr)
+        .unwrap_or_else(|| panic!("stack missing {addr:#x}"));
+    (row.value, row.symbol)
+}
+
+fn step_until_stack_name(dbg: &Debugger, name: &str) {
+    let start = dbg.eval("rip").expect("rip");
+    for _ in 0..24 {
+        let rows = dbg.stack(64).expect("stack");
+        if rows.iter().any(|row| row.symbol.split_whitespace().next() == Some(name)) {
+            return;
+        }
+        dbg.command("si").expect("step");
+        let rip = dbg.eval("rip").expect("rip after step");
+        assert!(rip >= start && rip < start + 0x80, "left the procedure before {name}: {rip:#x}");
+    }
+    panic!("stack never named {name}: {:?}", dbg.stack(64).ok());
+}
+
+fn assert_take7_stack_names(dbg: &Debugger) {
+    let take7 = dbg.symbol("take7").expect("take7");
+    dbg.command(&format!("bp {take7:#x}")).expect("bp take7");
+    let stopped = dbg.command("call pass7");
+    let rip = dbg.eval("rip").expect("rip take7");
+    assert_eq!(rip, take7, "call pass7 did not stop at take7: {stopped:?}");
+    dbg.command(&format!("bc {take7:#x}")).expect("clear take7");
+    let rsp = dbg.eval("rsp").expect("rsp take7");
+    let (_, ret) = stack_row_at(dbg, rsp);
+    assert!(
+        ret.split_whitespace().next() == Some("RETADDR"),
+        "take7 return slot was not RETADDR: {ret:?}"
+    );
+    let arg_addr = dbg.eval("ARG.1").expect("ARG.1");
+    assert_eq!(arg_addr, rsp + 8);
+    let (arg_value, arg) = stack_row_at(dbg, arg_addr);
+    assert_eq!(arg_value, 7, "ARG.1 did not hold 0x7: {arg:?}");
+    assert!(
+        arg.split_whitespace().next() == Some("ARG.1"),
+        "take7 stack argument was not ARG.1: {arg:?}"
+    );
+    let printed = dbg.command("stack 24").expect("stack 24");
+    assert!(printed.contains("RETADDR"), "{printed}");
+    assert!(printed.contains("ARG.1"), "{printed}");
+
+    let take7 = dbg.eval("rip").expect("rip in take7");
+    for _ in 0..16 {
+        let rows = dbg.stack(64).expect("stack");
+        let spilled = rows.iter().any(|row| {
+            row.symbol.split_whitespace().next() == Some("LOCAL.6") && row.value == 6
+        });
+        if spilled {
+            break;
+        }
+        dbg.command("si").expect("step");
+        let rip = dbg.eval("rip").expect("rip after step");
+        assert!(rip >= take7 && rip < take7 + 0x50, "left take7 before the spills: {rip:#x}");
+    }
+    let rows = dbg.stack(64).expect("spill stack");
+    for (local, value) in [
+        ("LOCAL.1", 1),
+        ("LOCAL.2", 2),
+        ("LOCAL.3", 3),
+        ("LOCAL.4", 4),
+        ("LOCAL.5", 5),
+        ("LOCAL.6", 6),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.symbol.split_whitespace().next() == Some(local))
+            .unwrap_or_else(|| panic!("spill home {local} missing: {rows:?}"));
+        assert_eq!(row.value, value, "{local} did not hold the spilled argument: {row:?}");
+    }
+    let local1 = dbg.eval("LOCAL.1").expect("LOCAL.1");
+    let (_, home) = stack_row_at(dbg, local1);
+    assert!(
+        home.split_whitespace().next() == Some("LOCAL.1"),
+        "eval LOCAL.1 did not match the named slot: {home:?}"
+    );
+}
+
+fn assert_nfp_stack_names(dbg: &Debugger) {
+    let nfp = dbg.symbol("nfp_stack").expect("nfp_stack");
+    dbg.command(&format!("bp {nfp:#x}")).expect("bp nfp_stack");
+    let stopped = dbg.command("call parent 1");
+    let rip = dbg.eval("rip").expect("rip nfp_stack");
+    assert_eq!(rip, nfp, "call parent did not stop at nfp_stack: {stopped:?}");
+    dbg.command(&format!("bc {nfp:#x}")).expect("clear nfp");
+    // Entry still has rsp on RETADDR. The omitted frame pointer names locals after rsp drops.
+    dbg.command("si").expect("nfp endbr");
+    dbg.command("si").expect("nfp frame");
+    step_until_stack_name(dbg, "LOCAL.1");
+    let rsp = dbg.eval("rsp").expect("rsp nfp");
+    let rows = dbg.stack(64).expect("nfp stack");
+    let from_rsp = rows.iter().find(|row| row.addr == rsp).expect("nfp word at rsp");
+    assert!(
+        from_rsp.symbol.split_whitespace().next().is_some_and(|name| name.starts_with("LOCAL.")),
+        "nfp_stack did not name the word at rsp from rsp: {:?}",
+        from_rsp.symbol
+    );
+    let local1 = dbg.eval("LOCAL.1").expect("nfp LOCAL.1");
+    let (_, named) = stack_row_at(dbg, local1);
+    assert!(
+        named.split_whitespace().next() == Some("LOCAL.1"),
+        "nfp LOCAL.1 was not named: {named:?}"
+    );
+}
+
+#[test]
+fn stack_pane_names_retaddr_locals_and_args() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let before = dbg.stack(8).expect("main stack");
+    assert!(
+        before.iter().all(|row| {
+            let head = row.symbol.split_whitespace().next().unwrap_or("");
+            head != "ARG.2"
+        }),
+        "a word outside the current arguments was named: {before:?}"
+    );
+
+    let shown = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(
+        shown.contains("show_text(") && shown.contains("oliverdbg-guess-string"),
+        "guessed show_text log failed before the stack names: {shown}"
+    );
+
+    assert_nfp_stack_names(&dbg);
+    assert_take7_stack_names(&dbg);
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-stack-pane-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    assert_take7_stack_names(&stripped_dbg);
+    assert_nfp_stack_names(&stripped_dbg);
+    let _ = std::fs::remove_file(&stripped);
+}
+
 fn take7_call_comment(dbg: &Debugger, pass: u64) -> String {
     let rows = dbg.disasm(pass, 24).expect("pass7 rows");
     rows.into_iter()

@@ -1261,6 +1261,18 @@ fn memory_is_read(insn: &Instruction) -> bool {
     saw
 }
 
+/// Stack offset this instruction reads or writes, measured from procedure-entry `rsp`.
+pub fn insn_stack_offset(site: &Site, bytes: &[u8], ip: u64) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let insn = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
+    if insn.is_invalid() {
+        return None;
+    }
+    site_stack_offset(site, &insn)
+}
+
 fn site_stack_offset(site: &Site, insn: &Instruction) -> Option<i64> {
     for op in 0..insn.op_count() {
         if insn.op_kind(op) != OpKind::Memory || insn.is_ip_rel_memory_operand() {

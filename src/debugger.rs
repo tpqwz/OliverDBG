@@ -170,6 +170,7 @@ pub struct RegRow {
 pub struct StackWord {
     pub addr: u64,
     pub value: u64,
+    /// Slot name of the current procedure, then the value comment.
     pub symbol: String,
 }
 
@@ -1299,7 +1300,9 @@ impl Debugger {
         }
     }
     pub fn stack(&self, count: usize) -> Result<Vec<StackWord>> {
-        self.inner.borrow().stack(count)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_stack_preds();
+        inner.stack(count)
     }
     pub fn callstack(&self) -> Result<Vec<Frame>> {
         self.inner.borrow().callstack()
@@ -6874,17 +6877,117 @@ impl Inner {
 
     fn stack(&self, count: usize) -> Result<Vec<StackWord>> {
         let rsp = self.regs.as_ref().ok_or_else(|| err("no registers"))?.rsp;
+        // A spill home can sit below rsp. Start at the lowest local this procedure
+        // names so those homes are on the same dump as RETADDR and ARG.n.
+        let start = self.stack_dump_start(rsp);
         let mut out = Vec::new();
         for i in 0..count.min(64) {
-            let addr = rsp.wrapping_add(i as u64 * 8);
+            let addr = start.wrapping_add(i as u64 * 8);
             let Ok(value) = self.read_u64(addr) else { break };
             out.push(StackWord {
                 addr,
                 value,
-                symbol: self.note_of(value),
+                symbol: self.stack_comment(addr, value),
             });
         }
         Ok(out)
+    }
+
+    /// First stack word to print. Named locals of the current procedure that sit
+    /// below `rsp` are included. With no prediction the dump still starts at `rsp`.
+    fn stack_dump_start(&self, rsp: u64) -> u64 {
+        let Some((_, entry, lowest)) = self.stack_frame() else {
+            return rsp;
+        };
+        let Some(low) = lowest else {
+            return rsp;
+        };
+        let addr = add_offset(entry, low);
+        if addr < rsp && rsp - addr <= 64 * 8 {
+            addr
+        } else {
+            rsp
+        }
+    }
+
+    /// Procedure, entry `rsp`, and lowest named local offset of the current stop.
+    fn stack_frame(&self) -> Option<(u64, u64, Option<i64>)> {
+        let regs = self.regs.as_ref()?;
+        let proc = self.procedure_of(regs.rip)?;
+        let site = self.preds.get(&regs.rip)?;
+        let entry = if let Some(off) = site.rsp {
+            add_offset(regs.rsp, -off)
+        } else if let Some(off) = site.rbp {
+            add_offset(regs.rbp, -off)
+        } else {
+            return None;
+        };
+        Some((proc, entry, self.lowest_local(proc)))
+    }
+
+    /// Lowest 8-byte local slot this procedure accesses, from entry `rsp`.
+    fn lowest_local(&self, proc: u64) -> Option<i64> {
+        let end = self.function_end(proc);
+        let mut lowest = None;
+        for (addr, site) in &self.preds {
+            if *addr < proc || *addr >= end {
+                continue;
+            }
+            let Ok(bytes) = self.read_vec(*addr, 16) else {
+                continue;
+            };
+            let Some(off) = crate::predict::insn_stack_offset(site, &bytes, *addr) else {
+                continue;
+            };
+            let base = off.div_euclid(8) * 8;
+            if base < 0 {
+                lowest = Some(lowest.map_or(base, |have: i64| have.min(base)));
+            }
+        }
+        lowest
+    }
+
+    /// Slot name of the current procedure, then the value comment.
+    /// A word outside that procedure, or a stop with no prediction, keeps the value comment alone.
+    fn stack_comment(&self, addr: u64, value: u64) -> String {
+        let note = self.note_of(value);
+        match self.stack_word_name(addr) {
+            Some(name) if note.is_empty() => name,
+            Some(name) => format!("{name}  {note}"),
+            None => note,
+        }
+    }
+
+    /// `RETADDR`, `LOCAL.n`, or `ARG.n` for a word of the procedure that contains the stop.
+    /// The name uses the same entry `rsp` as `eval`. A stack argument is named only when
+    /// the guessed argument count of that procedure reaches it. DWARF is not read.
+    fn stack_word_name(&self, addr: u64) -> Option<String> {
+        let regs = self.regs.as_ref()?;
+        let proc = self.procedure_of(regs.rip)?;
+        let site = self.preds.get(&regs.rip)?;
+        let entry = if let Some(off) = site.rsp {
+            add_offset(regs.rsp, -off)
+        } else if let Some(off) = site.rbp {
+            add_offset(regs.rbp, -off)
+        } else {
+            return None;
+        };
+        let off = addr.wrapping_sub(entry) as i64;
+        let base = off.div_euclid(8) * 8;
+        if base >= 8 {
+            let index = (base / 8) as usize;
+            let stack_args = self.arities.get(&proc).copied().unwrap_or(0).saturating_sub(6);
+            if index > stack_args {
+                return None;
+            }
+        } else if base < 0 {
+            let allocated = addr >= regs.rsp && addr < entry;
+            let accessed = self.lowest_local(proc).is_some_and(|low| base >= low);
+            if !allocated && !accessed {
+                return None;
+            }
+        }
+        crate::predict::stack_name(off)
     }
 
     fn is_exec(&self, addr: u64) -> bool {
