@@ -4782,6 +4782,7 @@ impl Inner {
         let mut last_only = false;
         let mut upward: Option<u64> = None;
         let mut ignore = false;
+        let mut nojumps = false;
         loop {
             if tokens.get(index) == Some(&"last") {
                 last_only = true;
@@ -4799,6 +4800,11 @@ impl Inner {
                 index += 1;
                 continue;
             }
+            if tokens.get(index) == Some(&"nojumps") {
+                nojumps = true;
+                index += 1;
+                continue;
+            }
             break;
         }
         let query = tokens.get(index..).unwrap_or(&[]).join(" ");
@@ -4813,6 +4819,11 @@ impl Inner {
         if parts.len() > 8 {
             return Err(err("findseq accepts at most 8 instructions"));
         }
+        let jumps = if nojumps {
+            self.jump_sources()
+        } else {
+            HashMap::new()
+        };
         let mut hits = Vec::new();
         let mut chosen: Option<(u64, String)> = None;
         let mut seen = 0usize;
@@ -4836,7 +4847,10 @@ impl Inner {
                 if insn.text.starts_with("db ") {
                     continue;
                 }
-                if let Some(row) = self.match_seq(&buf, region.start, &insn, &parts, ignore) {
+                if let Some((row, end)) = self.match_seq(&buf, region.start, &insn, &parts, ignore) {
+                    if nojumps && outside_jump_lands(&jumps, insn.addr, end) {
+                        continue;
+                    }
                     if let Some(addr) = row_addr(&row) {
                         let take = if last_only {
                             chosen.as_ref().is_none_or(|(prev, _)| addr > *prev)
@@ -4884,6 +4898,7 @@ impl Inner {
     /// next decode is not the next part, one byte is skipped and decoding tries again.
     /// `ignore` also skips whole intervening instructions that leave the sequence's
     /// bound or named registers and flags alone, up to `MAX_SEQ_SKIP` in one gap.
+    /// The second value is the address after the last matched instruction.
     fn match_seq(
         &self,
         buf: &[u8],
@@ -4891,7 +4906,7 @@ impl Inner {
         first: &disasm::Decoded,
         parts: &[String],
         ignore: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, u64)> {
         let (hay, extra) = self.insn_hay(first);
         let mut binds = DepBind::new();
         if !asm_match_bind(&hay, &parts[0], &mut binds) {
@@ -4935,7 +4950,46 @@ impl Inner {
                 break;
             }
         }
-        Some(format!("{:#x}  {}", first.addr, pieces.join(" ; ")))
+        Some((format!("{:#x}  {}", first.addr, pieces.join(" ; ")), cursor))
+    }
+
+    /// Direct jump and conditional-jump sources, keyed by target.
+    fn jump_sources(&self) -> HashMap<u64, Vec<u64>> {
+        let mut jumps: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut seen = 0usize;
+        let mut scanned = 0usize;
+        for region in &self.maps {
+            if !code_region(region) {
+                continue;
+            }
+            let Some(buf) = self.read_search_mapping(region, &mut scanned) else {
+                continue;
+            };
+            if buf.is_empty() {
+                continue;
+            }
+            let cap = buf.len().max(1);
+            for insn in disasm::disassemble(&buf, region.start, cap, 64) {
+                seen += 1;
+                if seen > MAX_SEARCH_INSNS {
+                    return jumps;
+                }
+                if insn.text.starts_with("db ") {
+                    continue;
+                }
+                if !matches!(insn.flow, Flow::Branch | Flow::Cond) {
+                    continue;
+                }
+                let Some(target) = insn.target else {
+                    continue;
+                };
+                jumps.entry(target).or_default().push(insn.addr);
+            }
+            if seen > MAX_SEARCH_INSNS || scanned >= MAX_SEARCH_BYTES {
+                break;
+            }
+        }
+        jumps
     }
 
     fn find_const(&self, query: &str) -> Result<String> {
@@ -10181,6 +10235,24 @@ fn code_region(region: &Region) -> bool {
         && !region.path.contains("[vvar]")
 }
 
+/// True when a direct jump from outside `[start, end)` lands strictly after `start`.
+/// A jump whose source sits inside the same span is left alone.
+fn outside_jump_lands(jumps: &HashMap<u64, Vec<u64>>, start: u64, end: u64) -> bool {
+    if end <= start.saturating_add(1) {
+        return false;
+    }
+    let mut addr = start + 1;
+    while addr < end {
+        if let Some(froms) = jumps.get(&addr) {
+            if froms.iter().any(|from| *from < start || *from >= end) {
+                return true;
+            }
+        }
+        addr += 1;
+    }
+    false
+}
+
 fn decode_at(buf: &[u8], base: u64, addr: u64) -> Option<disasm::Decoded> {
     let off = addr.checked_sub(base)? as usize;
     if off >= buf.len() {
@@ -12175,5 +12247,18 @@ mod layout_tests {
         let class_flags = vec!["cmp ra,const".into(), "jcc const".into()];
         assert!(!seq_can_skip(&add, &class_flags, 1, &binds), "{}", add.text);
         assert!(seq_can_skip(&nop, &class_flags, 1, &binds), "{}", nop.text);
+    }
+
+    #[test]
+    fn outside_jump_between_parts_is_rejected_only_from_outside() {
+        let mut jumps = HashMap::new();
+        jumps.insert(0x1004, vec![0x0ff0]);
+        assert!(outside_jump_lands(&jumps, 0x1000, 0x1008));
+        jumps.insert(0x1004, vec![0x1002]);
+        assert!(!outside_jump_lands(&jumps, 0x1000, 0x1008));
+        jumps.insert(0x1000, vec![0x0ff0]);
+        assert!(!outside_jump_lands(&jumps, 0x1000, 0x1004));
+        jumps.insert(0x1008, vec![0x0ff0]);
+        assert!(!outside_jump_lands(&jumps, 0x1000, 0x1008));
     }
 }
