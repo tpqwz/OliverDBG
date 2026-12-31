@@ -25,6 +25,8 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/heapblocks.c");
     println!("cargo:rerun-if-changed=fixtures/srcbrowse.c");
     println!("cargo:rerun-if-changed=fixtures/srcpeer.c");
+    println!("cargo:rerun-if-changed=fixtures/libscan.c");
+    println!("cargo:rerun-if-changed=fixtures/libscanfn.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -325,6 +327,49 @@ fn main() {
         .expect("gcc");
     if !status.success() {
         panic!("gcc failed to build fixtures/srcbrowse.c");
+    }
+
+    let libscan_obj = out.join("libscanfn.o");
+    let status = Command::new("gcc")
+        .args([
+            "-O0",
+            "-fno-inline",
+            "-fno-omit-frame-pointer",
+            "-c",
+            "fixtures/libscanfn.c",
+            "-o",
+        ])
+        .arg(&libscan_obj)
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/libscanfn.c");
+    }
+    let libscan_archive = out.join("libscanfn.a");
+    let status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&libscan_archive)
+        .arg(&libscan_obj)
+        .status()
+        .expect("ar");
+    if !status.success() {
+        panic!("ar failed to build libscanfn.a");
+    }
+    let status = Command::new("gcc")
+        .args([
+            "-O0",
+            "-fno-inline",
+            "-fno-omit-frame-pointer",
+            "-s",
+            "fixtures/libscan.c",
+        ])
+        .arg(&libscan_obj)
+        .arg("-o")
+        .arg(out.join("libscan"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/libscan.c");
     }
 
     for (src, dest) in [
