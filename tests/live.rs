@@ -6334,3 +6334,138 @@ fn user_prototype_fills_a_described_call() {
     );
     let _ = std::fs::remove_file(&stripped);
 }
+
+fn call_addr_named(dbg: &Debugger, start: u64, name: &str) -> u64 {
+    let rows = dbg.disasm(start, 24).expect("call rows");
+    rows.into_iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains(name))
+        .unwrap_or_else(|| panic!("{name} call missing"))
+        .addr
+}
+
+fn log_called_args(dbg: &Debugger, caller: &str, callee: &str) -> String {
+    let start = dbg.symbol(caller).expect(caller);
+    let addr = call_addr_named(dbg, start, callee);
+    dbg.command(&format!("bplog {addr:x} args")).expect("bplog");
+    let before = dbg.log().len();
+    dbg.command(&format!("call {caller}")).unwrap_or_else(|err| panic!("call {caller}: {err}"));
+    let added = dbg.log()[before..].join("\n");
+    dbg.command(&format!("bc {addr:x}")).expect("clear log breakpoint");
+    added
+}
+
+#[test]
+fn guessed_call_arguments_are_logged() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+
+    dbg.command("predict").expect("predict");
+
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let hit_call = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("hit"))
+        .expect("hit call");
+    let usleep_stop = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    dbg.command(&format!("bplog {:x} args", hit_call.addr)).expect("hit bplog");
+    dbg.command(&format!("bp {:x}", usleep_stop.addr)).expect("stop at usleep");
+    let before_hit = dbg.log().len();
+    dbg.command("g").expect("run through hit");
+    let unguessed = dbg.log()[before_hit..].join("\n");
+    dbg.command(&format!("bc {:x}", hit_call.addr)).expect("clear hit");
+    dbg.command(&format!("bc {:x}", usleep_stop.addr)).expect("clear usleep stop");
+    assert!(
+        unguessed.contains("hit rdi="),
+        "a call with no guess should still log the registers: {unguessed}"
+    );
+    assert!(
+        !unguessed.contains("hit("),
+        "a call with no guess used a guessed log: {unguessed}"
+    );
+
+    let shown = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(shown.contains("show_text("), "undescribed show_text did not log the guess: {shown}");
+    assert!(shown.contains("rdi="), "undescribed show_text lost the guessed register: {shown}");
+    assert!(
+        shown.contains("oliverdbg-guess-string"),
+        "undescribed show_text did not log the guessed string: {shown}"
+    );
+    assert!(!shown.contains("show_text(s="), "undescribed show_text used a name: {shown}");
+
+    let logged = log_called_args(&dbg, "pass_log", "log_like");
+    assert!(logged.contains("log_like("), "undescribed log_like did not log the guess: {logged}");
+    assert!(logged.contains("count %d"), "undescribed log_like lost the format: {logged}");
+    assert!(
+        logged.contains("rsi=0x3") && logged.contains(" 3"),
+        "undescribed log_like lost the converted argument: {logged}"
+    );
+
+    let seven = log_called_args(&dbg, "pass7", "take7");
+    assert_seven_guessed_args(&seven);
+
+    assert_eq!(dbg.command("prototype show_text(s)").expect("prototype"), "show_text(s)");
+    let described = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(described.contains("show_text(s="), "described show_text lost s=: {described}");
+    assert!(
+        described.contains("oliverdbg-guess-string"),
+        "described show_text lost the string: {described}"
+    );
+    assert!(!described.contains("show_text(rdi="), "described show_text still guessed: {described}");
+    dbg.command("prototype show_text -").expect("clear prototype");
+
+    let say = dbg.symbol("say").expect("say");
+    let puts_call = call_addr_named(&dbg, say, "puts");
+    dbg.command(&format!("bplog {puts_call:x} args")).expect("puts bplog");
+    let before_puts = dbg.log().len();
+    dbg.command("call say").expect("call say");
+    let puts_log = dbg.log()[before_puts..].join("\n");
+    dbg.command(&format!("bc {puts_call:x}")).expect("clear puts");
+    assert!(puts_log.contains("puts(s="), "puts lost the known name: {puts_log}");
+    assert!(
+        puts_log.contains("oliverdbg-guess-string"),
+        "puts lost the known string: {puts_log}"
+    );
+
+    let main_rows = dbg.disasm(main, 80).expect("main rows");
+    let usleep = main_rows
+        .iter()
+        .find(|row| row.text.starts_with("call") && row.comment.contains("usleep"))
+        .expect("main usleep");
+    dbg.command(&format!("bp {:x}", usleep.addr)).expect("bp usleep");
+    dbg.begin(Resume::Continue).expect("continue to usleep");
+    let at_usleep = dbg.wait().expect("usleep stop");
+    assert_eq!(at_usleep.rip, usleep.addr);
+    let live = dbg.disasm(usleep.addr, 1).expect("live usleep").remove(0);
+    assert!(live.comment.contains("usleep(usec=0x4e20)"), "{:?}", live.comment);
+    let explained = dbg.command("explain").expect("explain");
+    assert!(explained.contains("usleep(usec=0x4e20)"), "{explained}");
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-guess-log-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    let stripped_shown = log_called_args(&stripped_dbg, "pass_string", "show_text");
+    assert!(
+        stripped_shown.contains("show_text(") && stripped_shown.contains("oliverdbg-guess-string"),
+        "stripped build did not log the guessed string: {stripped_shown}"
+    );
+    let _ = std::fs::remove_file(&stripped);
+}
