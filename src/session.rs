@@ -30,6 +30,8 @@ pub struct Session {
     pub bookmarks: Vec<String>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub prototypes: Vec<(String, String)>,
 }
 
 impl Session {
@@ -109,6 +111,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(session.note, "");
         assert!(session.bookmarks.is_empty());
+        assert!(session.prototypes.is_empty());
     }
 
     #[test]

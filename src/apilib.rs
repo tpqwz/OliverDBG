@@ -221,14 +221,48 @@ const SIGNALS: &[(&str, u64)] = &[
     ("SIGSYS", 31),
 ];
 
-pub fn prototype(name: &str) -> Option<&'static str> {
+/// Call name used for a prototype lookup. A name with `+offset` has none.
+pub fn key(name: &str) -> Option<&str> {
     if name.contains('+') {
         return None;
     }
     let base = api_base(name);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base)
+    }
+}
+
+pub fn prototype(name: &str) -> Option<&'static str> {
+    let base = key(name)?;
     APIS.binary_search_by_key(&base, |row| row.0)
         .ok()
         .map(|i| APIS[i].1)
+}
+
+/// Named arguments of a prototype string, and whether the list ends in `...`.
+pub fn named_args(proto: &str) -> Option<(Vec<String>, bool)> {
+    let open = proto.find('(')?;
+    let close = proto.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let inside = proto[open + 1..close].trim();
+    if inside.is_empty() {
+        return Some((Vec::new(), false));
+    }
+    let mut names = Vec::new();
+    let mut variadic = false;
+    for part in inside.split(',') {
+        let part = part.trim();
+        if part == "..." {
+            variadic = true;
+        } else if !part.is_empty() {
+            names.push(part.to_string());
+        }
+    }
+    Some((names, variadic))
 }
 
 /// Named arguments of a known prototype, and whether the list ends in `...`.
@@ -276,8 +310,15 @@ pub fn decoded(name: &str, values: &[u64]) -> Option<String> {
 
 /// `name(arg=part, ...)` from already formatted argument texts.
 pub fn decoded_parts(name: &str, parts: &[String], variadic: bool) -> Option<String> {
-    let proto = prototype(name)?;
-    let base = proto.split('(').next()?;
+    format_call(prototype(name)?, parts, variadic)
+}
+
+/// `name(arg=part, ...)` for a prototype string that is not in the built-in table.
+pub fn format_call(proto: &str, parts: &[String], variadic: bool) -> Option<String> {
+    let base = proto.split('(').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
     let mut shown = parts.to_vec();
     if variadic {
         shown.push("...".into());
@@ -286,6 +327,50 @@ pub fn decoded_parts(name: &str, parts: &[String], variadic: bool) -> Option<Str
         return Some(format!("{base}()"));
     }
     Some(format!("{base}({})", shown.join(", ")))
+}
+
+fn ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// `show_text(s)` recorded by the user. The stored form matches a known prototype.
+pub fn parse_user(text: &str) -> std::result::Result<(String, String), &'static str> {
+    let text = text.trim();
+    let open = text
+        .find('(')
+        .ok_or("prototype name(arg, ...)")?;
+    let close = text.rfind(')').ok_or("prototype name(arg, ...)")?;
+    if close + 1 != text.len() || close < open {
+        return Err("prototype name(arg, ...)");
+    }
+    let name = text[..open].trim();
+    if name.contains('+') || !ident(name) {
+        return Err("prototype name is not a function name");
+    }
+    let (args, variadic) = named_args(text).ok_or("prototype name(arg, ...)")?;
+    if args.len() > 16 {
+        return Err("prototype has too many arguments");
+    }
+    for arg in &args {
+        if !ident(arg) {
+            return Err("prototype argument is not a name");
+        }
+    }
+    let mut shown = args;
+    if variadic {
+        shown.push("...".into());
+    }
+    let proto = if shown.is_empty() {
+        format!("{name}()")
+    } else {
+        format!("{name}({})", shown.join(", "))
+    };
+    Ok((name.to_string(), proto))
 }
 
 /// Argument names that are pointers to a C string in the known prototypes.
@@ -638,6 +723,35 @@ mod tests {
         );
         assert_eq!(prototype("usleep+0x4"), None);
         assert!(prototype("not_a_libc_function").is_none());
+        assert_eq!(key("show_text@plt"), Some("show_text"));
+        assert_eq!(key("show_text+0x4"), None);
+    }
+
+    #[test]
+    fn a_user_prototype_keeps_the_known_form() {
+        assert_eq!(
+            parse_user("show_text(s)").unwrap(),
+            ("show_text".into(), "show_text(s)".into())
+        );
+        assert_eq!(
+            parse_user(" log_like( fmt, n ) ").unwrap(),
+            ("log_like".into(), "log_like(fmt, n)".into())
+        );
+        assert_eq!(
+            parse_user("bare()").unwrap(),
+            ("bare".into(), "bare()".into())
+        );
+        assert_eq!(
+            named_args("show_text(s)").unwrap(),
+            (vec!["s".into()], false)
+        );
+        assert_eq!(
+            format_call("show_text(s)", &["s=0x1000".into()], false).as_deref(),
+            Some("show_text(s=0x1000)")
+        );
+        assert!(parse_user("show_text").is_err());
+        assert!(parse_user("show_text+0x4(s)").is_err());
+        assert!(parse_user("show_text(1s)").is_err());
     }
 
     #[test]

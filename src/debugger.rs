@@ -348,6 +348,8 @@ struct Inner {
     labels: HashMap<u64, String>,
     label_names: HashMap<String, u64>,
     comments: HashMap<u64, String>,
+    /// User prototypes keyed by function name. Saved with labels and comments.
+    prototypes: HashMap<String, String>,
     /// Jump tables found by `analyze` or `switches`. Cleared when the process changes.
     switches: Vec<disasm::Switch>,
     /// Cascaded comparisons found by `analyze` or `cascades`. Cleared when the process changes.
@@ -1332,6 +1334,10 @@ impl Debugger {
     pub fn set_comment(&self, addr: u64, text: &str) {
         self.inner.borrow_mut().comments.insert(addr, text.to_string());
     }
+    /// List, show, record, or remove a user prototype. The text is the rest of the command line.
+    pub fn prototype_command(&self, rest: &str) -> Result<String> {
+        self.inner.borrow_mut().prototype_command(rest)
+    }
     pub fn comments_text(&self, filter: &str) -> String {
         self.inner.borrow().comments_text(filter)
     }
@@ -1879,6 +1885,7 @@ impl Inner {
             labels: HashMap::new(),
             label_names: HashMap::new(),
             comments: HashMap::new(),
+            prototypes: HashMap::new(),
             switches: Vec::new(),
             cascades: Vec::new(),
             loops: Vec::new(),
@@ -2101,6 +2108,7 @@ impl Inner {
                 self.comments.insert(addr, text);
             }
         }
+        self.apply_prototypes(&session.prototypes);
         self.apply_bookmarks(&session.bookmarks);
         self.note = session.note;
         for (loc, bytes) in &kept_patches {
@@ -2132,6 +2140,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.prototypes.clear();
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
@@ -2278,6 +2287,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.prototypes.clear();
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
@@ -2303,6 +2313,7 @@ impl Inner {
                 self.comments.insert(addr, text);
             }
         }
+        self.apply_prototypes(&session.prototypes);
         self.apply_bookmarks(&session.bookmarks);
         self.sync_hw()?;
         self.sync_pages()?;
@@ -3757,20 +3768,28 @@ impl Inner {
         } else {
             self.name_of(rip)
         };
-        if let Some((args, variadic)) = crate::apilib::arguments(&name) {
+        let proto = if at_call {
+            insn.as_ref().and_then(|insn| self.call_prototype(insn, &name))
+        } else {
+            self.known_prototype(&name)
+        };
+        if let Some(proto) = proto {
+            let Some((args, variadic)) = crate::apilib::named_args(&proto) else {
+                return format!("{name} arguments unavailable");
+            };
+            let api = proto.split('(').next().unwrap_or(&proto);
             let mut parts = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let Some(value) = self.sysv_arg_frame(index, !at_call) else {
                     return format!("{name} arguments unavailable");
                 };
-                parts.push(self.show_live_arg(&name, arg, value));
+                parts.push(self.show_live_arg(api, arg, value));
             }
             if variadic {
                 parts.push("...".into());
             }
-            let base = name.split('@').next().unwrap_or(&name);
-            let base = base.rsplit('/').next().unwrap_or(base);
-            return format!("{base}({})", parts.join(", "));
+            return crate::apilib::format_call(&proto, &parts, false)
+                .unwrap_or_else(|| format!("{api}({})", parts.join(", ")));
         }
         const REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let mut parts = Vec::new();
@@ -6433,36 +6452,37 @@ impl Inner {
         }
     }
 
-    fn decoded_prototype(&self, name: &str) -> Option<String> {
-        let (args, variadic) = crate::apilib::arguments(name)?;
+    fn decoded_prototype(&self, proto: &str) -> Option<String> {
+        let (args, variadic) = crate::apilib::named_args(proto)?;
+        let api = proto.split('(').next().unwrap_or(proto);
         if args.is_empty() {
-            return crate::apilib::decoded_parts(name, &[], variadic);
+            return crate::apilib::format_call(proto, &[], variadic);
         }
         let mut parts = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
-            parts.push(self.show_live_arg(name, arg, self.sysv_arg(index)?));
+            parts.push(self.show_live_arg(api, arg, self.sysv_arg(index)?));
         }
-        crate::apilib::decoded_parts(name, &parts, variadic)
+        crate::apilib::format_call(proto, &parts, variadic)
     }
 
-    /// Comment for a call. At the stopped instruction a known prototype shows
-    /// live argument values. Elsewhere a known prototype uses the predicted
+    /// Comment for a call. At the stopped instruction a known or user prototype
+    /// shows live argument values. Elsewhere that prototype uses the predicted
     /// argument registers when every named argument is predicted.
-    /// A call with no known prototype shows a guessed argument count.
+    /// A call with no prototype shows a guessed argument count.
     fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool, pred: Option<&crate::predict::Site>) -> String {
         let sym = self.call_symbol(insn);
         if sym.is_empty() {
             return String::new();
         }
-        if stopped_here {
-            if let Some(text) = self.decoded_prototype(&sym) {
+        if let Some(proto) = self.call_prototype(insn, &sym) {
+            if stopped_here {
+                if let Some(text) = self.decoded_prototype(&proto) {
+                    return text;
+                }
+            } else if let Some(text) = self.predicted_prototype(&proto, pred) {
                 return text;
             }
-        } else if let Some(text) = self.predicted_prototype(&sym, pred) {
-            return text;
-        }
-        if let Some(proto) = crate::apilib::prototype(&sym) {
-            return proto.to_string();
+            return proto;
         }
         self.guessed_call(insn, &sym, pred, stopped_here).unwrap_or(sym)
     }
@@ -6598,20 +6618,21 @@ impl Inner {
         }
     }
 
-    fn predicted_prototype(&self, name: &str, pred: Option<&crate::predict::Site>) -> Option<String> {
+    fn predicted_prototype(&self, proto: &str, pred: Option<&crate::predict::Site>) -> Option<String> {
         let site = pred?;
-        let (args, variadic) = crate::apilib::arguments(name)?;
+        let (args, variadic) = crate::apilib::named_args(proto)?;
+        let api = proto.split('(').next().unwrap_or(proto);
         if args.is_empty() {
-            return crate::apilib::decoded_parts(name, &[], variadic);
+            return crate::apilib::format_call(proto, &[], variadic);
         }
         if args.len() > 6 {
             return None;
         }
         let mut parts = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
-            parts.push(self.show_predicted_arg(name, arg, site.args[index]?));
+            parts.push(self.show_predicted_arg(api, arg, site.args[index]?));
         }
-        crate::apilib::decoded_parts(name, &parts, variadic)
+        crate::apilib::format_call(proto, &parts, variadic)
     }
 
     fn show_live_arg(&self, api: &str, arg: &str, value: u64) -> String {
@@ -6647,9 +6668,11 @@ impl Inner {
             let next = self.decode_one(ip).ok()?;
             if next.flow == Flow::Call {
                 let name = self.call_symbol(&next);
-                let (args, _) = crate::apilib::arguments(&name)?;
-                let arg = *args.get(slot)?;
-                let kind = crate::apilib::arg_kind(&name, arg)?;
+                let proto = self.call_prototype(&next, &name)?;
+                let (args, _) = crate::apilib::named_args(&proto)?;
+                let arg = args.get(slot)?;
+                let api = proto.split('(').next().unwrap_or(&proto);
+                let kind = crate::apilib::arg_kind(api, arg)?;
                 let site = self.preds.get(&next.addr)?;
                 let crate::predict::Value::Const(value) = site.args[slot]? else {
                     return None;
@@ -6992,10 +7015,7 @@ impl Inner {
                         text.push_str(&rest);
                     }
                 }
-                let named = self
-                    .resolved_call_target(insn)
-                    .map(|target| self.call_name(target))
-                    .is_some_and(|name| crate::apilib::prototype(&name).is_some());
+                let named = self.call_prototype(insn, &self.call_symbol(insn)).is_some();
                 if !named && !note.contains('(') {
                     if let Some(args) = self.call_arg_text() {
                         text = append_call_args(&text, &args);
@@ -8321,6 +8341,76 @@ impl Inner {
         self.label_names.insert(name.to_string(), addr);
     }
 
+    fn apply_prototypes(&mut self, rows: &[(String, String)]) {
+        for (_, proto) in rows {
+            if let Ok((key, stored)) = crate::apilib::parse_user(proto) {
+                self.prototypes.insert(key, stored);
+            }
+        }
+    }
+
+    /// List user prototypes, show one name, record `name(args)`, or remove a name with `-`.
+    fn prototype_command(&mut self, rest: &str) -> Result<String> {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Ok(self.prototypes_text());
+        }
+        if let Some(name) = rest.strip_suffix(" -").or_else(|| rest.strip_prefix("- ").map(str::trim)) {
+            let name = name.trim();
+            let key = crate::apilib::key(name).ok_or_else(|| err("prototype name is not a function name"))?;
+            if self.prototypes.remove(key).is_some() {
+                return Ok(format!("removed prototype {key}"));
+            }
+            return Ok(format!("no prototype {key}"));
+        }
+        if rest.contains('(') {
+            let (key, proto) = crate::apilib::parse_user(rest).map_err(err)?;
+            self.prototypes.insert(key, proto.clone());
+            return Ok(proto);
+        }
+        let key = crate::apilib::key(rest).ok_or_else(|| err("prototype name is not a function name"))?;
+        if let Some(proto) = self.prototypes.get(key) {
+            return Ok(proto.clone());
+        }
+        if let Some(proto) = crate::apilib::prototype(rest) {
+            return Ok(proto.to_string());
+        }
+        Ok(format!("no prototype {key}"))
+    }
+
+    fn prototypes_text(&self) -> String {
+        if self.prototypes.is_empty() {
+            return "no prototypes".into();
+        }
+        let mut rows: Vec<_> = self.prototypes.values().cloned().collect();
+        rows.sort();
+        rows.join("\n")
+    }
+
+    /// User prototype for this name, then the built-in table.
+    fn known_prototype(&self, name: &str) -> Option<String> {
+        let key = crate::apilib::key(name)?;
+        if let Some(proto) = self.prototypes.get(key) {
+            return Some(proto.clone());
+        }
+        crate::apilib::prototype(name).map(str::to_string)
+    }
+
+    /// Prototype for a call. A label is tried first, then the symbol under that label.
+    fn call_prototype(&self, insn: &disasm::Decoded, shown: &str) -> Option<String> {
+        if let Some(proto) = self.known_prototype(shown) {
+            return Some(proto);
+        }
+        let target = self.resolved_call_target(insn)?;
+        let raw = self
+            .plt_symbol(target)
+            .or_else(|| symbols::symbolize(&self.modules, target).filter(|name| !name.contains('+')))?;
+        if crate::apilib::key(&raw) == crate::apilib::key(shown) {
+            return None;
+        }
+        self.known_prototype(&raw)
+    }
+
     fn scan_first(&mut self, ty: ValueType, mode: ScanMode, sample: Option<Vec<u8>>, hi: Option<Vec<u8>>, pattern: Option<Pattern>) -> Result<usize> {
         self.hits.clear();
         self.scan_ty = Some(ty);
@@ -8962,6 +9052,12 @@ impl Inner {
         for (addr, text) in &self.comments {
             comments.push((self.loc(*addr), text.clone()));
         }
+        let mut prototypes: Vec<(String, String)> = self
+            .prototypes
+            .iter()
+            .map(|(name, proto)| (name.clone(), proto.clone()))
+            .collect();
+        prototypes.sort_by(|a, b| a.0.cmp(&b.0));
         let mut marks: Vec<u64> = self.bookmarks.iter().copied().collect();
         marks.sort_unstable();
         let bookmarks = marks.into_iter().map(|addr| self.loc(addr)).collect();
@@ -8990,6 +9086,7 @@ impl Inner {
             watches: self.watches.clone(),
             bookmarks,
             note: self.note.clone(),
+            prototypes,
         }
     }
 
@@ -9010,6 +9107,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.prototypes.clear();
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
@@ -9094,6 +9192,7 @@ impl Inner {
                 self.comments.insert(addr, text);
             }
         }
+        self.apply_prototypes(&session.prototypes);
         self.apply_bookmarks(&session.bookmarks);
         self.note = session.note;
         self.apply_pending();
