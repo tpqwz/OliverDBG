@@ -6629,3 +6629,138 @@ fn guessed_call_arguments_are_logged() {
     );
     let _ = std::fs::remove_file(&stripped);
 }
+
+fn stop_called(dbg: &Debugger, caller: &str, callee: &str) {
+    let addr = dbg.symbol(callee).unwrap_or_else(|_| panic!("{callee}"));
+    dbg.command(&format!("bp {addr:#x}")).unwrap_or_else(|err| panic!("bp {callee}: {err}"));
+    let stopped = dbg.command(&format!("call {caller}"));
+    let rip = dbg.eval("rip").unwrap_or_else(|err| panic!("rip {callee}: {err}"));
+    assert_eq!(rip, addr, "call {caller} did not stop at {callee}: {stopped:?} rip {rip:#x}");
+    dbg.command(&format!("bc {addr:#x}")).unwrap_or_else(|err| panic!("clear {callee}: {err}"));
+}
+
+fn assert_take7_stack_decode(dbg: &Debugger) {
+    stop_called(dbg, "pass7", "take7");
+    let printed = dbg.command("stack 24").expect("stack take7");
+    for piece in [
+        "take7(",
+        "rdi=0x1",
+        "rsi=0x2",
+        "rdx=0x3",
+        "rcx=0x4",
+        "r8=0x5",
+        "r9=0x6",
+        "ARG.1=0x7",
+    ] {
+        assert!(printed.contains(piece), "take7 stack decode missing {piece}:\n{printed}");
+    }
+    let rsp = dbg.eval("rsp").expect("rsp take7");
+    let (_, ret) = stack_row_at(dbg, rsp);
+    assert!(
+        ret.split_whitespace().next() == Some("RETADDR"),
+        "take7 return slot was not RETADDR: {ret:?}"
+    );
+    let arg_addr = dbg.eval("ARG.1").expect("ARG.1");
+    assert_eq!(arg_addr, rsp + 8);
+    let (arg_value, arg) = stack_row_at(dbg, arg_addr);
+    assert_eq!(arg_value, 7, "ARG.1 did not hold 0x7: {arg:?}");
+    assert!(
+        arg.split_whitespace().next() == Some("ARG.1"),
+        "take7 stack argument was not ARG.1: {arg:?}"
+    );
+    assert_eq!(dbg.eval("RETADDR").expect("RETADDR"), rsp);
+}
+
+fn assert_show_text_stack_decode(dbg: &Debugger, named: bool) {
+    stop_called(dbg, "pass_string", "show_text");
+    let printed = dbg.command("stack 16").expect("stack show_text");
+    assert!(
+        printed.contains("oliverdbg-guess-string"),
+        "show_text stack decode missing the guessed string:\n{printed}"
+    );
+    if named {
+        assert!(printed.contains("show_text(s="), "described show_text did not use s:\n{printed}");
+        assert!(!printed.contains("show_text(rdi="), "described show_text still guessed:\n{printed}");
+    } else {
+        assert!(printed.contains("show_text("), "guessed show_text decode missing:\n{printed}");
+        assert!(!printed.contains("show_text(s="), "undescribed show_text used a name:\n{printed}");
+    }
+}
+
+#[test]
+fn stack_pane_decodes_paused_arguments() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main);
+    dbg.command("predict").expect("predict");
+
+    let shown = log_called_args(&dbg, "pass_string", "show_text");
+    assert!(
+        shown.contains("show_text(") && shown.contains("oliverdbg-guess-string"),
+        "guessed show_text log failed before the stack decode: {shown}"
+    );
+
+    assert_take7_stack_decode(&dbg);
+    assert_show_text_stack_decode(&dbg, false);
+
+    assert_eq!(dbg.command("prototype show_text(s)").expect("prototype"), "show_text(s)");
+    assert_show_text_stack_decode(&dbg, true);
+    dbg.command("prototype show_text -").expect("clear prototype");
+
+    let puts = dbg.symbol("puts").expect("puts");
+    dbg.command(&format!("bp {puts:#x}")).expect("bp puts");
+    let stopped = dbg.command("call say");
+    let rip = dbg.eval("rip").expect("rip puts");
+    assert_eq!(rip, puts, "call say did not stop at puts: {stopped:?} rip {rip:#x}");
+    dbg.command(&format!("bc {puts:#x}")).expect("clear puts");
+    let puts_stack = dbg.command("stack 16").expect("stack puts");
+    assert!(
+        puts_stack.contains("puts(s=") && puts_stack.contains("oliverdbg-guess-string"),
+        "puts stack decode missing the known string:\n{puts_stack}"
+    );
+
+    let nfp = dbg.symbol("nfp_stack").expect("nfp_stack");
+    dbg.command(&format!("bp {nfp:#x}")).expect("bp nfp_stack");
+    let stopped = dbg.command("call parent 1");
+    let rip = dbg.eval("rip").expect("rip nfp_stack");
+    assert_eq!(rip, nfp, "call parent did not stop at nfp_stack: {stopped:?}");
+    dbg.command(&format!("bc {nfp:#x}")).expect("clear nfp");
+    let nfp_stack = dbg.command("stack 16").expect("stack nfp_stack");
+    assert!(
+        nfp_stack.contains("nfp_stack(") && nfp_stack.contains("rdi="),
+        "nfp_stack decode missing the guessed argument:\n{nfp_stack}"
+    );
+
+    let clock = dbg.symbol("take_clock").expect("take_clock");
+    let clock_call = call_comment_named(&dbg, clock, "clock_gettime");
+    assert!(clock_call.contains("CLOCK_MONOTONIC"), "{clock_call}");
+    assert!(clock_call.contains("LOCAL.4"), "{clock_call}");
+    let nap = dbg.symbol("predict_nap").expect("predict_nap");
+    let nap_listing = dbg.command(&format!("u {nap:#x} 12")).expect("nap listing");
+    assert!(
+        nap_listing.contains("usleep(usec=0x1234)"),
+        "predicted usleep missing:\n{nap_listing}"
+    );
+
+    let stripped = std::env::temp_dir().join(format!("oliverdbg-stack-decode-{}.strip", dbg.pid().expect("pid")));
+    std::fs::copy(fixture(), &stripped).expect("copy fixture");
+    let status = std::process::Command::new("strip")
+        .args(["--strip-debug"])
+        .arg(&stripped)
+        .status()
+        .expect("strip");
+    assert!(status.success(), "strip --strip-debug failed");
+    let stripped_dbg = fresh();
+    let stripped_stop = stripped_dbg.launch(&stripped, &[]).expect("launch stripped");
+    let _stripped_bomb = Bomb::arm(stripped_stop.pid);
+    stripped_dbg.set_blocking(true);
+    let stripped_main = stripped_dbg.symbol("main").expect("stripped main");
+    let stripped_at = run_until(&stripped_dbg, stripped_main);
+    assert_eq!(stripped_at.rip, stripped_main);
+    stripped_dbg.command("predict").expect("stripped predict");
+    assert_show_text_stack_decode(&stripped_dbg, false);
+    assert_take7_stack_decode(&stripped_dbg);
+    let _ = std::fs::remove_file(&stripped);
+}
