@@ -10024,7 +10024,7 @@ fn seq_keep(parts: &[String], from: usize, binds: &DepBind) -> SeqKeep {
             .split_once(char::is_whitespace)
             .map(|(word, rest)| (word, rest.trim()))
             .unwrap_or((part.as_str(), ""));
-        if query_reads_flags(mnem) {
+        if query_reads_flags(mnem) || mnemonic_class(mnem) {
             keep.flags = true;
         }
         for token in memory_tokens(rest) {
@@ -10216,7 +10216,7 @@ fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
     let Some(word) = hay.split_whitespace().next() else {
         return false;
     };
-    if word != mnem {
+    if !mnemonic_match(mnem, word) {
         return false;
     }
     if rest.is_empty() || rest == "?" {
@@ -10234,8 +10234,8 @@ fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
     // `mov R32` names the destination. A single class token matches that first operand.
     if imprecise && query_ops.len() == 1 && hay_ops.len() != 1 {
         let matched = operand_match(query_ops[0], hay_ops[0], binds);
-        // `r8` is also a register name. Keep the old substring hits for that spelling.
-        return matched || (query_ops[0] == "r8" && hay.contains("r8"));
+        // `r8` is also a register name. Match that destination spelling, not a later operand.
+        return matched || (query_ops[0] == "r8" && hay_ops[0] == "r8");
     }
     if query_ops.len() != hay_ops.len() {
         return false;
@@ -10244,6 +10244,75 @@ fn asm_match_inner(hay: &str, query: &str, binds: &mut DepBind) -> bool {
         .iter()
         .zip(hay_ops)
         .all(|(want, have)| operand_match(want, have, binds))
+}
+
+fn mnemonic_match(query: &str, hay: &str) -> bool {
+    query == hay
+        || match query {
+            "jcc" => is_jcc_mnem(hay),
+            "setcc" => is_setcc_mnem(hay),
+            "cmovcc" => is_cmovcc_mnem(hay),
+            "fcmovcc" => is_fcmovcc_mnem(hay),
+            _ => false,
+        }
+}
+
+fn mnemonic_class(mnem: &str) -> bool {
+    matches!(mnem, "jcc" | "setcc" | "cmovcc" | "fcmovcc")
+}
+
+fn cond_suffix(text: &str) -> bool {
+    matches!(
+        text,
+        "a" | "ae"
+            | "b"
+            | "be"
+            | "c"
+            | "e"
+            | "g"
+            | "ge"
+            | "l"
+            | "le"
+            | "na"
+            | "nae"
+            | "nb"
+            | "nbe"
+            | "nc"
+            | "ne"
+            | "ng"
+            | "nge"
+            | "nl"
+            | "nle"
+            | "no"
+            | "np"
+            | "ns"
+            | "nz"
+            | "o"
+            | "p"
+            | "pe"
+            | "po"
+            | "s"
+            | "z"
+    )
+}
+
+fn is_jcc_mnem(mnem: &str) -> bool {
+    mnem != "jmp" && mnem.strip_prefix('j').is_some_and(cond_suffix)
+}
+
+fn is_setcc_mnem(mnem: &str) -> bool {
+    mnem.strip_prefix("set").is_some_and(cond_suffix)
+}
+
+fn is_cmovcc_mnem(mnem: &str) -> bool {
+    mnem.strip_prefix("cmov").is_some_and(cond_suffix)
+}
+
+fn is_fcmovcc_mnem(mnem: &str) -> bool {
+    matches!(
+        mnem,
+        "fcmovb" | "fcmove" | "fcmovbe" | "fcmovu" | "fcmovnb" | "fcmovne" | "fcmovnbe" | "fcmovnu"
+    )
 }
 
 fn query_imprecise(rest: &str) -> bool {
@@ -10261,7 +10330,9 @@ fn operand_match(want: &str, have: &str, binds: &mut DepBind) -> bool {
         return is_const_operand(have);
     }
     if let Some(bits) = reg_class(want) {
-        return bare_reg_class(have, bits) || (want == "r8" && register_tokens(have).iter().any(|reg| reg == "r8"));
+        // `R8` is the 8-bit class. The register named `r8` still matches that spelling,
+        // but a memory operand that only uses `r8` in the address is not an 8-bit destination.
+        return bare_reg_class(have, bits) || (want == "r8" && have.trim() == "r8");
     }
     if let Some((which, bits)) = depending_reg(want) {
         return bind_bare_dep(binds, which, bits, have);
@@ -10377,7 +10448,13 @@ fn reg_width(name: &str) -> Option<u8> {
 }
 
 fn is_const_operand(have: &str) -> bool {
-    is_const_text(have.trim())
+    let text = have.trim();
+    let text = text
+        .strip_prefix("short ")
+        .or_else(|| text.strip_prefix("near "))
+        .unwrap_or(text)
+        .trim();
+    is_const_text(text)
 }
 
 fn is_const_text(text: &str) -> bool {
@@ -11820,6 +11897,42 @@ mod layout_tests {
         assert!(!asm_match("xor eax,eax", "mov r32"));
         assert!(asm_match("push rbp", "push r64"));
         assert!(asm_match("mov rax,[r8+10h]", "mov rax,[r8]"));
+        assert!(asm_match("je short 00001012h", "je const"));
+        assert!(asm_match("je 00001016h", "je const"));
+        assert!(!asm_match("jmp short 00001012h", "je const"));
+    }
+
+    #[test]
+    fn mnemonic_classes_match_conditional_forms() {
+        assert!(asm_match("je short 00001012h", "jcc"));
+        assert!(asm_match("jne short 00001012h", "jcc"));
+        assert!(asm_match("ja 00001016h", "jcc const"));
+        assert!(asm_match("jle short 00001012h", "jcc const"));
+        assert!(asm_match("jg short 00001012h", "jcc"));
+        assert!(!asm_match("jmp short 00001012h", "jcc"));
+        assert!(!asm_match("jmp 00001015h", "jcc const"));
+        assert!(!asm_match("loop 00001012h", "jcc"));
+        assert!(asm_match("je short 00001012h", "je"));
+        assert!(!asm_match("jne short 00001012h", "je"));
+        assert!(asm_match("sete al", "setcc"));
+        assert!(asm_match("setne al", "setcc r8"));
+        assert!(asm_match("sete r8b", "setcc r8"));
+        assert!(asm_match("sete [r8+rdx+1ch]", "setcc"));
+        assert!(!asm_match("sete [r8+rdx+1ch]", "setcc r8"));
+        assert!(!asm_match("setne [rax]", "setcc r8"));
+        assert!(asm_match("mov r8,rax", "mov r8"));
+        assert!(!asm_match("mov rax,[r8+10h]", "mov r8"));
+        assert!(asm_match("sete al", "sete"));
+        assert!(!asm_match("setne al", "sete"));
+        assert!(asm_match("cmove eax,ebx", "cmovcc"));
+        assert!(asm_match("cmovne eax,ebx", "cmovcc r32,r32"));
+        assert!(!asm_match("cmove rax,rbx", "cmovcc r32,r32"));
+        assert!(asm_match("cmove rax,rbx", "cmovcc r64,r64"));
+        assert!(asm_match("fcmovb st,st(1)", "fcmovcc"));
+        assert!(!asm_match("fadd st,st(1)", "fcmovcc"));
+        assert!(!asm_match("mov eax,ebx", "jcc"));
+        assert!(!asm_match("mov eax,ebx", "setcc"));
+        assert!(!asm_match("mov eax,ebx", "cmovcc"));
     }
 
     #[test]
@@ -11901,5 +12014,8 @@ mod layout_tests {
         assert!(!seq_can_skip(&add, &flags, 1, &binds), "{}", add.text);
         let nop = disasm::disassemble(&[0x90], 0x1000, 1, 64).into_iter().next().expect("nop");
         assert!(seq_can_skip(&nop, &flags, 1, &binds), "{}", nop.text);
+        let class_flags = vec!["cmp ra,const".into(), "jcc const".into()];
+        assert!(!seq_can_skip(&add, &class_flags, 1, &binds), "{}", add.text);
+        assert!(seq_can_skip(&nop, &class_flags, 1, &binds), "{}", nop.text);
     }
 }

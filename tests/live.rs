@@ -7538,6 +7538,175 @@ fn findseq_ignore_skips_intervening_instructions() {
     assert!(help.contains("findseq [ignore]"), "{help}");
 }
 
+fn insn_mnem(line: &str) -> String {
+    findasm_insn(line)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_jcc_mnem(mnem: &str) -> bool {
+    matches!(
+        mnem,
+        "ja" | "jae"
+            | "jb"
+            | "jbe"
+            | "je"
+            | "jne"
+            | "jg"
+            | "jge"
+            | "jl"
+            | "jle"
+            | "jo"
+            | "jno"
+            | "jp"
+            | "jnp"
+            | "js"
+            | "jns"
+    )
+}
+
+fn is_setcc_mnem(mnem: &str) -> bool {
+    matches!(
+        mnem,
+        "seta" | "setae"
+            | "setb"
+            | "setbe"
+            | "sete"
+            | "setne"
+            | "setg"
+            | "setge"
+            | "setl"
+            | "setle"
+            | "seto"
+            | "setno"
+            | "setp"
+            | "setnp"
+            | "sets"
+            | "setns"
+    )
+}
+
+fn is_cmovcc_mnem(mnem: &str) -> bool {
+    matches!(
+        mnem,
+        "cmova" | "cmovae"
+            | "cmovb"
+            | "cmovbe"
+            | "cmove"
+            | "cmovne"
+            | "cmovg"
+            | "cmovge"
+            | "cmovl"
+            | "cmovle"
+            | "cmovo"
+            | "cmovno"
+            | "cmovp"
+            | "cmovnp"
+            | "cmovs"
+            | "cmovns"
+    )
+}
+
+#[test]
+fn mnemonic_classes_match_jcc_setcc_and_cmovcc() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp main");
+    let stop = dbg.command("g").expect("run to main");
+    assert!(stop.contains("breakpoint"), "{stop}");
+
+    let jcc = dbg.command("findasm jcc").expect("findasm jcc");
+    assert!(!jcc.starts_with("no instruction"), "{jcc}");
+    let jcc_lines: Vec<&str> = jcc.lines().filter(|line| !line.is_empty()).collect();
+    assert!(
+        jcc_lines.iter().any(|line| insn_mnem(line) == "je"),
+        "findasm jcc missed je:\n{jcc}"
+    );
+    assert!(
+        jcc_lines.iter().any(|line| insn_mnem(line) == "jne" || insn_mnem(line) == "jle" || insn_mnem(line) == "jg"),
+        "findasm jcc missed another fixture condition:\n{jcc}"
+    );
+    for line in &jcc_lines {
+        let mnem = insn_mnem(line);
+        assert!(is_jcc_mnem(&mnem), "findasm jcc listed {mnem}: {line}");
+        assert_ne!(mnem, "jmp", "findasm jcc listed jmp: {line}");
+    }
+
+    let je = dbg.command("findasm je").expect("findasm je");
+    assert!(!je.starts_with("no instruction"), "{je}");
+    for line in je.lines().filter(|line| !line.is_empty()) {
+        assert_eq!(insn_mnem(line), "je", "findasm je listed another mnemonic: {line}");
+    }
+
+    let jcc_const = dbg.command("findasm jcc CONST").expect("findasm jcc CONST");
+    assert!(!jcc_const.starts_with("no instruction"), "{jcc_const}");
+    for line in jcc_const.lines().filter(|line| !line.is_empty()) {
+        assert!(is_jcc_mnem(&insn_mnem(line)), "findasm jcc CONST listed {line}");
+    }
+
+    let setcc = dbg.command("findasm setcc").expect("findasm setcc");
+    assert!(!setcc.starts_with("no instruction"), "{setcc}");
+    assert!(
+        setcc.lines().any(|line| insn_mnem(line) == "sete" || insn_mnem(line) == "setne"),
+        "findasm setcc missed libc sete/setne:\n{setcc}"
+    );
+    for line in setcc.lines().filter(|line| !line.is_empty()) {
+        assert!(is_setcc_mnem(&insn_mnem(line)), "findasm setcc listed {line}");
+    }
+    assert!(
+        setcc.lines().any(|line| findasm_dest(line).contains('[')),
+        "findasm setcc missed a memory destination:\n{setcc}"
+    );
+
+    let setcc_r8 = dbg.command("findasm setcc R8").expect("findasm setcc R8");
+    assert!(!setcc_r8.starts_with("no instruction"), "{setcc_r8}");
+    for line in setcc_r8.lines().filter(|line| !line.is_empty()) {
+        assert!(is_setcc_mnem(&insn_mnem(line)), "findasm setcc R8 listed {line}");
+        let dest = findasm_dest(line);
+        assert!(
+            !dest.contains('['),
+            "findasm setcc R8 listed a memory destination: {line}"
+        );
+        assert!(
+            matches!(
+                dest.as_str(),
+                "al" | "cl" | "dl" | "bl" | "ah" | "ch" | "dh" | "bh" | "spl" | "bpl" | "sil" | "dil" | "r8b"
+                    | "r9b" | "r10b" | "r11b" | "r12b" | "r13b" | "r14b" | "r15b"
+            ),
+            "findasm setcc R8 listed a destination that is not 8-bit: {line}"
+        );
+    }
+
+    let cmovcc = dbg.command("findasm cmovcc").expect("findasm cmovcc");
+    assert!(!cmovcc.starts_with("no instruction"), "{cmovcc}");
+    assert!(
+        cmovcc.lines().any(|line| insn_mnem(line) == "cmove" || insn_mnem(line) == "cmovne"),
+        "findasm cmovcc missed libc cmove/cmovne:\n{cmovcc}"
+    );
+    for line in cmovcc.lines().filter(|line| !line.is_empty()) {
+        assert!(is_cmovcc_mnem(&insn_mnem(line)), "findasm cmovcc listed {line}");
+    }
+
+    let seq = dbg.command("findseq jcc CONST ; ret").expect("findseq jcc CONST ; ret");
+    assert!(!seq.starts_with("no sequence"), "{seq}");
+    assert!(
+        seq.lines().any(|line| {
+            let parts = seq_insns(line);
+            parts.len() == 2 && is_jcc_mnem(&parts[0].split_whitespace().next().unwrap_or("")) && parts[1].starts_with("ret")
+        }),
+        "findseq jcc CONST ; ret missed a conditional jump then ret:\n{seq}"
+    );
+
+    let hist = dbg.command("searchhist").expect("searchhist");
+    assert!(hist.contains("findasm jcc"), "{hist}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("JCC"), "{help}");
+    assert!(help.contains("SETCC"), "{help}");
+    assert!(help.contains("CMOVCC"), "{help}");
+}
+
 #[test]
 fn search_history_keeps_earlier_lists() {
     let (dbg, _bomb) = launched();
