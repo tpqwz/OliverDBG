@@ -392,3 +392,29 @@ __attribute__((noinline, used)) void nest_loops(void) {
         :
         : "ecx", "edx", "cc");
 }
+
+/* Guessed argument meaning. Kept at the end so the source lines the tests name do not move. */
+const char guess_text[] = "oliverdbg-guess-string";
+
+int printf(const char *fmt, ...);
+int puts(const char *s);
+
+__attribute__((noinline, used)) void show_text(const char *s) {
+    (void)s;
+}
+
+__attribute__((noinline, used)) void pass_string(void) {
+    show_text(guess_text);
+}
+
+__attribute__((noinline, used)) void log_like(const char *fmt, int n) {
+    printf(fmt, n);
+}
+
+__attribute__((noinline, used)) void pass_log(void) {
+    log_like("count %d", 3);
+}
+
+__attribute__((noinline, used)) void say(void) {
+    puts(guess_text);
+}

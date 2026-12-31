@@ -929,6 +929,262 @@ fn guess_proc(map: &BTreeMap<u64, Instruction>, start: u64, limit: u64, sites: &
     registers.max(stacked)
 }
 
+/// Incoming argument index held by each procedure that passes one of those
+/// arguments as the format of `printf`, `sprintf`, `fprintf`, or `snprintf`.
+/// A spilled argument counts when a later load still carries that same value
+/// into the format register. Disagreeing calls leave the procedure unmarked.
+pub fn guess_formats(
+    bytes: &[u8],
+    base: u64,
+    starts: &[u64],
+    sites: &HashMap<u64, Site>,
+    mut name_of: impl FnMut(u64) -> Option<String>,
+) -> HashMap<u64, usize> {
+    let map = decode_map(bytes, base);
+    if map.is_empty() {
+        return HashMap::new();
+    }
+    let end = base.saturating_add(bytes.len() as u64);
+    let procs = procedure_starts(&map, base, end, starts);
+    let mut out = HashMap::new();
+    for (index, start) in procs.iter().copied().enumerate() {
+        let limit = procs.get(index + 1).copied().unwrap_or(end);
+        if let Some(slot) = format_proc(&map, start, limit, sites, &mut name_of) {
+            out.insert(start, slot);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origins {
+    gpr: [Option<u8>; GPR_COUNT],
+    stack: BTreeMap<i64, u8>,
+}
+
+impl Origins {
+    fn entry() -> Self {
+        let mut gpr = [None; GPR_COUNT];
+        const ARG: [usize; 6] = [7, 6, 2, 1, 8, 9];
+        for (slot, index) in ARG.iter().copied().enumerate() {
+            gpr[index] = Some(slot as u8);
+        }
+        let mut stack = BTreeMap::new();
+        for slot in 0..4u8 {
+            stack.insert(8 + i64::from(slot) * 8, 6 + slot);
+        }
+        Self { gpr, stack }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        let mut gpr = [None; GPR_COUNT];
+        for index in 0..GPR_COUNT {
+            if self.gpr[index] == other.gpr[index] {
+                gpr[index] = self.gpr[index];
+            }
+        }
+        let mut stack = BTreeMap::new();
+        for (at, origin) in &self.stack {
+            if other.stack.get(at) == Some(origin) {
+                stack.insert(*at, *origin);
+            }
+        }
+        Self { gpr, stack }
+    }
+}
+
+fn format_proc(
+    map: &BTreeMap<u64, Instruction>,
+    start: u64,
+    limit: u64,
+    sites: &HashMap<u64, Site>,
+    name_of: &mut impl FnMut(u64) -> Option<String>,
+) -> Option<usize> {
+    let reach = reachable(map, start, limit);
+    if reach.is_empty() {
+        return None;
+    }
+    let mut incoming: HashMap<u64, Origins> = HashMap::new();
+    incoming.insert(start, Origins::entry());
+    let mut work = VecDeque::from([start]);
+    let mut visits: HashMap<u64, usize> = HashMap::new();
+    let mut found: Option<usize> = None;
+    while let Some(addr) = work.pop_front() {
+        let Some(insn) = map.get(&addr) else {
+            continue;
+        };
+        let seen = visits.entry(addr).or_insert(0);
+        if *seen >= MAX_VISITS {
+            continue;
+        }
+        *seen += 1;
+        let Some(state) = incoming.get(&addr).cloned() else {
+            continue;
+        };
+        if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            if let Some(slot) = format_from_call(insn, &state, name_of) {
+                match found {
+                    None => found = Some(slot),
+                    Some(have) if have != slot => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+        let next = apply_origin(state, insn, sites.get(&addr));
+        for succ in successors(insn) {
+            if !reach.contains(&succ) {
+                continue;
+            }
+            let merged = match incoming.get(&succ) {
+                Some(have) => have.clone().merge(next.clone()),
+                None => next.clone(),
+            };
+            if incoming.get(&succ) != Some(&merged) {
+                incoming.insert(succ, merged);
+                work.push_back(succ);
+            }
+        }
+    }
+    found
+}
+
+fn format_from_call(
+    insn: &Instruction,
+    state: &Origins,
+    name_of: &mut impl FnMut(u64) -> Option<String>,
+) -> Option<usize> {
+    if insn.flow_control() != FlowControl::Call {
+        return None;
+    }
+    let target = insn.near_branch_target();
+    if target == 0 {
+        return None;
+    }
+    let name = name_of(target)?;
+    let slot = crate::apilib::printf_format_slot(&name)?;
+    origin_arg(state, slot).map(|origin| origin as usize)
+}
+
+fn origin_arg(state: &Origins, slot: usize) -> Option<u8> {
+    const ARG: [usize; 6] = [7, 6, 2, 1, 8, 9];
+    if slot < 6 {
+        state.gpr[ARG[slot]]
+    } else {
+        state.stack.get(&(8 + (slot as i64 - 6) * 8)).copied()
+    }
+}
+
+fn apply_origin(mut state: Origins, insn: &Instruction, site: Option<&Site>) -> Origins {
+    if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
+        || insn.mnemonic() == Mnemonic::Syscall
+    {
+        for index in [0usize, 1, 2, 6, 7, 8, 9, 10, 11] {
+            state.gpr[index] = None;
+        }
+        return state;
+    }
+    match insn.mnemonic() {
+        Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
+            apply_origin_mov(&mut state, insn, site);
+        }
+        Mnemonic::Push => apply_origin_push(&mut state, insn, site),
+        Mnemonic::Pop => apply_origin_pop(&mut state, insn, site),
+        Mnemonic::Lea | Mnemonic::Xor | Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec => {
+            clear_written(&mut state, insn);
+        }
+        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Pause => {}
+        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Jmp | Mnemonic::Ret | Mnemonic::Leave => {}
+        _ if matches!(insn.flow_control(), FlowControl::ConditionalBranch) => {}
+        _ => clear_written(&mut state, insn),
+    }
+    state
+}
+
+fn apply_origin_mov(state: &mut Origins, insn: &Instruction, site: Option<&Site>) {
+    if insn.op_kind(0) == OpKind::Register {
+        let Some(dest) = gpr_index(insn.op_register(0)) else {
+            return;
+        };
+        let origin = match insn.op_kind(1) {
+            OpKind::Register => gpr_index(insn.op_register(1)).and_then(|src| state.gpr[src]),
+            OpKind::Memory => load_origin(state, insn, site),
+            _ => None,
+        };
+        state.gpr[dest] = origin;
+        return;
+    }
+    if insn.op_kind(0) == OpKind::Memory {
+        store_origin(state, insn, site, register_origin(state, insn, 1));
+    }
+}
+
+fn apply_origin_push(state: &mut Origins, insn: &Instruction, site: Option<&Site>) {
+    let origin = if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
+        gpr_index(insn.op_register(0)).and_then(|index| state.gpr[index])
+    } else {
+        None
+    };
+    if let Some(off) = site.and_then(|site| site.rsp) {
+        let at = off.wrapping_sub(8);
+        match origin {
+            Some(value) => {
+                state.stack.insert(at, value);
+            }
+            None => {
+                state.stack.remove(&at);
+            }
+        }
+    }
+}
+
+fn apply_origin_pop(state: &mut Origins, insn: &Instruction, site: Option<&Site>) {
+    let origin = site
+        .and_then(|site| site.rsp)
+        .and_then(|off| state.stack.get(&off).copied());
+    if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
+        if let Some(dest) = gpr_index(insn.op_register(0)) {
+            state.gpr[dest] = origin;
+        }
+    }
+}
+
+fn load_origin(state: &Origins, insn: &Instruction, site: Option<&Site>) -> Option<u8> {
+    let at = site.and_then(|site| site_stack_offset(site, insn))?;
+    state
+        .stack
+        .get(&at)
+        .copied()
+        .or_else(|| state.stack.get(&slot_base(at)).copied())
+}
+
+fn store_origin(state: &mut Origins, insn: &Instruction, site: Option<&Site>, origin: Option<u8>) {
+    let Some(at) = site.and_then(|site| site_stack_offset(site, insn)) else {
+        return;
+    };
+    match origin {
+        Some(value) => {
+            state.stack.insert(at, value);
+        }
+        None => {
+            state.stack.remove(&at);
+        }
+    }
+}
+
+fn register_origin(state: &Origins, insn: &Instruction, op: u32) -> Option<u8> {
+    if insn.op_count() > op && insn.op_kind(op) == OpKind::Register {
+        gpr_index(insn.op_register(op)).and_then(|index| state.gpr[index])
+    } else {
+        None
+    }
+}
+
+fn clear_written(state: &mut Origins, insn: &Instruction) {
+    for (index, _) in write_names(insn) {
+        state.gpr[index] = None;
+    }
+}
+
 fn after_arg_write(mut pristine: [bool; 6], insn: &Instruction) -> [bool; 6] {
     if matches!(insn.flow_control(), FlowControl::Call | FlowControl::IndirectCall) || insn.mnemonic() == Mnemonic::Syscall {
         return [false; 6];
@@ -1502,5 +1758,35 @@ mod tests {
         let found = predict(&code, 0x1000, &[]);
         let guessed = guess_arities(&code, 0x1000, &[], &found);
         assert_eq!(guessed.get(&0x1000).copied(), Some(0));
+    }
+
+    #[test]
+    fn a_reloaded_argument_passed_to_printf_is_the_format() {
+        // gcc -O0 log_like: spill rdi and esi, reload them, call printf, ret.
+        // printf sits immediately after the ret.
+        let code = vec![
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xf8, 0x89, 0x75, 0xf4,
+            0x8b, 0x55, 0xf4, 0x48, 0x8b, 0x45, 0xf8, 0x89, 0xd6, 0x48, 0x89, 0xc7, 0xb8, 0x00, 0x00,
+            0x00, 0x00, 0xe8, 0x02, 0x00, 0x00, 0x00, 0xc9, 0xc3, 0xc3,
+        ];
+        let printf = 0x1000 + (code.len() as u64) - 1;
+        let found = predict(&code, 0x1000, &[]);
+        let guessed = guess_formats(&code, 0x1000, &[], &found, |addr| {
+            (addr == printf).then(|| "printf".into())
+        });
+        assert_eq!(guessed.get(&0x1000).copied(), Some(0));
+    }
+
+    #[test]
+    fn a_constant_printf_format_does_not_mark_the_caller() {
+        // lea rdi, [rip+fmt]; call printf; ret; printf: ret
+        let code = [
+            0x48, 0x8d, 0x3d, 0x06, 0x00, 0x00, 0x00, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3,
+        ];
+        let found = predict(&code, 0x1000, &[]);
+        let guessed = guess_formats(&code, 0x1000, &[], &found, |addr| {
+            (addr == 0x100d).then(|| "printf".into())
+        });
+        assert_eq!(guessed.get(&0x1000).copied(), None);
     }
 }

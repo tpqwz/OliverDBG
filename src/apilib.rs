@@ -296,6 +296,103 @@ pub fn string_argument(name: &str) -> bool {
     )
 }
 
+/// Which SysV integer argument of a known printf-family call is the format.
+pub fn printf_format_slot(name: &str) -> Option<usize> {
+    match api_base(name) {
+        "printf" => Some(0),
+        "sprintf" | "fprintf" => Some(1),
+        "snprintf" => Some(2),
+        _ => None,
+    }
+}
+
+/// One printf conversion that consumes a later argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Convert {
+    Signed,
+    Unsigned,
+    Octal,
+    Hex,
+    Char,
+    Str,
+    Ptr,
+    Float,
+    Store,
+}
+
+/// Integer conversions in `fmt`, in order. A float conversion is left out:
+/// SysV AMD64 passes those in XMM registers, not in the integer argument list.
+/// `*` width or precision consumes a signed integer before that conversion.
+pub fn integer_conversions(fmt: &str) -> Vec<Convert> {
+    format_conversions(fmt)
+        .into_iter()
+        .filter(|conv| *conv != Convert::Float)
+        .collect()
+}
+
+fn format_conversions(fmt: &str) -> Vec<Convert> {
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'*' {
+            out.push(Convert::Signed);
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                out.push(Convert::Signed);
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        match spec {
+            b'd' | b'i' => out.push(Convert::Signed),
+            b'u' => out.push(Convert::Unsigned),
+            b'o' => out.push(Convert::Octal),
+            b'x' | b'X' => out.push(Convert::Hex),
+            b'c' => out.push(Convert::Char),
+            b's' => out.push(Convert::Str),
+            b'p' => out.push(Convert::Ptr),
+            b'n' => out.push(Convert::Store),
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => out.push(Convert::Float),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Constant type of one named argument of a known prototype.
 pub fn arg_kind(api: &str, arg: &str) -> Option<ConstKind> {
     let base = api_base(api);
@@ -568,6 +665,29 @@ mod tests {
         assert!(string_argument("path"));
         assert!(!string_argument("usec"));
         assert!(!string_argument("fd"));
+    }
+
+    #[test]
+    fn printf_family_names_the_format_slot() {
+        assert_eq!(printf_format_slot("printf@plt"), Some(0));
+        assert_eq!(printf_format_slot("sprintf"), Some(1));
+        assert_eq!(printf_format_slot("fprintf"), Some(1));
+        assert_eq!(printf_format_slot("snprintf"), Some(2));
+        assert_eq!(printf_format_slot("puts"), None);
+    }
+
+    #[test]
+    fn format_conversions_skip_floats_and_keep_integer_args() {
+        assert_eq!(integer_conversions("count %d"), vec![Convert::Signed]);
+        assert_eq!(
+            integer_conversions("%s %d"),
+            vec![Convert::Str, Convert::Signed]
+        );
+        assert_eq!(integer_conversions("%f %d"), vec![Convert::Signed]);
+        assert_eq!(
+            integer_conversions("%*d %% %s"),
+            vec![Convert::Signed, Convert::Signed, Convert::Str]
+        );
     }
 
     #[test]
