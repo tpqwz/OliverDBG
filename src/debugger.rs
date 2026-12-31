@@ -354,6 +354,12 @@ struct Inner {
     cascades: Vec<disasm::Cascade>,
     /// Loops found by `analyze` or `loops`. Cleared when the process changes.
     loops: Vec<disasm::FoundLoop>,
+    /// General-register predictions found by `analyze` or `predict`. Cleared when the process changes.
+    preds: HashMap<u64, crate::predict::Site>,
+    /// Set after a full prediction scan, including a scan that found nothing.
+    preds_ready: bool,
+    /// Executable mapping starts already walked for listing predictions.
+    pred_maps: HashSet<u64>,
     watches: Vec<String>,
     hits: Vec<Hit>,
     scan_ty: Option<ValueType>,
@@ -1191,7 +1197,9 @@ impl Debugger {
         self.inner.borrow().reg_rows()
     }
     pub fn disasm(&self, addr: u64, count: usize) -> Result<Vec<InsnView>> {
-        self.inner.borrow().disasm(addr, count)
+        let mut inner = self.inner.borrow_mut();
+        inner.ensure_preds_at(addr);
+        inner.disasm(addr, count)
     }
     /// Branch, call, or memory-operand target of the instruction at `addr`.
     pub fn follow_target(&self, addr: u64) -> Result<Option<u64>> {
@@ -1348,6 +1356,15 @@ impl Debugger {
     }
     pub fn loop_rows(&self) -> Vec<LoopRow> {
         self.inner.borrow().loop_rows("")
+    }
+    /// Rescan executable mappings and store general-register predictions.
+    pub fn predict_text(&self) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.preds = inner.scan_preds();
+        inner.preds_ready = true;
+        inner.pred_maps = inner.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
+        Ok(inner.predict_text())
     }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
         self.inner
@@ -1851,6 +1868,9 @@ impl Inner {
             switches: Vec::new(),
             cascades: Vec::new(),
             loops: Vec::new(),
+            preds: HashMap::new(),
+            preds_ready: false,
+            pred_maps: HashSet::new(),
             watches: Vec::new(),
             hits: Vec::new(),
             scan_ty: None,
@@ -2098,6 +2118,9 @@ impl Inner {
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
+        self.preds.clear();
+        self.preds_ready = false;
+        self.pred_maps.clear();
         self.hits.clear();
         self.scan_ty = None;
         self.freezes.clear();
@@ -2239,6 +2262,9 @@ impl Inner {
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
+        self.preds.clear();
+        self.preds_ready = false;
+        self.pred_maps.clear();
         self.bookmarks.clear();
         self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
@@ -2272,6 +2298,9 @@ impl Inner {
             return Ok(());
         }
         self.maps = maps;
+        self.preds.clear();
+        self.preds_ready = false;
+        self.pred_maps.clear();
         self.modules = symbols::modules_from_maps(&self.maps);
         if self.mod_break {
             let found: Vec<(String, String, u64)> = self
@@ -6199,6 +6228,7 @@ impl Inner {
         let bytes = self.read_vec(origin, count.saturating_mul(15).min(64 * 1024))?;
         let decoded = disasm::layout(&bytes, origin, origin, count, 64, &self.proven);
         let rip = self.regs.as_ref().map(|r| r.rip);
+        let preds = &self.preds;
         Ok(decoded
             .into_iter()
             .map(|d| {
@@ -6210,7 +6240,7 @@ impl Inner {
                 let user_comment = self.comments.get(&d.addr).cloned().unwrap_or_default();
                 let mut comment = user_comment.clone();
                 if d.flow == Flow::Call {
-                    let note = self.call_note(&d, rip == Some(d.addr));
+                    let note = self.call_note(&d, rip == Some(d.addr), preds.get(&d.addr));
                     if !note.is_empty() {
                         if !comment.is_empty() {
                             comment.push_str("  ");
@@ -6256,6 +6286,14 @@ impl Inner {
                         comment.push(' ');
                     }
                     comment.push_str(&format!("offset {name}"));
+                }
+                if let Some(site) = preds.get(&d.addr) {
+                    if !site.note.is_empty() {
+                        if !comment.is_empty() {
+                            comment.push_str("  ");
+                        }
+                        comment.push_str(&site.note);
+                    }
                 }
                 if d.text.to_ascii_lowercase().starts_with("ret ") {
                     let imm = d.text.split_whitespace().nth(1).unwrap_or("");
@@ -6378,8 +6416,9 @@ impl Inner {
     }
 
     /// Comment for a call. At the stopped instruction a known prototype shows
-    /// live argument values. Elsewhere it stays the name-only prototype.
-    fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool) -> String {
+    /// live argument values. Elsewhere a known prototype uses the predicted
+    /// argument registers when every named argument is a constant.
+    fn call_note(&self, insn: &disasm::Decoded, stopped_here: bool, pred: Option<&crate::predict::Site>) -> String {
         let sym = if let Some(name) = self.call_import(insn) {
             name
         } else {
@@ -6395,8 +6434,26 @@ impl Inner {
             if let Some(text) = self.decoded_prototype(&sym) {
                 return text;
             }
+        } else if let Some(text) = self.predicted_prototype(&sym, pred) {
+            return text;
         }
         crate::apilib::prototype(&sym).map(|p| p.to_string()).unwrap_or(sym)
+    }
+
+    fn predicted_prototype(&self, name: &str, pred: Option<&crate::predict::Site>) -> Option<String> {
+        let site = pred?;
+        let (args, _) = crate::apilib::arguments(name)?;
+        if args.is_empty() {
+            return crate::apilib::decoded(name, &[]);
+        }
+        if args.len() > 6 {
+            return None;
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for index in 0..args.len() {
+            values.push(site.args[index]?);
+        }
+        crate::apilib::decoded(name, &values)
     }
 
     fn name_of(&self, addr: u64) -> String {
@@ -6709,7 +6766,7 @@ impl Inner {
         // still shows its operands, and not the registers of a different stop.
         if ip == regs.rip {
             if let Some(insn) = insn.as_ref().filter(|insn| insn.flow == Flow::Call) {
-                let note = self.call_note(insn, true);
+                let note = self.call_note(insn, true, None);
                 if !note.is_empty() {
                     let rest = text.split_once('\n').map(|(_, rest)| rest.to_string());
                     text = format!("calls {note}");
@@ -7756,6 +7813,59 @@ impl Inner {
         found
     }
 
+    fn ensure_preds_at(&mut self, addr: u64) {
+        if self.preds_ready || self.target.is_none() {
+            return;
+        }
+        let Some(region) = self.maps.iter().find(|region| region.executable && region.readable && region.contains(addr)).cloned() else {
+            return;
+        };
+        if !self.pred_maps.insert(region.start) {
+            return;
+        }
+        for (site_addr, site) in self.scan_preds_in(&region) {
+            self.preds.insert(site_addr, site);
+        }
+    }
+
+    fn scan_preds(&self) -> HashMap<u64, crate::predict::Site> {
+        let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
+        let mut found = HashMap::new();
+        for region in &regions {
+            for (addr, site) in self.scan_preds_in(region) {
+                found.insert(addr, site);
+            }
+        }
+        found
+    }
+
+    fn scan_preds_in(&self, region: &Region) -> HashMap<u64, crate::predict::Site> {
+        let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+        let mut buf = self.read_mapping_bytes(region.start, len);
+        if buf.is_empty() {
+            return HashMap::new();
+        }
+        for bp in &self.bps {
+            if bp.kind == Kind::Soft && bp.armed && region.contains(bp.addr) {
+                let i = (bp.addr - region.start) as usize;
+                if i < buf.len() {
+                    buf[i] = bp.original;
+                }
+            }
+        }
+        let starts = self.procedure_starts_in(region);
+        crate::predict::predict(&buf, region.start, &starts)
+    }
+
+    fn predict_text(&self) -> String {
+        let count = self.preds.values().filter(|site| !site.note.is_empty()).count();
+        if count == 0 {
+            "no predictions".into()
+        } else {
+            format!("{count} predictions")
+        }
+    }
+
     fn loop_rows(&self, filter: &str) -> Vec<LoopRow> {
         let needle = filter.trim().to_ascii_lowercase();
         let mut rows: Vec<LoopRow> = self
@@ -8074,6 +8184,9 @@ impl Inner {
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
+        self.preds.clear();
+        self.preds_ready = false;
+        self.pred_maps.clear();
         for region in &regions {
             if insns >= MAX_ANALYZE_INSNS {
                 break;
@@ -8152,6 +8265,10 @@ impl Inner {
         self.loops.sort_by_key(|item| item.start);
         self.loops.dedup_by_key(|item| item.start);
         let loop_count = self.loops.len();
+        self.preds = self.scan_preds();
+        self.preds_ready = true;
+        self.pred_maps = self.maps.iter().filter(|r| r.executable && r.readable).map(|r| r.start).collect();
+        let pred_count = self.preds.values().filter(|site| !site.note.is_empty()).count();
         for (target, froms) in saved_xrefs {
             for from in froms {
                 self.add_xref(target, from);
@@ -8195,7 +8312,7 @@ impl Inner {
             .collect::<Vec<_>>()
             .join(" ");
         let mut out = format!(
-            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, {cascade_cases} cascade cases, {loop_count} loops, recursive {recursive}",
+            "{} functions, {} xrefs, {} strings, {insns} instructions, {switch_cases} switch cases, {cascade_cases} cascade cases, {loop_count} loops, {pred_count} predictions, recursive {recursive}",
             self.funcs.len(),
             self.xrefs.len(),
             self.strings.len()
@@ -8583,6 +8700,9 @@ impl Inner {
         self.switches.clear();
         self.cascades.clear();
         self.loops.clear();
+        self.preds.clear();
+        self.preds_ready = false;
+        self.pred_maps.clear();
         self.watches.clear();
         self.bookmarks.clear();
         self.pending_bps.clear();
@@ -9579,6 +9699,7 @@ const CORE_CAPS: &[(&str, &str)] = &[
     ("analysis.switches", "core"),
     ("analysis.cascades", "core"),
     ("analysis.loops", "core"),
+    ("analysis.prediction", "core"),
     ("analysis.graph", "core"),
     ("analysis.api", "core"),
     ("trace", "core"),

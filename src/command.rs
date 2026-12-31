@@ -337,6 +337,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "switches" => dbg.switches_text(&after_words(line, 1)),
         "cascades" => dbg.cascades_text(&after_words(line, 1)),
         "loops" => dbg.loops_text(&after_words(line, 1)),
+        "predict" => dbg.predict_text(),
         "watch" => {
             let expr = after_words(line, 1);
             dbg.add_watch(expr.trim())?;
@@ -746,7 +747,7 @@ const COMMANDS: &[&str] = &[
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
-    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades", "loops",
+    "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades", "loops", "predict",
 ];
 
 /// Unique command-field completion. Ambiguous and unknown prefixes stay unreplaced.
@@ -1900,6 +1901,7 @@ comments [text]            list every user comment. text keeps a name or comment
 switches [text]            list jump tables. text keeps a name, jump, or case that contains it. a click follows the jump
 cascades [text]            list cascaded comparisons. text keeps a name, value, or case that contains it. a click follows the first compare
 loops [text]               list loops. text keeps a name, end, depth, or variable that contains it. a click follows the loop start
+predict                    walk procedures and store predicted general-register values
 names [text]               current module, or every module when text is given
 watch <expr> | watches | unwatch <expr>
 trace [over] <count>       steps. over skips a call that leaves the module and a repeated string instruction. if <expr> stops on the expression. text <words> stops when the instruction matches. range <a> <b> stops when rip enters [a, b)
@@ -1925,7 +1927,7 @@ findinter [name]           calls from the program to an import, including a GOT 
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
 findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
-analyze                    functions, xrefs, and referenced strings
+analyze                    functions, xrefs, referenced strings, and register predictions
 nproc [expr] | pproc [expr]  next or previous procedure. no address uses the instruction pointer
 nref [expr] | pref [expr]    next or previous reference. no address uses the instruction pointer
 sig [name]                 library functions recognized from signatures
@@ -1970,6 +1972,7 @@ mod tests {
         assert!(help.contains("switches [text]"));
         assert!(help.contains("cascades [text]"));
         assert!(help.contains("loops [text]"));
+        assert!(help.contains("predict"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -2086,6 +2089,13 @@ mod tests {
     fn loops_needs_a_process() {
         let dbg = Debugger::new();
         let err = execute(&dbg, "loops").unwrap_err();
+        assert!(err.to_string().contains("no process"), "{err}");
+    }
+
+    #[test]
+    fn predict_needs_a_process() {
+        let dbg = Debugger::new();
+        let err = execute(&dbg, "predict").unwrap_err();
         assert!(err.to_string().contains("no process"), "{err}");
     }
 }

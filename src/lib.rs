@@ -16,6 +16,7 @@ pub mod expr;
 pub mod model;
 pub mod pattern;
 pub mod plugin;
+pub mod predict;
 pub mod scan;
 pub mod session;
 pub mod symbols;
