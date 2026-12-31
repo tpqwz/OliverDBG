@@ -9939,15 +9939,202 @@ fn asm_match(hay: &str, query: &str) -> bool {
     let Some(hay_rest) = hay.split_once(char::is_whitespace).map(|(_, rest)| rest.trim()) else {
         return false;
     };
-    if !rest.contains(',') && !rest.split_whitespace().any(|part| part == "?") {
+    let imprecise = query_imprecise(rest);
+    if !imprecise && !rest.contains(',') && !rest.split_whitespace().any(|part| part == "?") {
         return hay.contains(rest);
     }
     let query_ops: Vec<&str> = rest.split(',').map(str::trim).collect();
     let hay_ops: Vec<&str> = hay_rest.split(',').map(str::trim).collect();
+    // `mov R32` names the destination. A single class token matches that first operand.
+    if imprecise && query_ops.len() == 1 && hay_ops.len() != 1 {
+        let matched = operand_match(query_ops[0], hay_ops[0]);
+        // `r8` is also a register name. Keep the old substring hits for that spelling.
+        return matched || (query_ops[0] == "r8" && hay.contains("r8"));
+    }
     if query_ops.len() != hay_ops.len() {
         return false;
     }
-    query_ops.iter().zip(hay_ops).all(|(want, have)| *want == "?" || have.contains(want))
+    query_ops
+        .iter()
+        .zip(hay_ops)
+        .all(|(want, have)| operand_match(want, have))
+}
+
+fn query_imprecise(rest: &str) -> bool {
+    rest.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "any" | "const" | "r8" | "r16" | "r32" | "r64"))
+}
+
+fn operand_match(want: &str, have: &str) -> bool {
+    if want == "?" || want == "any" {
+        return !have.is_empty();
+    }
+    if want == "const" {
+        return is_const_operand(have);
+    }
+    if let Some(bits) = reg_class(want) {
+        return bare_reg_class(have, bits) || (want == "r8" && register_tokens(have).iter().any(|reg| reg == "r8"));
+    }
+    if want.contains('[') && query_imprecise(want) {
+        return memory_pattern_match(want, have);
+    }
+    have.contains(want)
+}
+
+fn reg_class(token: &str) -> Option<u8> {
+    match token {
+        "r8" => Some(8),
+        "r16" => Some(16),
+        "r32" => Some(32),
+        "r64" => Some(64),
+        _ => None,
+    }
+}
+
+fn bare_reg_class(have: &str, bits: u8) -> bool {
+    let name = have.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    reg_width(name) == Some(bits)
+}
+
+fn reg_width(name: &str) -> Option<u8> {
+    const R8: &[&str] = &[
+        "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b",
+        "r11b", "r12b", "r13b", "r14b", "r15b",
+    ];
+    const R16: &[&str] = &[
+        "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w",
+        "r15w",
+    ];
+    const R32: &[&str] = &[
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d",
+        "r14d", "r15d", "eip",
+    ];
+    const R64: &[&str] = &[
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+        "r15", "rip",
+    ];
+    if R8.contains(&name) {
+        Some(8)
+    } else if R16.contains(&name) {
+        Some(16)
+    } else if R32.contains(&name) {
+        Some(32)
+    } else if R64.contains(&name) {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+fn is_const_operand(have: &str) -> bool {
+    is_const_text(have.trim())
+}
+
+fn is_const_text(text: &str) -> bool {
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if text.is_empty() {
+        return false;
+    }
+    if let Some(hex) = text.strip_suffix('h') {
+        return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(hex) = text.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    text.chars().all(|c| c.is_ascii_digit())
+}
+
+fn memory_inner(operand: &str) -> Option<&str> {
+    let start = operand.find('[')?;
+    let end = operand.rfind(']')?;
+    (end > start).then_some(&operand[start + 1..end])
+}
+
+fn memory_pattern_match(want: &str, have: &str) -> bool {
+    let Some(want_inner) = memory_inner(want) else {
+        return false;
+    };
+    let Some(have_inner) = memory_inner(have) else {
+        return false;
+    };
+    let have_regs = register_tokens(have_inner);
+    let have_disp = memory_displacements(have_inner);
+    for token in memory_tokens(want_inner) {
+        if token == "any" {
+            continue;
+        }
+        if token == "const" {
+            if have_disp.is_empty() {
+                return false;
+            }
+            continue;
+        }
+        if let Some(bits) = reg_class(&token) {
+            let class_hit = have_regs.iter().any(|reg| reg_width(reg) == Some(bits));
+            let named_r8 = token == "r8" && have_regs.iter().any(|reg| reg == "r8");
+            if !class_hit && !named_r8 {
+                return false;
+            }
+            continue;
+        }
+        if reg_width(&token).is_some() {
+            if !have_regs.iter().any(|reg| reg == &token) {
+                return false;
+            }
+            continue;
+        }
+        if is_const_text(&token) && !have_disp.iter().any(|disp| disp == &token) {
+            return false;
+        }
+    }
+    true
+}
+
+fn memory_tokens(inner: &str) -> Vec<String> {
+    inner
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_string())
+        .collect()
+}
+
+fn register_tokens(text: &str) -> Vec<String> {
+    memory_tokens(text)
+        .into_iter()
+        .filter(|token| reg_width(token).is_some())
+        .collect()
+}
+
+fn memory_displacements(inner: &str) -> Vec<String> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let token = &inner[start..i];
+            if is_const_text(token) {
+                out.push(token.to_string());
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn reg_delta(prev: &RegSet, now: &RegSet) -> String {
@@ -11234,5 +11421,34 @@ mod layout_tests {
             shifted.iter().all(|item| !item.wide),
             "a leading NUL made ASCII look like UTF-16: {shifted:?}"
         );
+    }
+
+    #[test]
+    fn imprecise_findasm_tokens_match_register_classes() {
+        assert!(asm_match("mov edi,4e20h", "mov r32"));
+        assert!(asm_match("mov ecx,0", "mov r32"));
+        assert!(!asm_match("mov rbp,rsp", "mov r32"));
+        assert!(!asm_match("mov [rbp-8],rax", "mov r32"));
+        assert!(asm_match("mov rbp,rsp", "mov r64"));
+        assert!(asm_match("mov rax,fs:[28h]", "mov r64"));
+        assert!(!asm_match("mov edi,4e20h", "mov r64"));
+        assert!(asm_match("mov rbp,rsp", "mov any"));
+        assert!(asm_match("mov [rbp-8],rax", "mov any"));
+        assert!(asm_match("mov rbp,rsp", "mov ?"));
+        assert!(asm_match("mov rax,rsi", "mov rax,?"));
+        assert!(asm_match("mov edi,4e20h", "mov edi"));
+        assert!(asm_match("call 1005h usleep", "call usleep"));
+        assert!(asm_match("mov ecx,0", "mov r32,const"));
+        assert!(asm_match("xor eax,eax", "xor r32,r32"));
+        assert!(asm_match("add al,1", "add r8,const"));
+        assert!(asm_match("mov ax,1", "mov r16"));
+        assert!(asm_match("lea rax,[rbp-10h]", "lea rax,[r64+const]"));
+        assert!(asm_match("mov rax,[rbp-8]", "mov rax,[r64]"));
+        assert!(asm_match("mov [rbp-8],rax", "mov [r64+const],r64"));
+        assert!(!asm_match("lea rax,[1007h]", "lea rax,[r64]"));
+        assert!(asm_match("lea rax,[1007h]", "lea rax,[const]"));
+        assert!(!asm_match("xor eax,eax", "mov r32"));
+        assert!(asm_match("push rbp", "push r64"));
+        assert!(asm_match("mov rax,[r8+10h]", "mov rax,[r8]"));
     }
 }
