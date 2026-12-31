@@ -437,6 +437,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "findseq" => dbg.find_seq(&after_words(line, 1)),
         "findconst" => dbg.find_const(&after_words(line, 1)),
         "findinter" => dbg.find_inter(&after_words(line, 1)),
+        "searchhist" => cmd_searchhist(dbg, &args),
         "xref" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             dbg.note_ref_target(addr);
@@ -598,7 +599,11 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
     };
     if let Ok(text) = &out {
         if listed_command(&cmd, &args) {
-            dbg.set_listed(&cmd, text, result_rows(text));
+            let rows = result_rows(text);
+            dbg.set_listed(&cmd, text, rows.clone());
+            if keep_search(&cmd, &args) {
+                dbg.remember_search(line, &cmd, text, rows);
+            }
         }
     }
     out
@@ -618,6 +623,45 @@ fn listed_command(cmd: &str, args: &[String]) -> bool {
             | "cascades"
             | "loops"
     )
+}
+
+/// A new search keeps its list. `find` with no argument, and `findnext`, continue the last find.
+fn keep_search(cmd: &str, args: &[String]) -> bool {
+    if cmd == "find" && args.len() == 1 {
+        return false;
+    }
+    if cmd == "refs" && args.get(1).is_some_and(|word| word == "keep") {
+        return false;
+    }
+    matches!(
+        cmd,
+        "find" | "findasm" | "findseq" | "findconst" | "findinter" | "xref" | "refs"
+    )
+}
+
+fn cmd_searchhist(dbg: &Debugger, args: &[String]) -> Result<String> {
+    if args.len() == 1 {
+        return Ok(fmt_searchhist(dbg));
+    }
+    if args.len() != 2 {
+        return Err(err("searchhist [n]"));
+    }
+    let n = args[1]
+        .parse::<usize>()
+        .map_err(|_| err("searchhist [n]"))?;
+    dbg.recall_search(n)
+}
+
+fn fmt_searchhist(dbg: &Debugger) -> String {
+    let kept = dbg.search_hist();
+    if kept.is_empty() {
+        return "no searches".into();
+    }
+    kept.iter()
+        .enumerate()
+        .map(|(i, item)| format!("{}  {}", i + 1, item.name))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// First address on a search or reference line. `refs` prints `code <from> -> <to>`,
@@ -746,7 +790,7 @@ const COMMANDS: &[&str] = &[
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "source", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment", "comments", "prototype",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
-    "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
+    "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "searchhist", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
     "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan", "switches", "cascades", "loops", "predict",
 ];
@@ -1933,6 +1977,7 @@ findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import, including a GOT slot or a register loaded from a GOT slot
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
 findnext                   continue the last find after the previous hit
+searchhist [n]             list the last eight searches, or recall that list. a new find, findasm, findseq, findconst, findinter, xref, or refs adds a list. find with no argument, and findnext, keep the last find
 xref <expr>                callers, jumps, and RIP-relative data references
 analyze                    functions, xrefs, referenced strings, and register predictions
 nproc [expr] | pproc [expr]  next or previous procedure. no address uses the instruction pointer
@@ -1983,6 +2028,7 @@ mod tests {
         assert!(help.contains("prototype [name|name(args)]"));
         assert!(help.contains("GOT slot or a register loaded from a GOT slot"));
         assert!(help.contains("ANY, CONST, R8, R16, R32, and R64"));
+        assert!(help.contains("searchhist [n]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -2122,5 +2168,96 @@ mod tests {
         assert_eq!(execute(&dbg, "prototype").unwrap(), "no prototypes");
         let err = execute(&dbg, "prototype show_text").unwrap();
         assert_eq!(err, "no prototype show_text");
+    }
+
+    fn keep_row(addr: u64, text: &str) -> crate::debugger::ResultRow {
+        crate::debugger::ResultRow {
+            addr,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn searchhist_keeps_eight_and_recalls_a_list() {
+        let dbg = Debugger::new();
+        assert_eq!(execute(&dbg, "searchhist").unwrap(), "no searches");
+        dbg.remember_search(
+            "find oliverdbg-guess-string",
+            "find",
+            "0x401000",
+            vec![keep_row(0x401000, "0x401000")],
+        );
+        dbg.remember_search(
+            "find oliverdbg-unique-string",
+            "find",
+            "0x401010",
+            vec![keep_row(0x401010, "0x401010")],
+        );
+        assert_eq!(
+            execute(&dbg, "searchhist").unwrap(),
+            "1  find oliverdbg-unique-string\n2  find oliverdbg-guess-string"
+        );
+        assert_eq!(execute(&dbg, "searchhist 2").unwrap(), "0x401000");
+        assert_eq!(dbg.listed_text(), "0x401000");
+        assert_eq!(dbg.listed_kind(), "find");
+        assert_eq!(dbg.listed_rows()[0].addr, 0x401000);
+        assert_eq!(
+            execute(&dbg, "searchhist").unwrap(),
+            "1  find oliverdbg-guess-string\n2  find oliverdbg-unique-string"
+        );
+        for i in 0..8 {
+            let name = format!("findasm q{i}");
+            let addr = 0x402000 + i;
+            dbg.remember_search(&name, "findasm", &format!("{addr:#x}"), vec![keep_row(addr, &format!("{addr:#x}"))]);
+        }
+        let listed = execute(&dbg, "searchhist").unwrap();
+        assert_eq!(listed.lines().count(), 8, "{listed}");
+        assert!(listed.starts_with("1  findasm q7"), "{listed}");
+        assert!(!listed.contains("find oliverdbg-guess-string"), "{listed}");
+        dbg.remember_search(
+            "find oldest-keep",
+            "find",
+            "0x403000",
+            vec![keep_row(0x403000, "0x403000")],
+        );
+        for i in 0..7 {
+            dbg.remember_search(
+                &format!("findasm later{i}"),
+                "findasm",
+                "0x404000",
+                vec![keep_row(0x404000, "0x404000")],
+            );
+        }
+        assert_eq!(dbg.search_hist().len(), 8);
+        assert_eq!(dbg.search_hist()[7].name, "find oldest-keep");
+        execute(&dbg, "searchhist 8").unwrap();
+        assert_eq!(dbg.search_hist()[0].name, "find oldest-keep");
+        dbg.remember_search(
+            "findasm after-recall",
+            "findasm",
+            "0x405000",
+            vec![keep_row(0x405000, "0x405000")],
+        );
+        let kept: Vec<String> = dbg.search_hist().into_iter().map(|item| item.name).collect();
+        assert_eq!(kept.len(), 8);
+        assert!(kept.iter().any(|name| name == "find oldest-keep"), "{kept:?}");
+        assert!(!kept.iter().any(|name| name == "findasm later0"), "{kept:?}");
+        let err = execute(&dbg, "searchhist 9").unwrap_err();
+        assert!(err.to_string().contains("no search 9"), "{err}");
+    }
+
+    #[test]
+    fn a_new_listed_search_is_kept_and_a_continue_is_not() {
+        let dbg = Debugger::new();
+        dbg.set_listed("comments", "0x401100  hit", vec![keep_row(0x401100, "0x401100  hit")]);
+        assert!(dbg.search_hist().is_empty());
+        assert!(!keep_search("find", &["find".into()]));
+        assert!(!keep_search("findnext", &["findnext".into()]));
+        assert!(!keep_search("refs", &["refs".into(), "keep".into(), "401000".into()]));
+        assert!(keep_search("find", &["find".into(), "oliverdbg-guess-string".into()]));
+        assert!(keep_search("findasm", &["findasm".into(), "mov".into(), "edi".into()]));
+        assert!(keep_search("xref", &["xref".into(), "main".into()]));
+        assert!(keep_search("refs", &["refs".into()]));
+        assert_eq!(execute(&dbg, "searchhist").unwrap(), "no searches");
     }
 }

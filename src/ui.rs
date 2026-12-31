@@ -1466,6 +1466,13 @@ impl App {
                     .iter()
                     .map(|row| serde_json::json!({"addr": row.addr, "text": row.text}))
                     .collect::<Vec<_>>(),
+                "history": self
+                    .dbg
+                    .search_hist()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| serde_json::json!({"n": i + 1, "name": item.name}))
+                    .collect::<Vec<_>>(),
             }),
             "names" => {
                 let filter = self.texts.get("names_filter").map(|s| s.as_str()).unwrap_or("");

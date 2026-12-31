@@ -152,6 +152,13 @@ fn cstring(text: &str) -> CString {
     }
 }
 
+fn separator(api: *const ViewApi) {
+    if api.is_null() {
+        return;
+    }
+    unsafe { ((*api).separator)((*api).user) }
+}
+
 fn label(api: *const ViewApi, text: &str, rgb: u32) {
     if api.is_null() || text.is_empty() {
         return;
@@ -1314,8 +1321,36 @@ extern "C" fn refs_body(api: *const ViewApi) {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    if rows.is_empty() {
+    let history = value
+        .get("history")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() && history.is_empty() {
         label(api, "no search or reference list", DIM);
+        return;
+    }
+    if !history.is_empty() {
+        label(api, "kept searches", BLUE);
+        for item in &history {
+            let n = item.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if n == 0 || name.is_empty() {
+                continue;
+            }
+            let shown = format!("{n}  {name}##hist-{n}");
+            if selectable(api, &shown, false, 0) & 1 != 0 {
+                command(api, &format!("searchhist {n}"));
+            }
+        }
+        if !rows.is_empty() {
+            separator(api);
+        }
+    }
+    if rows.is_empty() {
+        if history.is_empty() {
+            label(api, "no search or reference list", DIM);
+        }
         return;
     }
     if !kind.is_empty() {
@@ -2050,7 +2085,8 @@ mod tests {
                         || text.contains("##cmt-")
                         || text.contains("##sw-")
                         || text.contains("##cas-")
-                        || text.contains("##loop-")),
+                        || text.contains("##loop-")
+                        || text.contains("##hist-")),
             )
         })
     }
@@ -2676,6 +2712,34 @@ mod tests {
             assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("3000"));
             sim.click = false;
             sim.results.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn kept_search_click_recalls_that_list() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.results = r#"{"kind":"findasm","text":"0x3000  call usleep","rows":[{"addr":12288,"text":"0x3000  call usleep"}],"history":[{"n":1,"name":"findasm call usleep"},{"n":2,"name":"findasm mov edi"}]}"#.into();
+            sim.labels.clear();
+            sim.ran.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("references").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert!(sim.labels.iter().any(|line| line == "kept searches"), "{:?}", sim.labels);
+            assert!(sim.ran.iter().any(|line| line == "searchhist 1"), "{:?}", sim.ran);
+            assert!(sim.ran.iter().any(|line| line == "searchhist 2"), "{:?}", sim.ran);
+            sim.click = false;
+            sim.results.clear();
+            sim.labels.clear();
+            sim.ran.clear();
             sim.texts.clear();
             sim.nums.clear();
         });

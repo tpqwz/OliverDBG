@@ -467,6 +467,9 @@ struct Inner {
     listed_kind: String,
     listed_text: String,
     listed_rows: Vec<ResultRow>,
+    /// Up to eight earlier `find`, `findasm`, `findseq`, `findconst`, `findinter`, `xref`, or `refs` lists.
+    /// Front is the most recent search, or the list last recalled.
+    search_hist: Vec<SearchHist>,
 }
 
 /// One address from `find`, `findasm`, `xref`, `refs`, or `scanlist`.
@@ -475,6 +478,18 @@ pub struct ResultRow {
     pub addr: u64,
     pub text: String,
 }
+
+/// One kept search list. The name is the search command and the query.
+#[derive(Clone, Debug)]
+pub struct SearchHist {
+    pub name: String,
+    pub kind: String,
+    pub text: String,
+    pub rows: Vec<ResultRow>,
+}
+
+/// How many earlier searches stay available.
+pub const MAX_SEARCH_HIST: usize = 8;
 
 /// One user comment. The comments list and the comments tab both use this.
 #[derive(Clone, Debug)]
@@ -966,6 +981,39 @@ impl Debugger {
         inner.listed_kind = kind.to_string();
         inner.listed_text = text.to_string();
         inner.listed_rows = rows;
+    }
+    pub fn search_hist(&self) -> Vec<SearchHist> {
+        self.inner.borrow().search_hist.clone()
+    }
+    /// Keep this search. A ninth list drops the oldest, which is the back of the list.
+    pub fn remember_search(&self, name: &str, kind: &str, text: &str, rows: Vec<ResultRow>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.search_hist.insert(
+            0,
+            SearchHist {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                text: text.to_string(),
+                rows,
+            },
+        );
+        if inner.search_hist.len() > MAX_SEARCH_HIST {
+            inner.search_hist.pop();
+        }
+    }
+    /// Show kept search `n` (1 is the front) and move that list to the front.
+    pub fn recall_search(&self, n: usize) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        if n == 0 || n > inner.search_hist.len() {
+            return Err(err(format!("no search {n}")));
+        }
+        let item = inner.search_hist.remove(n - 1);
+        inner.listed_kind = item.kind.clone();
+        inner.listed_text = item.text.clone();
+        inner.listed_rows = item.rows.clone();
+        let text = item.text.clone();
+        inner.search_hist.insert(0, item);
+        Ok(text)
     }
     pub fn define_struct(&self, name: &str, spec: Vec<(String, u64, String)>) -> Result<()> {
         self.inner.borrow_mut().define_struct(name, spec)
@@ -2006,6 +2054,7 @@ impl Inner {
             listed_kind: String::new(),
             listed_text: String::new(),
             listed_rows: Vec::new(),
+            search_hist: Vec::new(),
         }
     }
 
@@ -2239,6 +2288,7 @@ impl Inner {
         self.listed_kind.clear();
         self.listed_text.clear();
         self.listed_rows.clear();
+        self.search_hist.clear();
         self.dead = false;
     }
 

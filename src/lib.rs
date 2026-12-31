@@ -22,6 +22,8 @@ pub mod session;
 pub mod symbols;
 pub mod windowset;
 
-pub use debugger::{CascadeRow, CommentRow, Debugger, LoopRow, Resume, StopInfo, StopReason, SwitchRow};
+pub use debugger::{
+    CascadeRow, CommentRow, Debugger, LoopRow, Resume, SearchHist, StopInfo, StopReason, SwitchRow,
+};
 pub use error::{Error, Result};
 pub use scan::{ScanMode, ValueType};
