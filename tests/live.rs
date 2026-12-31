@@ -314,6 +314,36 @@ fn dumps_show_integer_widths() {
 }
 
 #[test]
+fn dumps_show_the_80_bit_float() {
+    let (dbg, _bomb) = launched();
+    let page = dbg.map_alloc(0x1000).expect("alloc");
+    let one = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f];
+    dbg.write_mem(page, &one, false).expect("f80");
+    let dumped = dbg.command(&format!("dump f80 {page:x}")).expect("dump f80");
+    assert!(
+        dumped.lines().any(|line| line.ends_with("  1")),
+        "{dumped}"
+    );
+    let as_ld = dbg.command(&format!("dump ld {page:x}")).expect("dump ld");
+    assert!(as_ld.lines().any(|line| line.ends_with("  1")), "{as_ld}");
+    let as_tbyte = dbg.command(&format!("dump tbyte {page:x}")).expect("dump tbyte");
+    assert!(
+        as_tbyte.lines().any(|line| line.ends_with("  1")),
+        "{as_tbyte}"
+    );
+    let bytes = dbg.command(&format!("db {page:x} 10")).expect("db");
+    assert!(bytes.contains("00 00 00 00 00 00 00 80 ff 3f"), "{bytes}");
+    let short = dbg.command(&format!("dump f80 {:x}", page + 0xff8)).expect_err("short f80");
+    assert!(!short.to_string().is_empty(), "{short}");
+    let missing = dbg.command("dump nope box").expect_err("unknown dump kind");
+    assert!(missing.to_string().contains("f80"), "{missing}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("f80"), "{help}");
+    assert!(help.contains("dump f32"), "{help}");
+    assert!(help.contains("dump f64") || help.contains("f32|f64"), "{help}");
+}
+
+#[test]
 fn elf_lists_headers_named_modules_and_a_file_with_no_relocations() {
     let (dbg, _bomb) = launched();
     dbg.set_blocking(true);

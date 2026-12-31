@@ -1294,7 +1294,7 @@ fn cmd_disasm(dbg: &Debugger, args: &[String]) -> Result<String> {
     Ok(out)
 }
 
-const DUMP_USAGE: &str = "dump f32|f64|utf16|dis|ascii|addr|u8|u16|u32|u64|i8|i16|i32|i64|x8|x16|x32|x64 <addr>";
+const DUMP_USAGE: &str = "dump f32|f64|f80|utf16|dis|ascii|addr|u8|u16|u32|u64|i8|i16|i32|i64|x8|x16|x32|x64 <addr>";
 
 fn cmd_dump(dbg: &Debugger, args: &[String]) -> Result<String> {
     let kind = args.first().map(|s| s.to_ascii_lowercase()).ok_or_else(|| err(DUMP_USAGE))?;
@@ -1303,6 +1303,17 @@ fn cmd_dump(dbg: &Debugger, args: &[String]) -> Result<String> {
         return cmd_dump_int(dbg, addr, args, width, view);
     }
     match kind.as_str() {
+        "f80" | "ld" | "tbyte" => {
+            let n = opt_usize(args, 2, 1)?.clamp(1, 64);
+            let bytes = dbg.read_mem(addr, n * 10)?;
+            let mut out = String::new();
+            for (i, chunk) in bytes.chunks(10).enumerate() {
+                let mut buf = [0u8; 10];
+                buf.copy_from_slice(chunk);
+                out.push_str(&format!("{:016x}  {}\n", addr + i as u64 * 10, format_f80(buf)));
+            }
+            Ok(out)
+        }
         "f32" => {
             let n = opt_usize(args, 2, 1)?.clamp(1, 64);
             let bytes = dbg.read_mem(addr, n * 4)?;
@@ -1410,6 +1421,77 @@ fn cmd_dump_int(dbg: &Debugger, addr: u64, args: &[String], width: usize, view: 
         ));
     }
     Ok(out)
+}
+
+/// Decode a 10-byte x87 extended value and print it the way `dump f32` prints a float.
+fn format_f80(bytes: [u8; 10]) -> String {
+    format!("{}", f80_to_f64(bytes))
+}
+
+fn f80_to_f64(bytes: [u8; 10]) -> f64 {
+    let sig = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let se = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let sign = se & 0x8000 != 0;
+    let exp = (se & 0x7fff) as i32;
+    let signed = |bits: u64| f64::from_bits(bits | if sign { 1 << 63 } else { 0 });
+
+    if exp == 0x7fff {
+        if sig == 0x8000_0000_0000_0000 {
+            return signed(0x7ff0_0000_0000_0000);
+        }
+        return f64::NAN;
+    }
+    if sig == 0 {
+        return signed(0);
+    }
+
+    let mut mant = sig;
+    let mut unbiased = if exp == 0 { -16382 } else { exp - 16383 };
+    while mant & 0x8000_0000_0000_0000 == 0 {
+        mant <<= 1;
+        unbiased -= 1;
+        if unbiased < -16446 {
+            return signed(0);
+        }
+    }
+
+    // Drop the explicit integer bit. 63 fraction bits round to the 52-bit f64 field.
+    let frac = mant & 0x7fff_ffff_ffff_ffff;
+    let mut fexp = unbiased + 1023;
+    if fexp >= 0x7ff {
+        return signed(0x7ff0_0000_0000_0000);
+    }
+    if fexp <= 0 {
+        let shift = (12 - fexp) as u32;
+        if shift >= 64 {
+            return signed(0);
+        }
+        let extra = mant & ((1u64 << shift) - 1);
+        let kept = mant >> shift;
+        let halfway = 1u64 << (shift - 1);
+        let mut rounded = kept;
+        if extra > halfway || (extra == halfway && kept & 1 == 1) {
+            rounded += 1;
+        }
+        if rounded >= 1 << 52 {
+            return signed(1 << 52);
+        }
+        return signed(rounded);
+    }
+
+    let discarded = frac & 0x7ff;
+    let mut frac52 = frac >> 11;
+    if discarded > 0x400 || (discarded == 0x400 && frac52 & 1 == 1) {
+        frac52 += 1;
+        if frac52 == 1 << 52 {
+            frac52 = 0;
+            fexp += 1;
+            if fexp >= 0x7ff {
+                return signed(0x7ff0_0000_0000_0000);
+            }
+        }
+    }
+    signed(((fexp as u64) << 52) | frac52)
 }
 
 fn cmd_db(dbg: &Debugger, args: &[String]) -> Result<String> {
@@ -1967,7 +2049,7 @@ back | fwd                 earlier or later disassembly address. the window keep
 bm [expr] | bm- <expr>     toggle, list, or remove a bookmark. 64 marks
 explain [expr]             selected instruction: operands, jump, incoming
 db <expr> [len]            hex dump
-dump f32|f64|utf16|dis|ascii|addr <expr>   float, UTF-16, disassembly, ASCII, or address
+dump f32|f64|f80|utf16|dis|ascii|addr <expr>   float, 80-bit float, UTF-16, disassembly, ASCII, or address. f80 also accepts ld and tbyte
 dump u8|u16|u32|u64 <expr> [count]   unsigned integers. i8|i16|i32|i64 signed. x8|x16|x32|x64 hexadecimal. db stays the byte hex dump
 elf [module]               ELF header, segments, sections, and named relocations of the program or a module
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
@@ -2061,6 +2143,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn f80_one_decodes_from_the_x87_bytes() {
+        let one = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f];
+        assert_eq!(format_f80(one), "1");
+        let two = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x40];
+        assert_eq!(format_f80(two), "2");
+        let half = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xfe, 0x3f];
+        assert_eq!(format_f80(half), "0.5");
+        let neg = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xbf];
+        assert_eq!(format_f80(neg), "-1");
+        assert_eq!(format_f80([0; 10]), "0");
+    }
+
+    #[test]
     fn quotes_and_help() {
         let args = split_args(r#"launch "/tmp/my app" hello"#);
         assert_eq!(args, vec!["launch", "/tmp/my app", "hello"]);
@@ -2097,6 +2192,8 @@ mod tests {
         assert!(help.contains("i8|i16|i32|i64"));
         assert!(help.contains("x8|x16|x32|x64"));
         assert!(help.contains("ascii|addr"));
+        assert!(help.contains("f80"));
+        assert!(help.contains("ld and tbyte"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
