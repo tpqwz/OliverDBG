@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PAGE: u64 = 4096;
+
+/// Anonymous readable writable mapping that is not a thread stack.
+fn anonymous_heap_map(region: &Region) -> bool {
+    region.path.is_empty() && region.readable && region.writable && !region.executable
+}
 /// Longest memory-breakpoint range. A larger request would guard too many pages.
 const MAX_MEM_RANGE: u64 = 1 << 20;
 /// `si_code` values of a SIGTRAP: a finished single step, and an int3.
@@ -6666,31 +6671,36 @@ impl Inner {
         Ok(dwarf_location_is_list(&obj, func, var))
     }
 
-    /// Chunks in the glibc main heap. The size is the usable length, which is the
-    /// chunk's size word minus that word itself. The low three flag bits are not part of the length.
+    /// glibc chunks: user pointer, usable size, and used, free, or top.
+    /// The main heap is `[heap]`. A large allocation is an mmap chunk in its
+    /// own mapping. A thread arena is an anonymous mapping whose chunks carry
+    /// the non-main-arena flag. The size is the usable length, the chunk size
+    /// minus the size word. A free that glibc keeps in tcache still looks used,
+    /// because that free does not clear the next chunk's previous-in-use bit.
     fn heap_text(&self) -> Result<String> {
         let maps = self.target.as_ref().ok_or_else(|| err("no process"))?.maps()?;
         let mut out = String::new();
         let mut count = 0usize;
         for region in &maps {
-            if region.path != "[heap]" {
+            if region.path != "[heap]" || !region.readable {
                 continue;
             }
-            let mut chunk = region.start;
-            while chunk.saturating_add(0x20) <= region.end && count < 400 {
-                let Ok(word) = self.read_u64(chunk.saturating_add(8)) else { break };
-                if word & 2 != 0 {
-                    break;
-                }
-                let size = word & !7;
-                if size < 0x20 || size % 16 != 0 || chunk.saturating_add(size) > region.end {
-                    break;
-                }
-                let user = chunk.saturating_add(16);
-                let usable = size - 8;
-                out.push_str(&format!("chunk {user:#x} size {usable:#x}\n"));
+            self.walk_heap_chunks(region.start, region.end, "", &mut out, &mut count);
+        }
+        for region in &maps {
+            if count >= crate::heap::MAX_HEAP_CHUNKS {
+                break;
+            }
+            if !anonymous_heap_map(region) {
+                continue;
+            }
+            if let Some(line) = self.mmap_heap_chunk(region) {
+                out.push_str(&line);
                 count += 1;
-                chunk = chunk.saturating_add(size);
+                continue;
+            }
+            if let Some(start) = self.arena_chunk_start(region) {
+                self.walk_heap_chunks(start, region.end, "arena", &mut out, &mut count);
             }
         }
         if out.is_empty() {
@@ -6698,6 +6708,90 @@ impl Inner {
         } else {
             Ok(out)
         }
+    }
+
+    fn walk_heap_chunks(&self, mut chunk: u64, end: u64, place: &str, out: &mut String, count: &mut usize) {
+        while chunk.saturating_add(0x20) <= end && *count < crate::heap::MAX_HEAP_CHUNKS {
+            let Ok(word) = self.read_u64(chunk.saturating_add(8)) else {
+                break;
+            };
+            if crate::heap::flag_set(word, crate::heap::IS_MMAPPED) {
+                break;
+            }
+            if !crate::heap::chunk_fits(word, chunk, end) {
+                break;
+            }
+            let size = crate::heap::chunk_bytes(word);
+            let next = chunk.saturating_add(size);
+            let next_size = if next.saturating_add(16) <= end {
+                self.read_u64(next.saturating_add(8)).ok()
+            } else {
+                None
+            };
+            let state = crate::heap::chunk_state(next_size, next, end);
+            out.push_str(&crate::heap::format_chunk(chunk.saturating_add(16), word, state, place));
+            *count += 1;
+            if next <= chunk {
+                break;
+            }
+            chunk = next;
+        }
+    }
+
+    /// A malloc that glibc served with mmap. The mapping starts at the chunk,
+    /// and the size word has the mmap flag.
+    fn mmap_heap_chunk(&self, region: &Region) -> Option<String> {
+        if region.end.saturating_sub(region.start) < 0x20 {
+            return None;
+        }
+        let word = self.read_u64(region.start.saturating_add(8)).ok()?;
+        if !crate::heap::flag_set(word, crate::heap::IS_MMAPPED) {
+            return None;
+        }
+        if !crate::heap::chunk_fits(word, region.start, region.end) {
+            return None;
+        }
+        Some(crate::heap::format_chunk(
+            region.start.saturating_add(16),
+            word,
+            "used",
+            "mmap",
+        ))
+    }
+
+    /// First chunk of a thread arena. The mapping starts with the arena header,
+    /// so the scan looks for a non-main chunk whose following chunk also fits
+    /// and whose walk reaches the end of that chunk pair.
+    fn arena_chunk_start(&self, region: &Region) -> Option<u64> {
+        let limit = region
+            .start
+            .saturating_add(crate::heap::ARENA_SCAN)
+            .min(region.end);
+        let mut off = region.start;
+        while off.saturating_add(0x20) <= limit {
+            if self.arena_pair_fits(off, region.end) {
+                return Some(off);
+            }
+            off = off.saturating_add(16);
+        }
+        None
+    }
+
+    fn arena_pair_fits(&self, chunk: u64, end: u64) -> bool {
+        let Ok(word) = self.read_u64(chunk.saturating_add(8)) else {
+            return false;
+        };
+        if !crate::heap::flag_set(word, crate::heap::NON_MAIN_ARENA) {
+            return false;
+        }
+        if crate::heap::flag_set(word, crate::heap::IS_MMAPPED) || !crate::heap::chunk_fits(word, chunk, end) {
+            return false;
+        }
+        let next = chunk.saturating_add(crate::heap::chunk_bytes(word));
+        let Ok(next_word) = self.read_u64(next.saturating_add(8)) else {
+            return false;
+        };
+        crate::heap::chunk_fits(next_word, next, end)
     }
 
     fn locals_text(&self) -> Result<String> {

@@ -1799,7 +1799,7 @@ explain [expr]             selected instruction: operands, jump, incoming
 db <expr> [len]            hex dump
 dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
 elf [module]               ELF header, segments, sections, and named relocations of the program or a module
-heap                       glibc heap chunks: user pointer and usable size
+heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
 eb <expr> <hex bytes>
 stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
@@ -1890,6 +1890,7 @@ mod tests {
         assert!(help.contains("imports [module]"));
         assert!(help.contains("elf [module]"));
         assert!(help.contains("sig [name]"));
+        assert!(help.contains("mmap and thread arenas"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
