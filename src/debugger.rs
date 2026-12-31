@@ -436,6 +436,8 @@ struct Inner {
     call_scratch: Option<u64>,
     /// Last `find` pattern, and the address a repeat continues after.
     last_find: Option<LastFind>,
+    /// Address whose references `nref` and `pref` walk. Set by `xref`, or by the first walk.
+    last_ref_target: Option<u64>,
     /// Last search or reference list. The window draws these rows as clicks.
     listed_kind: String,
     listed_text: String,
@@ -1244,6 +1246,15 @@ impl Debugger {
     pub fn xrefs(&self, addr: u64) -> Vec<u64> {
         self.inner.borrow().xrefs_to(addr)
     }
+    /// Remember the address whose references the next `nref` or `pref` walks.
+    pub fn note_ref_target(&self, addr: u64) {
+        self.inner.borrow_mut().last_ref_target = Some(addr);
+    }
+    /// Next reference site after `from`, or the previous one before it.
+    /// With no recorded target, `from` is the referenced address.
+    pub fn neighbor_ref(&self, from: u64, forward: bool) -> Result<(u64, String)> {
+        self.inner.borrow_mut().neighbor_ref(from, forward)
+    }
     pub fn set_label(&self, addr: u64, name: &str) {
         self.inner.borrow_mut().set_label(addr, name);
     }
@@ -1830,6 +1841,7 @@ impl Inner {
             session_key: None,
             call_scratch: None,
             last_find: None,
+            last_ref_target: None,
             listed_kind: String::new(),
             listed_text: String::new(),
             listed_rows: Vec::new(),
@@ -2021,6 +2033,7 @@ impl Inner {
         self.till_user_left = 0;
         self.xrefs.clear();
         self.data_xrefs.clear();
+        self.last_ref_target = None;
         self.dec_epoch = self.dec_epoch.saturating_add(1);
         self.dec_cache.clear();
         self.last_dec.clear();
@@ -2049,6 +2062,7 @@ impl Inner {
         self.speed_shown = None;
         self.call_scratch = None;
         self.last_find = None;
+        self.last_ref_target = None;
         self.listed_kind.clear();
         self.listed_text.clear();
         self.listed_rows.clear();
@@ -2138,6 +2152,7 @@ impl Inner {
         self.label_names.clear();
         self.comments.clear();
         self.bookmarks.clear();
+        self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
         self.maps.clear();
         self.modules.clear();
@@ -6969,6 +6984,26 @@ impl Inner {
         Ok((found, name))
     }
 
+    fn neighbor_ref(&mut self, from: u64, forward: bool) -> Result<(u64, String)> {
+        let target = self.last_ref_target.unwrap_or(from);
+        self.last_ref_target = Some(target);
+        let mut sites = self.xrefs_to(target);
+        sites.sort_unstable();
+        sites.dedup();
+        if sites.is_empty() {
+            return Err(err(format!("no references to {target:#x}")));
+        }
+        let found = neighbor_start(&sites, from, forward).ok_or_else(|| {
+            err(if forward {
+                "no next reference"
+            } else {
+                "no previous reference"
+            })
+        })?;
+        let name = self.name_of(target);
+        Ok((found, name))
+    }
+
     fn function_start(&self, addr: u64) -> u64 {
         let mut best = None;
         let consider = |best: &mut Option<u64>, cand: u64| {
@@ -9501,6 +9536,17 @@ mod layout_tests {
         assert_eq!(neighbor_start(&starts, 0x1100, false), Some(0x1000));
         assert_eq!(neighbor_start(&starts, 0x1200, true), None);
         assert_eq!(neighbor_start(&starts, 0x1000, false), None);
+    }
+
+    #[test]
+    fn neighbor_start_walks_the_sorted_reference_list() {
+        let sites = [0x2100, 0x2200, 0x2300];
+        assert_eq!(neighbor_start(&sites, 0x2100, true), Some(0x2200));
+        assert_eq!(neighbor_start(&sites, 0x2150, true), Some(0x2200));
+        assert_eq!(neighbor_start(&sites, 0x2150, false), Some(0x2100));
+        assert_eq!(neighbor_start(&sites, 0x2300, false), Some(0x2200));
+        assert_eq!(neighbor_start(&sites, 0x2300, true), None);
+        assert_eq!(neighbor_start(&sites, 0x2100, false), None);
     }
 
     #[test]

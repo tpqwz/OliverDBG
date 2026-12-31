@@ -433,6 +433,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         "findinter" => dbg.find_inter(&after_words(line, 1)),
         "xref" => {
             let addr = dbg.eval(need(&args, 1)?)?;
+            dbg.note_ref_target(addr);
             let xs = dbg.xrefs(addr);
             if xs.is_empty() {
                 Ok(format!("no xrefs to {addr:#x}"))
@@ -459,6 +460,8 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
         }
         "nproc" | "nextproc" => cmd_neighbor_proc(dbg, &args[1..], true),
         "pproc" | "prevproc" => cmd_neighbor_proc(dbg, &args[1..], false),
+        "nref" | "nextref" => cmd_neighbor_ref(dbg, &args[1..], true),
+        "pref" | "prevref" => cmd_neighbor_ref(dbg, &args[1..], false),
         "reanalyze" => {
             let addr = dbg.eval(need(&args, 1)?)?;
             let len = opt_u64(&args, 2, 0x40)?;
@@ -603,6 +606,7 @@ fn listed_command(cmd: &str, args: &[String]) -> bool {
         cmd,
         "find" | "findnext" | "findasm" | "findseq" | "findconst" | "findinter" | "xref" | "refs" | "scanlist"
             | "nproc" | "nextproc" | "pproc" | "prevproc"
+            | "nref" | "nextref" | "pref" | "prevref"
     )
 }
 
@@ -732,7 +736,7 @@ const COMMANDS: &[&str] = &[
     "disasm", "listing", "explain", "db", "dump", "elf", "heap", "source", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
-    "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "reanalyze", "scan", "nextscan", "scanlist",
+    "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "nproc", "nextproc", "pproc", "prevproc", "nref", "nextref", "pref", "prevref", "reanalyze", "scan", "nextscan", "scanlist",
     "freeze", "unfreeze", "freezes", "ptr", "speed", "table", "asm", "patches", "filediff", "patchfile", "restore", "session", "plugin", "plugins",
     "caps", "log", "eval", "signal", "limits", "calltree", "refs", "sig", "libscan",
 ];
@@ -1172,6 +1176,20 @@ fn cmd_neighbor_proc(dbg: &Debugger, args: &[String], forward: bool) -> Result<S
         dbg.stop().map(|stop| stop.rip).ok_or_else(|| err("no address"))?
     };
     let (found, name) = dbg.neighbor_proc(addr, forward)?;
+    if name.is_empty() {
+        Ok(format!("{found:#x}"))
+    } else {
+        Ok(format!("{found:#x}  {name}"))
+    }
+}
+
+fn cmd_neighbor_ref(dbg: &Debugger, args: &[String], forward: bool) -> Result<String> {
+    let addr = if let Some(tok) = args.first() {
+        dbg.eval(tok)?
+    } else {
+        dbg.stop().map(|stop| stop.rip).ok_or_else(|| err("no address"))?
+    };
+    let (found, name) = dbg.neighbor_ref(addr, forward)?;
     if name.is_empty() {
         Ok(format!("{found:#x}"))
     } else {
@@ -1893,6 +1911,7 @@ findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references
 analyze                    functions, xrefs, and referenced strings
 nproc [expr] | pproc [expr]  next or previous procedure. no address uses the instruction pointer
+nref [expr] | pref [expr]    next or previous reference. no address uses the instruction pointer
 sig [name]                 library functions recognized from signatures
 libscan <path>             name functions by matching object files or archives
 scan <type> <mode> [value] [hi]    scan numbers are decimal unless 0x
@@ -1930,6 +1949,7 @@ mod tests {
         assert!(help.contains("mmap and thread arenas"));
         assert!(help.contains("source [files|file|file:line]"));
         assert!(help.contains("nproc [expr] | pproc [expr]"));
+        assert!(help.contains("nref [expr] | pref [expr]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
@@ -1992,5 +2012,7 @@ mod tests {
         assert!(result_rows("no hits").is_empty());
         let proc = result_rows("0x401100  hit");
         assert_eq!(proc[0].addr, 0x401100);
+        let refer = result_rows("0x401030  box");
+        assert_eq!(refer[0].addr, 0x401030);
     }
 }
