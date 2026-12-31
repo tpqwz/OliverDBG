@@ -1851,12 +1851,12 @@ rtr                        run until this function returns to its caller
 rtu | tilluser             run until the instruction pointer leaves system code
 sysmod [name system|user|auto]  list or mark a module as system or user
 rt <expr>                  run until address
-bp <expr> [args] [ret] [log [text]] [if <expr>]  software breakpoint. args logs decoded arguments, or the guessed call when there is no prototype. ret logs the return. log writes and still stops. file:line is decimal. hits is the count
+bp <expr> [args] [ret] [log [text]] [if <expr>]  software breakpoint. args logs decoded arguments. at a call that is a known or user prototype, or the guessed call. at a function entry that is the same paused decode as stack: a known prototype, a user prototype, or the guessed SysV registers and ARG.n slots. a stop with no prototype and no guess still logs rdi through r9. ret logs the return. log writes and still stops. file:line is decimal. hits is the count
 bpo <expr> [args] [ret] [if <expr>]  one-shot breakpoint. it fires once and is removed
 bph <expr> [args] [ret] [log [text]] [if <expr>]  hardware execute breakpoint. same log and condition as bp
 bpm <expr> w|rw|x [size] [log [text]] [if <expr>]  memory breakpoint on that range. aligned size 1/2/4/8 uses DR. a longer range stops only inside it
 whatwrite <expr> [size] [log [text]] [if <expr>]  hardware write watch
-bplog <expr> [args] [ret] [text] [if <expr>]  log and continue. args logs decoded arguments, or the guessed call when there is no prototype. ret logs the return value. {expr} is evaluated, including hits. if skips the log when false
+bplog <expr> [args] [ret] [text] [if <expr>]  log and continue. args logs decoded arguments. at a call that is a known or user prototype, or the guessed call. at a function entry that is the same paused decode as stack: a known prototype, a user prototype, or the guessed SysV registers and ARG.n slots. a stop with no prototype and no guess still logs rdi through r9. ret logs the return value. {expr} is evaluated, including hits. if skips the log when false
 bc | bd | be <expr>|*      clear, disable, or enable. * is every breakpoint
 bl                         list breakpoints
 regs | set <reg> <expr>    a general register that points at a C string or a module is annotated. set zf 0 clears that flag. any other value sets it
