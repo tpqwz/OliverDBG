@@ -5671,3 +5671,49 @@ fn switches_lists_the_loop_jump_table() {
     let cases = dbg.command(&format!("xref {case:x}")).expect("xref case");
     assert!(cases.contains(&format!("{jump:#x}")), "{cases}");
 }
+
+#[test]
+fn cascades_lists_the_loop_compare_chain() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let cascade = dbg.symbol("cascade").expect("cascade");
+    let chainif = dbg.symbol("chainif").expect("chainif");
+    run_until(&dbg, main);
+    let listed = dbg.command("cascades").expect("cascades");
+    assert_ne!(listed, "no cascades", "{listed}");
+    let row = listed
+        .lines()
+        .find(|line| line.contains("cascade"))
+        .unwrap_or_else(|| panic!("no cascade row in {listed}"));
+    let start = u64::from_str_radix(row.split_whitespace().next().unwrap().trim_start_matches("0x"), 16).expect("start");
+    assert!(start >= cascade, "start {start:#x} cascade {cascade:#x} {row}");
+    assert!(row.contains("0x1=") && row.contains("0x2=") && row.contains("0x3="), "{row}");
+    let insn = dbg.disasm(start, 1).expect("disasm compare").remove(0);
+    assert!(insn.text.to_ascii_lowercase().contains("cmp"), "{:?}", insn.text);
+    assert!(
+        dbg.listed_rows().iter().any(|item| item.addr == start),
+        "cascade rows missed a follow address: {:?}",
+        dbg.listed_rows()
+    );
+    let filtered = dbg.command("cascades cascade").expect("filter");
+    assert!(filtered.contains(&format!("{start:#x}")), "{filtered}");
+    assert_eq!(dbg.command("cascades missing-cascade").expect("missing"), "no cascades");
+    let chained = dbg.command("cascades chainif").expect("chainif");
+    assert!(chained.contains("chainif"), "{chained}");
+    let chain_row = dbg
+        .cascade_rows()
+        .into_iter()
+        .find(|item| item.addr >= chainif && item.cases.len() >= 3)
+        .expect("chainif cascade");
+    assert!(chain_row.cases.iter().any(|(value, _)| *value == 4), "{chain_row:?}");
+    dbg.command("analyze").expect("analyze");
+    let rows = dbg.cascade_rows();
+    let found = rows.iter().find(|item| item.addr == start).expect("stored cascade");
+    assert!(found.cases.len() >= 3, "{found:?}");
+    let case = found.cases[0].1;
+    let cases = dbg.command(&format!("xref {case:x}")).expect("xref case");
+    assert!(cases.contains(&format!("{start:#x}")), "{cases}");
+    let report = dbg.command("analyze").expect("analyze again");
+    assert!(report.contains("cascade cases"), "{report}");
+}

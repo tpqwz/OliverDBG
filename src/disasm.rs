@@ -2,7 +2,7 @@ use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind,
     Register,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Switch {
@@ -206,6 +206,330 @@ fn match_byte_switch(
         .map(|insn| insn.near_branch_target())
         .filter(|target| *target != 0);
     Some(Switch { at: jmp.ip(), cases, default_target })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CascadeCase {
+    pub value: u64,
+    pub target: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cascade {
+    /// First compare or subtract of the chain.
+    pub at: u64,
+    pub cases: Vec<CascadeCase>,
+    pub default_target: Option<u64>,
+}
+
+/// Cascaded comparisons. A chain compares one register or memory operand
+/// against several immediates, each with an equality jump, or walks that
+/// operand with `sub`/`dec` and an equality jump. A lone bound check before
+/// a jump table is not a cascade. At least two equality cases are required.
+pub fn cascades(bytes: &[u8], base: u64) -> Vec<Cascade> {
+    let insns = decode_map(bytes, base);
+    let end = base.saturating_add(bytes.len() as u64);
+    let mut used = HashSet::new();
+    let mut out = Vec::new();
+    for &at in insns.keys() {
+        if used.contains(&at) || out.len() >= 4096 {
+            continue;
+        }
+        let found = match_cmp_cascade(&insns, at, base, end).or_else(|| match_sub_cascade(&insns, at, base, end));
+        let Some((cascade, marks)) = found else {
+            continue;
+        };
+        for addr in marks {
+            used.insert(addr);
+        }
+        out.push(cascade);
+    }
+    out
+}
+
+fn decode_map(bytes: &[u8], base: u64) -> BTreeMap<u64, Instruction> {
+    let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
+    let mut out = BTreeMap::new();
+    let mut instr = Instruction::default();
+    let end = base.saturating_add(bytes.len() as u64);
+    while decoder.can_decode() && out.len() < 4_000_000 {
+        let ip = decoder.ip();
+        decoder.decode_out(&mut instr);
+        if instr.is_invalid() || instr.len() == 0 {
+            let next = ip.saturating_add(1);
+            if next >= end {
+                break;
+            }
+            let off = (next - base) as usize;
+            if off >= bytes.len() {
+                break;
+            }
+            decoder = Decoder::with_ip(64, &bytes[off..], next, DecoderOptions::NONE);
+            continue;
+        }
+        out.insert(instr.ip(), instr);
+    }
+    out
+}
+
+fn insn_at(map: &BTreeMap<u64, Instruction>, mut addr: u64) -> Option<Instruction> {
+    for _ in 0..8 {
+        let insn = *map.get(&addr)?;
+        if insn.mnemonic() == Mnemonic::Nop {
+            addr = insn.next_ip();
+            continue;
+        }
+        return Some(insn);
+    }
+    map.get(&addr).copied()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Reg(Register),
+    Mem {
+        base: Register,
+        index: Register,
+        scale: u32,
+        disp: u64,
+    },
+    Rip(u64),
+}
+
+fn cmp_subject(insn: &Instruction) -> Option<(Subject, u64)> {
+    if insn.mnemonic() != Mnemonic::Cmp || !is_immediate(insn.op_kind(1)) {
+        return None;
+    }
+    let value = insn.immediate(1);
+    match insn.op_kind(0) {
+        OpKind::Register => Some((Subject::Reg(insn.op_register(0).full_register()), value)),
+        OpKind::Memory => Some((mem_subject(insn), value)),
+        _ => None,
+    }
+}
+
+fn mem_subject(insn: &Instruction) -> Subject {
+    if insn.is_ip_rel_memory_operand() {
+        Subject::Rip(insn.ip_rel_memory_address())
+    } else {
+        Subject::Mem {
+            base: insn.memory_base().full_register(),
+            index: insn.memory_index().full_register(),
+            scale: insn.memory_index_scale(),
+            disp: insn.memory_displacement64(),
+        }
+    }
+}
+
+fn in_range(addr: u64, base: u64, end: u64) -> bool {
+    addr >= base && addr < end
+}
+
+fn is_cond_jump(insn: &Instruction) -> bool {
+    insn.flow_control() == FlowControl::ConditionalBranch
+}
+
+fn match_cmp_cascade(
+    map: &BTreeMap<u64, Instruction>,
+    start: u64,
+    base: u64,
+    end: u64,
+) -> Option<(Cascade, Vec<u64>)> {
+    let first = insn_at(map, start)?;
+    cmp_subject(&first)?;
+    let mut cursor = start;
+    let mut subject = None;
+    let mut cases = Vec::new();
+    let mut default_target = None;
+    let mut marks = Vec::new();
+    for _ in 0..128 {
+        let Some(insn) = insn_at(map, cursor) else {
+            break;
+        };
+        if let Some((found, value)) = cmp_subject(&insn) {
+            if subject.is_some_and(|prev| prev != found) {
+                break;
+            }
+            subject = Some(found);
+            let jump = insn_at(map, insn.next_ip())?;
+            if !is_cond_jump(&jump) {
+                break;
+            }
+            marks.push(insn.ip());
+            marks.push(jump.ip());
+            match jump.condition_code() {
+                ConditionCode::e => {
+                    let target = jump.near_branch_target();
+                    if !in_range(target, base, end) {
+                        return None;
+                    }
+                    cases.push(CascadeCase { value, target });
+                    cursor = jump.next_ip();
+                }
+                ConditionCode::ne => {
+                    let body = jump.next_ip();
+                    if !in_range(body, base, end) {
+                        return None;
+                    }
+                    cases.push(CascadeCase { value, target: body });
+                    cursor = jump.near_branch_target();
+                }
+                ConditionCode::a
+                | ConditionCode::ae
+                | ConditionCode::b
+                | ConditionCode::be
+                | ConditionCode::g
+                | ConditionCode::ge
+                | ConditionCode::l
+                | ConditionCode::le => {
+                    // A range split continues the same chain. With no equality
+                    // case yet, this is only a bound check.
+                    if cases.is_empty() {
+                        return None;
+                    }
+                    let target = jump.near_branch_target();
+                    if default_target.is_none() && in_range(target, base, end) {
+                        default_target = Some(target);
+                    }
+                    cursor = jump.next_ip();
+                }
+                _ => break,
+            }
+            if cases.len() > 64 {
+                break;
+            }
+            continue;
+        }
+        if insn.mnemonic() == Mnemonic::Jmp
+            && matches!(
+                insn.op_kind(0),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            )
+        {
+            let target = insn.near_branch_target();
+            if in_range(target, base, end) {
+                default_target = Some(target);
+            }
+            marks.push(insn.ip());
+            break;
+        }
+        if cases.len() >= 2 && default_target.is_none() && in_range(insn.ip(), base, end) {
+            default_target = Some(insn.ip());
+        }
+        break;
+    }
+    if cases.len() < 2 {
+        return None;
+    }
+    Some((
+        Cascade {
+            at: start,
+            cases,
+            default_target,
+        },
+        marks,
+    ))
+}
+
+fn match_sub_cascade(
+    map: &BTreeMap<u64, Instruction>,
+    start: u64,
+    base: u64,
+    end: u64,
+) -> Option<(Cascade, Vec<u64>)> {
+    let first = insn_at(map, start)?;
+    if first.mnemonic() != Mnemonic::Sub
+        || first.op_kind(0) != OpKind::Register
+        || !is_immediate(first.op_kind(1))
+    {
+        return None;
+    }
+    let reg = first.op_register(0).full_register();
+    let mut value = first.immediate(1);
+    let mut cursor = first.next_ip();
+    let mut cases = Vec::new();
+    let mut default_target = None;
+    let mut marks = vec![first.ip()];
+    for _ in 0..128 {
+        let jump = insn_at(map, cursor)?;
+        if !is_cond_jump(&jump) {
+            break;
+        }
+        marks.push(jump.ip());
+        match jump.condition_code() {
+            ConditionCode::e => {
+                let target = jump.near_branch_target();
+                if !in_range(target, base, end) {
+                    return None;
+                }
+                cases.push(CascadeCase { value, target });
+                cursor = jump.next_ip();
+            }
+            ConditionCode::b | ConditionCode::a | ConditionCode::be | ConditionCode::ae
+            | ConditionCode::l | ConditionCode::g | ConditionCode::le | ConditionCode::ge => {
+                if cases.is_empty() {
+                    let target = jump.near_branch_target();
+                    if in_range(target, base, end) {
+                        default_target = Some(target);
+                    }
+                    cursor = jump.next_ip();
+                    // The equality jump for this same value follows the bound check.
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+        let Some(step) = insn_at(map, cursor) else {
+            break;
+        };
+        if step.mnemonic() == Mnemonic::Dec
+            && step.op_kind(0) == OpKind::Register
+            && step.op_register(0).full_register() == reg
+        {
+            value = value.wrapping_add(1);
+            marks.push(step.ip());
+            cursor = step.next_ip();
+            continue;
+        }
+        if step.mnemonic() == Mnemonic::Sub
+            && step.op_kind(0) == OpKind::Register
+            && step.op_register(0).full_register() == reg
+            && is_immediate(step.op_kind(1))
+            && step.immediate(1) == 1
+        {
+            value = value.wrapping_add(1);
+            marks.push(step.ip());
+            cursor = step.next_ip();
+            continue;
+        }
+        if step.mnemonic() == Mnemonic::Jmp
+            && matches!(
+                step.op_kind(0),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            )
+        {
+            let target = step.near_branch_target();
+            if in_range(target, base, end) {
+                default_target = Some(target);
+            }
+            marks.push(step.ip());
+        } else if cases.len() >= 2 && default_target.is_none() && in_range(step.ip(), base, end) {
+            default_target = Some(step.ip());
+        }
+        break;
+    }
+    if cases.len() < 2 {
+        return None;
+    }
+    Some((
+        Cascade {
+            at: start,
+            cases,
+            default_target,
+        },
+        marks,
+    ))
 }
 
 fn abs_table(jmp: &Instruction, recent: &VecDeque<Instruction>) -> Option<u64> {
@@ -1218,6 +1542,92 @@ mod tests {
         assert_eq!(found[0].at, 0x1013);
         assert_eq!(found[0].cases, vec![table, table + 2, table + 4]);
         assert_eq!(found[0].default_target, Some(0x1015));
+    }
+
+    #[test]
+    fn sequential_compares_form_a_cascade() {
+        // cmp edi,1; je case1; cmp edi,2; je case2; cmp edi,3; je case3; mov eax,99; ret
+        let code: &[u8] = &[
+            0x83, 0xff, 0x01, 0x74, 0x0e, 0x83, 0xff, 0x02, 0x74, 0x0f, 0x83, 0xff, 0x03, 0x74, 0x10, 0xb8,
+            0x63, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x16, 0x00, 0x00, 0x00,
+            0xc3, 0xb8, 0x21, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        let found = cascades(code, 0x1000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].at, 0x1000);
+        assert_eq!(
+            found[0].cases,
+            vec![
+                CascadeCase { value: 1, target: 0x1013 },
+                CascadeCase { value: 2, target: 0x1019 },
+                CascadeCase { value: 3, target: 0x101f },
+            ]
+        );
+        assert_eq!(found[0].default_target, Some(0x100f));
+    }
+
+    #[test]
+    fn gcc_else_if_chain_follows_the_not_equal_jumps() {
+        let code = hex_bytes(
+            "f30f1efa554889e5897dfc837dfc017507b80b000000eb1f837dfc027507b816000000eb12837dfc037507b821000000eb05b8630000005dc3",
+        );
+        let found = cascades(&code, 0x1000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].at, 0x100b);
+        assert_eq!(
+            found[0].cases.iter().map(|case| (case.value, case.target)).collect::<Vec<_>>(),
+            vec![(1, 0x1011), (2, 0x101e), (3, 0x102b)]
+        );
+        assert_eq!(found[0].default_target, Some(0x1032));
+    }
+
+    #[test]
+    fn gcc_switch_tree_keeps_equality_cases_and_the_default() {
+        let code = hex_bytes(
+            "f30f1efa554889e5897dfc837dfc037422837dfc037f23837dfc017408837dfc027409eb15b80b000000eb13b816000000eb0cb821000000eb05b8630000005dc3",
+        );
+        let found = cascades(&code, 0x1000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].at, 0x100b);
+        let targets: Vec<u64> = found[0].cases.iter().map(|case| case.target).collect();
+        assert_eq!(targets, vec![0x1033, 0x1025, 0x102c], "{found:?}");
+        assert_eq!(found[0].default_target, Some(0x103a));
+    }
+
+    #[test]
+    fn subtract_and_decrement_chain_lists_each_case() {
+        let code: &[u8] = &[
+            0x83, 0xef, 0x01, 0x74, 0x0c, 0xff, 0xcf, 0x74, 0x0e, 0xff, 0xcf, 0x74, 0x10, 0xeb, 0x14, 0x90,
+            0x90, 0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x16, 0x00, 0x00, 0x00, 0xc3, 0xb8, 0x21, 0x00,
+            0x00, 0x00, 0xc3, 0xb8, 0x63, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        let found = cascades(code, 0x1000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].at, 0x1000);
+        assert_eq!(
+            found[0].cases.iter().map(|case| (case.value, case.target)).collect::<Vec<_>>(),
+            vec![(1, 0x1011), (2, 0x1017), (3, 0x101d)]
+        );
+        assert_eq!(found[0].default_target, Some(0x1023));
+    }
+
+    #[test]
+    fn one_compare_or_a_jump_table_bound_is_not_a_cascade() {
+        let one: &[u8] = &[0x83, 0xff, 0x01, 0x75, 0x01, 0xc3, 0xc3];
+        assert!(cascades(one, 0x1000).is_empty());
+        // cmp edi, 2; ja +0x18; then the usual relative jump-table setup
+        let table: &[u8] = &[
+            0x83, 0xff, 0x02, 0x77, 0x18, 0x89, 0xff, 0x48, 0x8d, 0x15, 0xf2, 0x0f, 0x00, 0x00, 0x48, 0x63,
+            0x04, 0xba, 0x48, 0x01, 0xd0, 0xff, 0xe0,
+        ];
+        assert!(cascades(table, 0x1000).is_empty(), "{:?}", cascades(table, 0x1000));
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]

@@ -234,6 +234,45 @@ __attribute__((noinline, used, optimize("O1"), optimize("omit-frame-pointer"))) 
     return cells[47];
 }
 
+/* Cascaded compares against one register. Bodies sit after the dispatcher. */
+__attribute__((noinline, used)) int cascade(int n) {
+    int out = 0;
+    __asm__ volatile(
+        "cmpl $1, %[n]\n\t"
+        "je 1f\n\t"
+        "cmpl $2, %[n]\n\t"
+        "je 2f\n\t"
+        "cmpl $3, %[n]\n\t"
+        "je 3f\n\t"
+        "movl $99, %[out]\n\t"
+        "jmp 4f\n\t"
+        "1:\n\t"
+        "movl $11, %[out]\n\t"
+        "jmp 4f\n\t"
+        "2:\n\t"
+        "movl $22, %[out]\n\t"
+        "jmp 4f\n\t"
+        "3:\n\t"
+        "movl $33, %[out]\n\t"
+        "4:"
+        : [out] "=r"(out)
+        : [n] "r"(n)
+        : "cc");
+    return out;
+}
+
+/* gcc -O0 turns this if-else chain into cmp/jne with the bodies in between. */
+__attribute__((noinline, used)) int chainif(int n) {
+    if (n == 4)
+        return 44;
+    else if (n == 5)
+        return 55;
+    else if (n == 6)
+        return 66;
+    else
+        return 77;
+}
+
 /* Eight bytes, copied by one repeated string instruction. A single step
    finishes one byte and stays on that instruction. Kept at the end so the
    source lines the tests name do not move. */
