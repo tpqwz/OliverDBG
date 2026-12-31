@@ -622,6 +622,13 @@ struct Comment {
 }
 
 #[derive(Deserialize)]
+struct Switch {
+    addr: u64,
+    name: String,
+    cases: usize,
+}
+
+#[derive(Deserialize)]
 struct Map {
     start: u64,
     end: u64,
@@ -807,6 +814,7 @@ extern "C" fn tab(api: *const ViewApi, name: *const c_char) {
             scroll(api, "names", false, 0.0, names_body);
         }
         "comments" => scroll(api, "comments", false, 0.0, comments_body),
+        "switches" => scroll(api, "switches", false, 0.0, switches_body),
         "references" => scroll(api, "references", false, 0.0, refs_body),
         "maps" => scroll(api, "maps", false, 0.0, maps_body),
         "threads" => scroll(api, "threads", false, 0.0, threads_body),
@@ -1315,6 +1323,27 @@ extern "C" fn comments_body(api: *const ViewApi) {
             format!("{:#x}  {}  {}", row.addr, row.name, row.text)
         };
         let shown = format!("{line}##cmt-{:x}", row.addr);
+        if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
+            follow_addr(api, row.addr);
+        }
+    }
+}
+
+extern "C" fn switches_body(api: *const ViewApi) {
+    let Ok(rows) = list::<Switch>(api, "switches") else {
+        return;
+    };
+    if rows.is_empty() {
+        label(api, "no switches", DIM);
+        return;
+    }
+    for row in rows {
+        let line = if row.name.is_empty() {
+            format!("{:#x}  {} cases", row.addr, row.cases)
+        } else {
+            format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases)
+        };
+        let shown = format!("{line}##sw-{:x}", row.addr);
         if selectable(api, &shown, selected(api) == Some(row.addr), 0) & 1 != 0 {
             follow_addr(api, row.addr);
         }
@@ -1869,6 +1898,7 @@ mod tests {
         hits: String,
         source: String,
         comments: String,
+        switches: String,
     }
 
     thread_local! {
@@ -1896,6 +1926,7 @@ mod tests {
             hits: String::new(),
             source: String::new(),
             comments: String::new(),
+            switches: String::new(),
         });
     }
 
@@ -1940,7 +1971,8 @@ mod tests {
                         || text.contains("##out-")
                         || text.contains("##hit-")
                         || text.contains("##srcfile-")
-                        || text.contains("##cmt-")),
+                        || text.contains("##cmt-")
+                        || text.contains("##sw-")),
             )
         })
     }
@@ -1999,6 +2031,13 @@ mod tests {
             }
         } else if what == "comments" {
             let custom = FIELD.with(|field| field.borrow().comments.clone());
+            if custom.is_empty() {
+                "[]".into()
+            } else {
+                custom
+            }
+        } else if what == "switches" {
+            let custom = FIELD.with(|field| field.borrow().switches.clone());
             if custom.is_empty() {
                 "[]".into()
             } else {
@@ -2145,6 +2184,7 @@ mod tests {
             "modules",
             "names",
             "comments",
+            "switches",
             "references",
             "maps",
             "threads",
@@ -2567,6 +2607,31 @@ mod tests {
             assert!(sim.queries.iter().any(|what| what == "comments"), "{:?}", sim.queries);
             sim.click = false;
             sim.comments.clear();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+    }
+
+    #[test]
+    fn switch_row_click_follows_the_jump() {
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            sim.click = true;
+            sim.switches = r#"[{"addr":20480,"name":"sw+0x19","cases":6}]"#.into();
+            sim.texts.clear();
+            sim.nums.clear();
+        });
+        let view = unsafe { &*oliver_view() };
+        let name = CString::new("switches").unwrap();
+        (view.tab)(&API, name.as_ptr());
+        FIELD.with(|field| {
+            let mut sim = field.borrow_mut();
+            assert_eq!(sim.nums.get("sel").copied(), Some(20480));
+            assert_eq!(sim.texts.get("disasm").map(String::as_str), Some("5000"));
+            assert_eq!(sim.texts.get("hex_at").map(String::as_str), Some("5000"));
+            assert!(sim.queries.iter().any(|what| what == "switches"), "{:?}", sim.queries);
+            sim.click = false;
+            sim.switches.clear();
             sim.texts.clear();
             sim.nums.clear();
         });

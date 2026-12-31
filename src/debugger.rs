@@ -348,6 +348,8 @@ struct Inner {
     labels: HashMap<u64, String>,
     label_names: HashMap<String, u64>,
     comments: HashMap<u64, String>,
+    /// Jump tables found by `analyze` or `switches`. Cleared when the process changes.
+    switches: Vec<disasm::Switch>,
     watches: Vec<String>,
     hits: Vec<Hit>,
     scan_ty: Option<ValueType>,
@@ -457,6 +459,15 @@ pub struct CommentRow {
     pub addr: u64,
     pub name: String,
     pub text: String,
+}
+
+/// One jump table. The switches list and the switches tab both use this.
+#[derive(Clone, Debug)]
+pub struct SwitchRow {
+    pub addr: u64,
+    pub name: String,
+    pub cases: Vec<u64>,
+    pub default_target: Option<u64>,
 }
 
 struct LastFind {
@@ -1284,6 +1295,16 @@ impl Debugger {
     pub fn comment_rows(&self) -> Vec<CommentRow> {
         self.inner.borrow().comment_rows("")
     }
+    /// Rescan executable mappings and list the jump tables. `filter` keeps a row whose name or address contains that text.
+    pub fn switches_text(&self, filter: &str) -> Result<String> {
+        let mut inner = self.inner.borrow_mut();
+        inner.refresh()?;
+        inner.switches = inner.scan_switches();
+        Ok(inner.switches_text(filter))
+    }
+    pub fn switch_rows(&self) -> Vec<SwitchRow> {
+        self.inner.borrow().switch_rows("")
+    }
     pub fn set_soft_bp(&self, addr: u64) -> Result<()> {
         self.inner
             .borrow_mut()
@@ -1783,6 +1804,7 @@ impl Inner {
             labels: HashMap::new(),
             label_names: HashMap::new(),
             comments: HashMap::new(),
+            switches: Vec::new(),
             watches: Vec::new(),
             hits: Vec::new(),
             scan_ty: None,
@@ -2027,6 +2049,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.switches.clear();
         self.hits.clear();
         self.scan_ty = None;
         self.freezes.clear();
@@ -2165,6 +2188,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.switches.clear();
         self.bookmarks.clear();
         self.last_ref_target = None;
         self.pending_bps = session.breakpoints;
@@ -7495,6 +7519,88 @@ impl Inner {
         rows
     }
 
+    fn scan_switches(&self) -> Vec<disasm::Switch> {
+        let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
+        let mut found = Vec::new();
+        for region in &regions {
+            let len = ((region.end - region.start) as usize).min(MAX_ANALYZE_MAP);
+            let buf = self.read_mapping_bytes(region.start, len);
+            if buf.is_empty() {
+                continue;
+            }
+            for table in disasm::switches(&buf, region.start, &|addr, out| self.read_bytes(addr, out)) {
+                if self.switch_lands(&table) {
+                    found.push(table);
+                }
+            }
+        }
+        found.sort_by_key(|table| table.at);
+        found.dedup_by_key(|table| table.at);
+        found
+    }
+
+    fn switch_rows(&self, filter: &str) -> Vec<SwitchRow> {
+        let needle = filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<SwitchRow> = self
+            .switches
+            .iter()
+            .map(|table| SwitchRow {
+                addr: table.at,
+                name: self.name_of(table.at),
+                cases: table.cases.clone(),
+                default_target: table.default_target,
+            })
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let addr = format!("{:#x}", row.addr);
+                if row.name.to_ascii_lowercase().contains(&needle) || addr.contains(&needle) {
+                    return true;
+                }
+                row.cases.iter().any(|case| {
+                    format!("{case:#x}").contains(&needle)
+                        || self.name_of(*case).to_ascii_lowercase().contains(&needle)
+                }) || row.default_target.is_some_and(|addr| {
+                    format!("{addr:#x}").contains(&needle) || self.name_of(addr).to_ascii_lowercase().contains(&needle)
+                })
+            })
+            .collect();
+        rows.sort_by_key(|row| row.addr);
+        rows
+    }
+
+    fn switches_text(&self, filter: &str) -> String {
+        const CAP: usize = 256;
+        let rows = self.switch_rows(filter);
+        if rows.is_empty() {
+            return "no switches".into();
+        }
+        let shown = rows.len().min(CAP);
+        let mut lines: Vec<String> = rows
+            .into_iter()
+            .take(CAP)
+            .map(|row| {
+                let mut line = if row.name.is_empty() {
+                    format!("{:#x}  {} cases", row.addr, row.cases.len())
+                } else {
+                    format!("{:#x}  {}  {} cases", row.addr, row.name, row.cases.len())
+                };
+                for case in &row.cases {
+                    line.push_str(&format!("  {case:#x}"));
+                }
+                if let Some(default_target) = row.default_target {
+                    line.push_str(&format!("  default {default_target:#x}"));
+                }
+                line
+            })
+            .collect();
+        if shown < self.switch_rows(filter).len() {
+            lines.push(format!("{shown} shown"));
+        }
+        lines.join("\n")
+    }
+
     fn comments_text(&self, filter: &str) -> String {
         let rows = self.comment_rows(filter);
         if rows.is_empty() {
@@ -7714,6 +7820,7 @@ impl Inner {
         let regions: Vec<Region> = self.maps.iter().filter(|r| r.executable && r.readable).cloned().collect();
         let mut insns = 0usize;
         let mut switch_cases = 0usize;
+        self.switches.clear();
         for region in &regions {
             if insns >= MAX_ANALYZE_INSNS {
                 break;
@@ -7762,8 +7869,11 @@ impl Inner {
                 if let Some(default_target) = table.default_target {
                     self.add_xref(default_target, table.at);
                 }
+                self.switches.push(table);
             }
         }
+        self.switches.sort_by_key(|table| table.at);
+        self.switches.dedup_by_key(|table| table.at);
         for (target, froms) in saved_xrefs {
             for from in froms {
                 self.add_xref(target, from);
@@ -8192,6 +8302,7 @@ impl Inner {
         self.labels.clear();
         self.label_names.clear();
         self.comments.clear();
+        self.switches.clear();
         self.watches.clear();
         self.bookmarks.clear();
         self.pending_bps.clear();
