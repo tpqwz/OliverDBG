@@ -962,6 +962,62 @@ pub fn find_name(mods: &[Module], name: &str) -> Option<u64> {
     None
 }
 
+fn named_module<'a>(mods: &'a [Module], name: &str) -> Option<&'a Module> {
+    mods.iter()
+        .find(|m| !m.name.starts_with('[') && (m.short() == name || m.name == name))
+}
+
+fn find_in_module(module: &Module, name: &str) -> Option<u64> {
+    module
+        .symbols
+        .iter()
+        .find(|s| name_matches(s, name))
+        .map(|s| s.addr)
+        .or_else(|| source_addr(std::slice::from_ref(module), name))
+}
+
+/// `module!symbol` or `module!file:line`. The module is the short name or the maps path.
+/// A missing module or symbol does not search another module.
+pub fn find_bang(mods: &[Module], spec: &str) -> Option<u64> {
+    let (module, symbol) = spec.split_once('!')?;
+    if module.is_empty() || symbol.is_empty() || symbol.contains('!') {
+        return None;
+    }
+    find_in_module(named_module(mods, module)?, symbol)
+}
+
+/// `module.symbol` when a loaded module name is a prefix of `spec`.
+/// The longest matching module name wins, so `libc.so.6.usleep` uses `libc.so.6`.
+/// Call this only after the whole name has already failed as a symbol, a source
+/// location, or a module base. A miss does not search another module.
+pub fn find_dotted(mods: &[Module], spec: &str) -> Option<u64> {
+    let mut best: Option<(usize, &Module)> = None;
+    for module in mods {
+        if module.name.starts_with('[') {
+            continue;
+        }
+        let short = module.short();
+        for prefix in [short.as_str(), module.name.as_str()] {
+            if prefix.is_empty() || spec.len() <= prefix.len() + 1 {
+                continue;
+            }
+            if spec.as_bytes().get(prefix.len()) != Some(&b'.') || !spec.starts_with(prefix) {
+                continue;
+            }
+            let longer = best.map(|(len, _)| prefix.len() > len).unwrap_or(true);
+            if longer {
+                best = Some((prefix.len(), module));
+            }
+        }
+    }
+    let (len, module) = best?;
+    let symbol = &spec[len + 1..];
+    if symbol.is_empty() {
+        return None;
+    }
+    find_in_module(module, symbol)
+}
+
 pub fn symbolize(mods: &[Module], addr: u64) -> Option<String> {
     let m = mods.iter().find(|m| m.contains(addr))?;
     let sym = match m.symbols.binary_search_by_key(&addr, |s| s.addr) {
@@ -1707,5 +1763,57 @@ mod tests {
         let (start, end) = super::source_window(799, 800);
         assert_eq!(end, 800);
         assert_eq!(end - start + 1, 200);
+    }
+
+    fn test_mod(name: &str, base: u64, symbols: &[(&str, u64)]) -> super::Module {
+        super::Module {
+            name: name.to_string(),
+            base,
+            end: base + 0x1000,
+            symbols: symbols
+                .iter()
+                .map(|(sym, addr)| super::Sym {
+                    addr: *addr,
+                    name: (*sym).to_string(),
+                    raw: String::new(),
+                    size: 0,
+                    func: true,
+                })
+                .collect(),
+            imports: std::collections::HashMap::new(),
+            bias: 0,
+            lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bang_name_stays_in_the_named_module() {
+        let mods = vec![
+            test_mod("/tmp/loop", 0x400000, &[("main", 0x401000), ("usleep", 0x401100)]),
+            test_mod("/lib/libc.so.6", 0x7f0000, &[("usleep", 0x7f0100), ("main", 0x7f0200)]),
+        ];
+        assert_eq!(super::find_bang(&mods, "loop!main"), Some(0x401000));
+        assert_eq!(super::find_bang(&mods, "libc.so.6!usleep"), Some(0x7f0100));
+        assert_eq!(super::find_bang(&mods, "loop!usleep"), Some(0x401100));
+        assert_eq!(super::find_name(&mods, "usleep"), Some(0x401100));
+        assert_eq!(super::find_bang(&mods, "nosuch!main"), None);
+        assert_eq!(super::find_bang(&mods, "loop!nosuch"), None);
+        assert_eq!(super::find_bang(&mods, "libc.so.6!nosuch"), None);
+        assert_eq!(super::resolve_loc(&mods, "loop+0x10"), Some(0x400010));
+        assert_eq!(super::resolve_loc(&mods, "libc.so.6+0x20"), Some(0x7f0020));
+    }
+
+    #[test]
+    fn dotted_name_uses_the_longest_module_prefix() {
+        let mods = vec![
+            test_mod("/tmp/loop", 0x400000, &[("main", 0x401000)]),
+            test_mod("/lib/libc.so.6", 0x7f0000, &[("usleep", 0x7f0100)]),
+        ];
+        assert_eq!(super::find_dotted(&mods, "loop.main"), Some(0x401000));
+        assert_eq!(super::find_dotted(&mods, "libc.so.6.usleep"), Some(0x7f0100));
+        assert_eq!(super::find_dotted(&mods, "libc.so.6"), None);
+        assert_eq!(super::find_dotted(&mods, "loop.nosuch"), None);
+        assert_eq!(super::find_name(&mods, "main"), Some(0x401000));
+        assert_eq!(super::find_name(&mods, "usleep"), Some(0x7f0100));
     }
 }

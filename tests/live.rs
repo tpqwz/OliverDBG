@@ -8008,3 +8008,100 @@ fn search_history_keeps_earlier_lists() {
     assert!(dbg.listed_rows().iter().any(|row| row.text.contains("mov")), "{:?}", dbg.listed_rows());
     assert!(hist.contains("findasm call usleep"), "{hist}");
 }
+
+#[test]
+fn module_qualified_names_resolve_inside_that_module() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    let stop = run_until(&dbg, main);
+    assert_eq!(stop.rip, main, "{stop:?}");
+
+    let module = dbg
+        .modules()
+        .into_iter()
+        .find(|m| m.contains(main) && !m.name.starts_with('['))
+        .expect("main module");
+    let short = module.short();
+    let libc = dbg
+        .modules()
+        .into_iter()
+        .find(|m| m.short() == "libc.so.6")
+        .expect("libc.so.6");
+    let usleep = libc
+        .symbols
+        .iter()
+        .find(|sym| sym.name == "usleep")
+        .map(|sym| sym.addr)
+        .expect("usleep in libc.so.6");
+    let bare_usleep = dbg.eval("usleep").expect("bare usleep");
+    assert_eq!(dbg.eval("main").expect("bare main"), main);
+    assert_eq!(dbg.eval(&short).expect("module base"), module.base);
+    assert_eq!(dbg.eval("libc.so.6").expect("libc base"), libc.base);
+
+    let bang_main = format!("{short}!main");
+    let bang_usleep = "libc.so.6!usleep";
+    assert_eq!(dbg.eval(&bang_main).expect("module!main"), main);
+    assert_eq!(dbg.eval(bang_usleep).expect("libc!usleep"), usleep);
+    assert_eq!(bare_usleep, dbg.eval("usleep").expect("bare usleep again"));
+    assert_eq!(
+        dbg.command(&format!("eval {bang_main}")).expect("eval bang"),
+        format!("{main:#x}")
+    );
+    assert_eq!(
+        dbg.command(&format!("eval {bang_usleep}")).expect("eval libc bang"),
+        format!("{usleep:#x}")
+    );
+
+    let dotted_main = format!("{short}.main");
+    assert_eq!(dbg.eval(&dotted_main).expect("module.main"), main);
+    assert_eq!(dbg.eval("libc.so.6.usleep").expect("libc.so.6.usleep"), usleep);
+
+    let off = main - module.base;
+    let form = format!("{short}+{off:#x}");
+    assert_eq!(dbg.eval(&form).expect("module+offset"), main);
+
+    let missing_mod = dbg.command("eval nosuchmod!main").expect_err("unknown module");
+    assert!(
+        missing_mod.to_string().contains("unknown name nosuchmod!main"),
+        "{missing_mod}"
+    );
+    let missing_sym = dbg
+        .command(&format!("eval {short}!nosuchsym"))
+        .expect_err("unknown symbol");
+    assert!(
+        missing_sym.to_string().contains(&format!("unknown name {short}!nosuchsym")),
+        "{missing_sym}"
+    );
+    let wrong_mod = dbg.command("eval libc.so.6!main").expect_err("main is not in libc");
+    assert!(
+        wrong_mod.to_string().contains("unknown name libc.so.6!main"),
+        "{wrong_mod}"
+    );
+
+    dbg.command(&format!("bp {bang_main}")).expect("bp qualified");
+    let bps = dbg.command("bl").expect("bl");
+    assert!(
+        bps.contains(&format!("{main:x}")) || bps.contains(&dbg.loc(main)),
+        "breakpoint list missed qualified main:\n{bps}"
+    );
+    dbg.command(&format!("watch {bang_usleep}")).expect("watch qualified");
+    let watches = dbg.command("watches").expect("watches");
+    assert!(watches.contains(bang_usleep), "{watches}");
+    let dump = dbg
+        .command(&format!("db {bang_main} 4"))
+        .expect("dump qualified");
+    assert!(
+        dump.contains(&format!("{main:016x}")) || dump.to_ascii_lowercase().contains(&format!("{main:x}")),
+        "{dump}"
+    );
+    let listing = dbg
+        .command(&format!("u {bang_main} 2"))
+        .expect("goto-style disassembly");
+    assert!(
+        listing.contains("main") || listing.contains(&dbg.loc(main)),
+        "{listing}"
+    );
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("module!name"), "{help}");
+}
