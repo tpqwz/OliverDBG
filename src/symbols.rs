@@ -19,7 +19,7 @@ pub struct Module {
     pub base: u64,
     pub end: u64,
     pub symbols: Vec<Sym>,
-    /// Runtime address of a GOT slot to the imported function name.
+    /// Runtime address of a GOT slot to the name from its `JUMP_SLOT` or `GLOB_DAT` relocation.
     pub imports: HashMap<u64, String>,
     /// Added to a file virtual address to get the runtime address.
     pub bias: u64,
@@ -156,7 +156,7 @@ fn load_syms(path: &str, group: &[&Region]) -> (Vec<Sym>, HashMap<u64, String>, 
     }
     syms.sort_by_key(|s| s.addr);
     syms.dedup_by(|a, b| a.addr == b.addr && a.raw == b.raw && a.name == b.name);
-    (syms, jump_slots(&obj, bias), lines, bias)
+    (syms, got_slots(&obj, bias), lines, bias)
 }
 
 fn syms_of(obj: &object::File<'_>, bias: u64) -> Vec<Sym> {
@@ -704,7 +704,7 @@ fn read_source_file(path: &str) -> Vec<String> {
 static SOURCE_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn jump_slots(obj: &object::File<'_>, bias: u64) -> HashMap<u64, String> {
+fn got_slots(obj: &object::File<'_>, bias: u64) -> HashMap<u64, String> {
     let mut out = HashMap::new();
     let Some(dynsyms) = obj.dynamic_symbol_table() else {
         return out;
@@ -716,7 +716,8 @@ fn jump_slots(obj: &object::File<'_>, bias: u64) -> HashMap<u64, String> {
         let object::RelocationFlags::Elf { r_type } = rel.flags() else {
             continue;
         };
-        if r_type != object::elf::R_X86_64_JUMP_SLOT {
+        // JUMP_SLOT is the PLT GOT. GLOB_DAT is the slot a -fno-plt call or a data load uses.
+        if r_type != object::elf::R_X86_64_JUMP_SLOT && r_type != object::elf::R_X86_64_GLOB_DAT {
             continue;
         }
         let RelocationTarget::Symbol(index) = rel.target() else {
@@ -1010,6 +1011,42 @@ fn reloc_symbol(obj: &object::File<'_>, rel: &object::Relocation) -> Option<u64>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loop_got_slots_include_a_jump_slot_and_a_glob_dat() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");
+        let data = std::fs::read(&path).expect("loop");
+        let obj = object::File::parse(&*data).expect("parse");
+        let slots = super::got_slots(&obj, 0);
+        let names: Vec<&str> = slots.values().map(String::as_str).collect();
+        assert!(names.iter().any(|name| *name == "usleep"), "{names:?}");
+        assert!(
+            names.iter().any(|name| *name == "__libc_start_main"),
+            "{names:?}"
+        );
+        let glob = slots
+            .iter()
+            .find(|(_, name)| name.as_str() == "__libc_start_main")
+            .map(|(addr, _)| *addr)
+            .expect("glob slot");
+        assert_ne!(glob, 0);
+    }
+
+    #[test]
+    fn noplt_fixture_names_getpid_from_glob_dat() {
+        let path = std::path::PathBuf::from(env!("OUT_DIR")).join("gotcall");
+        let data = std::fs::read(&path).expect("gotcall");
+        let obj = object::File::parse(&*data).expect("parse");
+        let slots = super::got_slots(&obj, 0x1000);
+        assert!(
+            slots.values().any(|name| name == "getpid"),
+            "{slots:?}"
+        );
+        assert!(
+            slots.keys().all(|addr| *addr >= 0x1000),
+            "{slots:?}"
+        );
+    }
+
     #[test]
     fn fixture_elf_dump_lists_text_and_a_relocation() {
         let path = std::path::PathBuf::from(env!("OUT_DIR")).join("loop");

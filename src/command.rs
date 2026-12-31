@@ -1798,7 +1798,7 @@ eb <expr> <hex bytes>
 stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
-imports [module] | exports [module]  imported PLT names, and defined symbols of the executable or a module
+imports [module] | exports [module]  imported PLT and GOT names, and defined symbols of the executable or a module
 mapdump <expr> <path>      write that mapping. the file matches a read of it
 entrypause [loader|entry|main|run]  first stop after launch. on is entry, off is loader
 cwd [dir|inherit]          working directory for the next launch. restart keeps it
@@ -1847,7 +1847,7 @@ dec <symbol|addr>          decompile that function with Ghidra
 findasm <mnemonic> [text]  every instruction with that mnemonic
 findseq <insn> ; <insn>    instructions in order. one invalid byte may sit between them
 findconst <expr>           instructions whose immediate is that number
-findinter [name]           calls from the program to an import
+findinter [name]           calls from the program to an import, including a GOT slot
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
 findnext                   continue the last find after the previous hit
 xref <expr>                callers, jumps, and RIP-relative data references

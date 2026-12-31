@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fixtures/buildid.c");
     println!("cargo:rerun-if-changed=fixtures/largesym.c");
     println!("cargo:rerun-if-changed=fixtures/sigcopy.c");
+    println!("cargo:rerun-if-changed=fixtures/gotcall.c");
 
     let status = Command::new("gcc")
         .args(["-O0", "-g", "-pthread", "fixtures/threads.c", "-o"])
@@ -288,6 +289,15 @@ fn main() {
     std::fs::copy(&buildid_debug, dest_dir.join(format!("{}.debug", &id[2..])))
         .expect("place build-id debug file");
     std::fs::remove_file(&buildid_debug).expect("remove beside-binary debug file");
+
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-plt", "-fno-omit-frame-pointer", "fixtures/gotcall.c", "-o"])
+        .arg(out.join("gotcall"))
+        .status()
+        .expect("gcc");
+    if !status.success() {
+        panic!("gcc failed to build fixtures/gotcall.c");
+    }
 
     for (src, dest) in [
         ("plugins/logplugin.rs", "logplugin.so"),
