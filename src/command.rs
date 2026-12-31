@@ -1972,7 +1972,7 @@ struct define <name> ...   fields at an offset and a size, then struct <name> <a
 graph [expr]               procedure graph from here or the current instruction
 dec <symbol|addr>          decompile that function with Ghidra
 findasm <mnemonic> [text]  every instruction with that mnemonic. JCC, SETCC, CMOVCC, and FCMOVCC match that mnemonic class. JCC does not match jmp. ? is any operand. ANY, CONST, R8, R16, R32, and R64 match that class, including [R64+CONST]. SSEREG, FPUREG, MMXREG, SEG, CRREG, and DRREG match that operand class. SSEREG is XMM0 through XMM15. SEG also matches a segment prefix such as fs:[28h]. RA and RB bind one 32-bit register each. R8A, R8B, R16A, R16B, R32A, R32B, R64A, and R64B bind that width. a later A is that same register, and B is a different register
-findseq [ignore] <insn> ; <insn>  instructions in order. one invalid byte may sit between them. ignore skips intervening instructions that leave the sequence's bound or named registers and flags alone, stops at a call or an unconditional jump, and caps how many instructions one gap may skip. the same mnemonic classes and imprecise tokens as findasm, and RA or RB stay bound across the sequence
+findseq [ignore] [nojumps] <insn> ; <insn>  instructions in order. one invalid byte may sit between them. ignore skips intervening instructions that leave the sequence's bound or named registers and flags alone, stops at a call or an unconditional jump, and caps how many instructions one gap may skip. a jump from outside may land between the parts unless nojumps is set. the same mnemonic classes and imprecise tokens as findasm, and RA or RB stay bound across the sequence
 findconst <expr>           instructions whose immediate is that number
 findinter [name]           calls from the program to an import, including a GOT slot or a register loaded from a GOT slot
 find [utf16] <text or hex bytes>  ? is a wildcard. find with no argument, or findnext, continues
@@ -2032,7 +2032,8 @@ mod tests {
         assert!(help.contains("SSEREG, FPUREG, MMXREG, SEG, CRREG, and DRREG"));
         assert!(help.contains("RA and RB bind one 32-bit register each"));
         assert!(help.contains("R64A, and R64B"));
-        assert!(help.contains("findseq [ignore]"));
+        assert!(help.contains("findseq [ignore] [nojumps]"));
+        assert!(help.contains("a jump from outside may land between the parts unless nojumps is set"));
         assert!(help.contains("searchhist [n]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));

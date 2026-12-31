@@ -7538,6 +7538,89 @@ fn findseq_ignore_skips_intervening_instructions() {
     assert!(help.contains("findseq [ignore]"), "{help}");
 }
 
+#[test]
+fn findseq_nojumps_rejects_an_outside_jump_between_parts() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    dbg.command("bp main").expect("bp main");
+    let stop = dbg.command("g").expect("run to main");
+    assert!(stop.contains("breakpoint"), "{stop}");
+
+    let chainif = dbg.symbol("chainif").expect("chainif");
+    let rows = dbg.disasm(chainif, 24).expect("disasm chainif");
+    let jmp_at = rows
+        .windows(2)
+        .find(|pair| {
+            pair[0].text.to_ascii_lowercase().starts_with("jmp")
+                && pair[1].text.to_ascii_lowercase().starts_with("cmp")
+        })
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .expect("chainif jmp then cmp");
+    let (jmp, cmp) = jmp_at;
+    let incoming = rows.iter().find(|row| row.branch == Some(cmp.addr) && row.addr < jmp.addr);
+    let incoming = incoming.unwrap_or_else(|| {
+        panic!(
+            "chainif has no jump from outside onto the cmp after the jmp\njmp {:#x} {}\ncmp {:#x} {}\nrows {rows:?}",
+            jmp.addr, jmp.text, cmp.addr, cmp.text
+        )
+    });
+    assert!(
+        incoming.text.to_ascii_lowercase().starts_with("jne") || incoming.text.to_ascii_lowercase().starts_with("je"),
+        "incoming jump is not a conditional jump: {}",
+        incoming.text
+    );
+
+    let query = format!("{} ; {}", jmp.text, cmp.text);
+    let allowed = dbg.command(&format!("findseq {query}")).expect("default findseq");
+    assert!(!allowed.starts_with("no sequence"), "{allowed}");
+    assert!(
+        allowed.lines().any(|line| row_addr_live(line) == Some(jmp.addr)),
+        "default findseq missed the chainif jmp then cmp at {:#x}:\n{allowed}",
+        jmp.addr
+    );
+
+    let rejected = dbg
+        .command(&format!("findseq nojumps {query}"))
+        .expect("findseq nojumps");
+    assert!(
+        rejected.lines().all(|line| row_addr_live(line) != Some(jmp.addr)),
+        "findseq nojumps kept the chainif pair that a jump from outside enters:\n{rejected}"
+    );
+
+    let kept = dbg
+        .command("findseq nojumps push rbp ; mov rbp,rsp")
+        .expect("nojumps prologue");
+    assert!(!kept.starts_with("no sequence"), "{kept}");
+    assert!(
+        kept.lines().any(|line| {
+            let Some(addr) = row_addr_live(line) else { return false };
+            addr >= chainif && addr < chainif + 0x20
+        }),
+        "findseq nojumps dropped the chainif prologue, which has no jump between the parts:\n{kept}"
+    );
+
+    let ignored = dbg
+        .command(&format!("findseq ignore {query}"))
+        .expect("ignore still allows outside jumps");
+    assert!(
+        ignored.lines().any(|line| row_addr_live(line) == Some(jmp.addr)),
+        "findseq ignore without nojumps dropped the chainif pair:\n{ignored}"
+    );
+    let ignored_rejected = dbg
+        .command(&format!("findseq ignore nojumps {query}"))
+        .expect("ignore nojumps");
+    assert!(
+        ignored_rejected.lines().all(|line| row_addr_live(line) != Some(jmp.addr)),
+        "findseq ignore nojumps kept the chainif pair:\n{ignored_rejected}"
+    );
+
+    let hist = dbg.command("searchhist").expect("searchhist");
+    assert!(hist.contains("findseq nojumps"), "{hist}");
+    let help = dbg.command("help").expect("help");
+    assert!(help.contains("findseq [ignore] [nojumps]"), "{help}");
+    assert!(help.contains("nojumps"), "{help}");
+}
+
 fn insn_mnem(line: &str) -> String {
     findasm_insn(line)
         .split_whitespace()
