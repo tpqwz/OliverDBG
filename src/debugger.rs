@@ -1304,6 +1304,16 @@ impl Debugger {
         inner.ensure_stack_preds();
         inner.stack(count)
     }
+    /// Decoded arguments of the procedure that contains the stop.
+    /// Empty when that stop has no prediction guess and no prototype.
+    pub fn stack_decode(&self) -> String {
+        let mut inner = self.inner.borrow_mut();
+        if inner.regs.is_none() {
+            return String::new();
+        }
+        inner.ensure_stack_preds();
+        inner.paused_arg_decode().unwrap_or_default()
+    }
     pub fn callstack(&self) -> Result<Vec<Frame>> {
         self.inner.borrow().callstack()
     }
@@ -6988,6 +6998,128 @@ impl Inner {
             }
         }
         crate::predict::stack_name(off)
+    }
+
+    /// Known prototype, user prototype, or guessed SysV arguments of the
+    /// procedure that contains the stop. Register arguments are included even
+    /// though they are not stack words. A stop with no prediction and no
+    /// prototype stays undecoded. DWARF is not read.
+    fn paused_arg_decode(&self) -> Option<String> {
+        let regs = self.regs.as_ref()?;
+        let proc = self.procedure_of(regs.rip)?;
+        let names = self.names_at(proc);
+        for name in &names {
+            if let Some(proto) = self.known_prototype(name) {
+                return self.decoded_entered_prototype(&proto);
+            }
+        }
+        let count = self.arities.get(&proc).copied().unwrap_or(0);
+        if count == 0 {
+            return None;
+        }
+        let name = names
+            .into_iter()
+            .find(|name| !name.is_empty() && !name.contains('+'))
+            .unwrap_or_else(|| format!("{proc:#x}"));
+        self.guessed_entered_call(proc, &name, count)
+    }
+
+    /// Labels and symbols whose address is this procedure start.
+    /// `puts` and `_IO_puts` can share an address, so every name is kept.
+    fn names_at(&self, addr: u64) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(label) = self.labels.get(&addr) {
+            names.push(label.clone());
+        }
+        for module in &self.modules {
+            for sym in &module.symbols {
+                if sym.addr == addr && !sym.name.is_empty() && !names.iter().any(|have| have == &sym.name) {
+                    names.push(sym.name.clone());
+                }
+            }
+        }
+        let shown = self.name_of(addr);
+        if !shown.is_empty() && !names.iter().any(|have| have == &shown) {
+            names.push(shown);
+        }
+        names
+    }
+
+    /// Procedure-entry `rsp` from the prediction at the stop, when that offset is known.
+    fn entry_rsp(&self) -> Option<u64> {
+        let regs = self.regs.as_ref()?;
+        let site = self.preds.get(&regs.rip)?;
+        if let Some(off) = site.rsp {
+            Some(add_offset(regs.rsp, -off))
+        } else if let Some(off) = site.rbp {
+            Some(add_offset(regs.rbp, -off))
+        } else {
+            None
+        }
+    }
+
+    /// SysV argument of the procedure that contains the stop.
+    /// Register arguments are the live registers. A stack argument is `ARG.n`
+    /// at entry `rsp`, not the word at the current `rsp`.
+    fn entered_sysv_arg(&self, index: usize) -> Option<u64> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let regs = self.regs.as_ref()?;
+        if index < 6 {
+            regs.get(NAMES[index])
+        } else {
+            let entry = self.entry_rsp().unwrap_or(regs.rsp);
+            self.read_u64(entry.wrapping_add(8 + (index - 6) as u64 * 8)).ok()
+        }
+    }
+
+    fn decoded_entered_prototype(&self, proto: &str) -> Option<String> {
+        let (args, variadic) = crate::apilib::named_args(proto)?;
+        let api = proto.split('(').next().unwrap_or(proto);
+        if args.is_empty() {
+            return crate::apilib::format_call(proto, &[], variadic);
+        }
+        let mut parts = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            parts.push(self.show_live_arg(api, arg, self.entered_sysv_arg(index)?));
+        }
+        crate::apilib::format_call(proto, &parts, variadic)
+    }
+
+    /// Guessed arguments of the paused procedure. Registers keep the SysV names.
+    /// A stack argument is `ARG.n`. A readable C string and a printf-like format
+    /// are filled the same way a guessed call is.
+    fn guessed_entered_call(&self, proc: u64, name: &str, count: usize) -> Option<String> {
+        const NAMES: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let mut args = Vec::new();
+        for index in 0..count.min(10) {
+            let label = if index < 6 {
+                NAMES[index].to_string()
+            } else {
+                format!("ARG.{}", index - 5)
+            };
+            let live = self.entered_sysv_arg(index);
+            let shown = live.map(|value| format!("{value:#x}"));
+            args.push((label, shown, live));
+        }
+        let format_at = self.formats.get(&proc).copied();
+        let conversions = format_at.and_then(|slot| {
+            let addr = args.get(slot).and_then(|(_, _, addr)| *addr)?;
+            let text = self.preview_cstr(addr)?;
+            Some(crate::apilib::integer_conversions(&text))
+        });
+        let mut parts = Vec::new();
+        for (index, (label, shown, addr)) in args.into_iter().enumerate() {
+            let conv = conversions.as_ref().and_then(|list| {
+                let slot = format_at?;
+                if index <= slot {
+                    None
+                } else {
+                    list.get(index - slot - 1).copied()
+                }
+            });
+            parts.push(self.show_guessed_arg(&label, shown.as_deref(), addr, conv, format_at == Some(index)));
+        }
+        Some(format!("{name}({})", parts.join(", ")))
     }
 
     fn is_exec(&self, addr: u64) -> bool {

@@ -1429,6 +1429,7 @@ impl App {
                     .collect::<Vec<_>>()),
                 Err(e) => err(e.to_string()),
             },
+            "stackdecode" => serde_json::json!({"text": self.dbg.stack_decode()}),
             "log" => serde_json::json!(tail_vec(self.dbg.log(), 400)),
             "trace" => {
                 let lines = self.dbg.trace_lines();

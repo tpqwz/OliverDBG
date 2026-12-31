@@ -27,6 +27,7 @@
      regs -> [{name,text,value,changed}]
      mem <hex> <len> -> {"base","bytes"}
      stack -> [{addr,value,symbol}]
+     stackdecode -> {"text"}
      log, trace -> [string]
      bps -> [{addr,kind,enabled,condition}]
      modules -> [{base,name}]

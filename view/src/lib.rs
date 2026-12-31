@@ -1174,6 +1174,12 @@ extern "C" fn hex_bar(api: *const ViewApi) {
 }
 
 extern "C" fn stack_body(api: *const ViewApi) {
+    let decoded = query_value(api, "stackdecode");
+    if let Some(text) = decoded.get("text").and_then(|value| value.as_str()) {
+        if !text.is_empty() {
+            label(api, text, AMBER);
+        }
+    }
     let Ok(rows) = list::<Word>(api, "stack") else {
         return;
     };

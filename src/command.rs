@@ -1522,6 +1522,11 @@ fn fmt_regs(dbg: &Debugger) -> Result<String> {
 fn fmt_stack(dbg: &Debugger, n: usize) -> Result<String> {
     let rows = dbg.stack(n)?;
     let mut out = String::new();
+    let decode = dbg.stack_decode();
+    if !decode.is_empty() {
+        out.push_str(&decode);
+        out.push('\n');
+    }
     for row in rows {
         let slot = dbg.loc(row.addr);
         let value = dbg.loc(row.value);
@@ -1867,7 +1872,7 @@ elf [module]               ELF header, segments, sections, and named relocations
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
 source [files|file|file:line]  list source files, or show one file. file:line is decimal. no argument follows the instruction pointer
 eb <expr> <hex bytes>
-stack [count] | k          stack words of the current procedure are RETADDR, LOCAL.n, or ARG.n. the value still shows a C string, symbol, or module name when it is one. k is the call stack
+stack [count] | k          when the stop is inside a procedure, the first line decodes that procedure's arguments from a known prototype, a user prototype, or the guessed SysV registers and ARG.n slots. stack words of the current procedure are RETADDR, LOCAL.n, or ARG.n. the value still shows a C string, symbol, or module name when it is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
 lm | maps | threads | thread <tid>
 imports [module] | exports [module]  imported PLT and GOT names, and defined symbols of the executable or a module
