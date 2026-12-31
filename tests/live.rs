@@ -58,6 +58,10 @@ fn heapblocks() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("heapblocks")
 }
 
+fn srcbrowse() -> PathBuf {
+    PathBuf::from(env!("OUT_DIR")).join("srcbrowse")
+}
+
 /// Extend `path` so its size is past 64 MiB. Trailing bytes stay unread by the ELF parser.
 fn pad_past_64_mib(path: &std::path::Path) {
     let file = std::fs::OpenOptions::new()
@@ -5319,4 +5323,48 @@ fn sig_finds_libc_getpid_and_a_planted_wrapper() {
         "planted getppid {page:#x} missing:\n{planted}"
     );
     assert!(!planted.contains("dec_ecx"), "{planted}");
+}
+
+#[test]
+fn source_lists_files_and_opens_another_file() {
+    let (dbg, _bomb) = launched();
+    dbg.set_blocking(true);
+    let main = dbg.symbol("main").expect("main");
+    run_until(&dbg, main);
+    let pane = dbg.source_pane().expect("source pane");
+    assert_eq!(pane.file, "loop.c");
+    assert!(
+        pane.rows.iter().any(|row| row.text.contains("#include <pthread.h>")),
+        "default pane is still only the current function"
+    );
+    assert!(pane.rows.iter().any(|row| row.text.contains("trick")));
+    assert!(pane.rows.len() > 120, "pane stopped at {} lines", pane.rows.len());
+    let files = dbg.command("source files").expect("source files");
+    assert!(files.contains("loop.c"), "{files}");
+    let opened = dbg.command("source loop.c:1").expect("source loop.c:1");
+    assert!(opened.contains("#include <pthread.h>"), "{opened}");
+    assert!(opened.lines().any(|line| line.starts_with(">   1 ")), "{opened}");
+    let pinned = dbg.source_pane().expect("pinned pane");
+    assert!(pinned.rows.iter().any(|row| row.line == 1 && row.current));
+    let missing = dbg.command("source no-such-file.c").unwrap_err();
+    assert!(missing.to_string().contains("no source file"), "{missing}");
+    let follow = dbg.command("source").expect("source");
+    assert!(follow.contains("int main(void)"), "{follow}");
+
+    let other = fresh();
+    other.set_blocking(true);
+    let stop = other.launch(&srcbrowse(), &[]).expect("launch srcbrowse");
+    let _bomb = Bomb::arm(stop.pid);
+    let browse_main = other.symbol("main").expect("srcbrowse main");
+    run_until(&other, browse_main);
+    let here = other.source_pane().expect("srcbrowse pane");
+    assert_eq!(here.file, "srcbrowse.c");
+    let peer = other.command("source srcpeer.c").expect("source srcpeer.c");
+    assert!(peer.contains("srcpeer_mark"), "{peer}");
+    let browsed = other.source_pane().expect("peer pane");
+    assert_eq!(browsed.file, "srcpeer.c");
+    assert!(browsed.rows.iter().any(|row| row.text.contains("return 7")));
+    other.command("t").expect("step");
+    let after = other.source_pane().expect("after step");
+    assert_ne!(after.file, "srcpeer.c", "browse stayed after the instruction pointer moved");
 }

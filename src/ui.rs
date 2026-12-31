@@ -1505,6 +1505,11 @@ impl App {
             "source" => match self.dbg.source_pane() {
                 Some(pane) => serde_json::json!({
                     "file": pane.file,
+                    "path": pane.path,
+                    "files": pane.files.iter().map(|file| serde_json::json!({
+                        "name": file.name,
+                        "path": file.path,
+                    })).collect::<Vec<_>>(),
                     "rows": pane.rows.iter().map(|row| serde_json::json!({
                         "line": row.line,
                         "text": row.text,
@@ -1514,6 +1519,7 @@ impl App {
                 None => serde_json::json!({
                     "file": "",
                     "rows": [],
+                    "files": [],
                     "note": self.dbg.source_note(),
                 }),
             },

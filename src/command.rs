@@ -141,6 +141,7 @@ pub fn execute(dbg: &Debugger, line: &str) -> Result<String> {
             }
         }
         "heap" => dbg.heap_text(),
+        "source" => cmd_source(dbg, &args[1..], line),
         "eb" => cmd_eb(dbg, &args[1..]),
         "stack" | "d" => {
             let n = opt_usize(&args, 1, 16)?;
@@ -718,7 +719,7 @@ const COMMANDS: &[&str] = &[
     "go", "cont", "pause", "break", "step", "si", "t", "sti", "ai", "animate", "ao", "srcstep", "ss",
     "srcnext", "sn", "stepover", "so", "p", "sto", "stepout", "rtr", "rtu", "tilluser", "runto", "rt", "bp", "bpo", "bph",
     "bpm", "whatwrite", "bplog", "bc", "bl", "bd", "be", "regs", "r", "flag", "set", "fpu", "u",
-    "disasm", "listing", "explain", "db", "dump", "elf", "heap", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
+    "disasm", "listing", "explain", "db", "dump", "elf", "heap", "source", "eb", "stack", "d", "callstack", "k", "locals", "modules", "lm", "sysmod", "imports", "exports", "maps", "mapdump", "column",
     "threads", "threadbreak", "threadexit", "thread", "threadstart", "only", "suspend", "resume", "killthread", "priority", "threadname", "modbreak", "forkfollow", "entrypause", "children", "child", "lua", "font", "color", "shortcut", "dock", "note", "sym", "names", "bm", "bookmark", "bm-", "label", "comment",
     "watch", "watches", "unwatch", "trace", "tracefind", "traceload", "traceview", "unhit", "bprange", "hittrace", "hitdec", "complete", "struct", "decode", "profile", "graph", "dec", "decompile", "find",
     "findasm", "findseq", "findconst", "findinter", "findnext", "findwrite", "findaccess", "mapalloc", "mapprot", "xref", "analyze", "mark", "unmark", "procs", "reanalyze", "scan", "nextscan", "scanlist",
@@ -1675,6 +1676,14 @@ fn fmt_patches(dbg: &Debugger) -> String {
         .join("\n")
 }
 
+fn cmd_source(dbg: &Debugger, args: &[String], line: &str) -> Result<String> {
+    match args {
+        [] => dbg.source_follow_text(),
+        [one] if one == "files" => dbg.source_files_text(),
+        _ => dbg.source_open_text(&after_words(line, 1)),
+    }
+}
+
 fn need<'a>(args: &'a [String], i: usize) -> Result<&'a str> {
     args.get(i).map(|s| s.as_str()).ok_or_else(|| err("missing argument"))
 }
@@ -1800,6 +1809,7 @@ db <expr> [len]            hex dump
 dump f32|f64|utf16|dis <expr>   float, UTF-16, or disassembly
 elf [module]               ELF header, segments, sections, and named relocations of the program or a module
 heap                       glibc chunks: user pointer, usable size, used, free, or top. mmap and thread arenas are included
+source [files|file|file:line]  list source files, or show one file. file:line is decimal. no argument follows the instruction pointer
 eb <expr> <hex bytes>
 stack [count] | k          stack words show a C string, symbol, or module name when the value is one. k is the call stack
 locals                     parameters and locals at the instruction pointer
@@ -1891,6 +1901,7 @@ mod tests {
         assert!(help.contains("elf [module]"));
         assert!(help.contains("sig [name]"));
         assert!(help.contains("mmap and thread arenas"));
+        assert!(help.contains("source [files|file|file:line]"));
         let err = execute(&dbg, "nope").unwrap_err();
         assert!(err.to_string().contains("unknown command"));
     }
